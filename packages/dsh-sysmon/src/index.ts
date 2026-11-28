@@ -84,7 +84,7 @@ export const apply = mountOnce('dsh-sysmon', (ctx: Context, config?: Config): vo
     const stopProbe = probeTarget === null
       ? () => { /* probing disabled: the rtt half stays null, failures still count */ }
       : startPingProbe({ target: probeTarget, onResult: (ms) => monitor.noteRtt(ms) })
-    const disposeRoute = ctx.webServer.register(makeSamplesRoute(ctx, () => ({ ...sampler.snapshot(), net: monitor.snapshot() })))
+    const disposeRoute = ctx.webServer.register({ ...makeSamplesRoute(ctx, () => ({ ...sampler.snapshot(), net: monitor.snapshot() })), auth: 'anonymous' })
     return () => {
       try { disposeRoute() } catch { /* route fiber already gone during shutdown */ }
       stopProbe()
