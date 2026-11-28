@@ -831,7 +831,7 @@ function applyImpl(ctx: Context, config?: Config): void {
           return await parseTaskDraft(llm, request, signal)
         },
       })
-      for (const route of routes) disposers.push(ctx.webServer.register(route))
+      for (const route of routes) disposers.push(ctx.webServer.register({ ...route, auth: 'anonymous' }))
     } catch (error) {
       // A failed mount must not leave the agent tools bound to a disposed
       // host: the effect cleanup never runs when this body throws.

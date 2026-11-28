@@ -129,7 +129,7 @@ export const apply = mountOnce('dsh-session-dispatch', (ctx: Context, config?: C
       // Turn cancellation on an existing Session: inbox-preserving abort.
       makeSessionStopRoute({ sessions }),
     ]
-    const disposers = routes.map((route) => ctx.webServer.register(route))
+    const disposers = routes.map((route) => ctx.webServer.register({ ...route, auth: 'anonymous' }))
     // C leg — host-side full-coverage FSM entry (fsm-turnend-wire-1126 §3.3):
     // every session's `turn/end` reconciles its ledger-bound taskRef into the
     // FSM (absent → create+E1 入机 / backlog → E1 推进 / past backlog → no-op),

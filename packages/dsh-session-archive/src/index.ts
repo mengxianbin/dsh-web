@@ -66,7 +66,7 @@ export const apply = mountOnce('@linxin666/dsh-session-archive', (ctx: Context, 
       const next = new ArchiveService(ctx)
       service = next
       void next.start()
-      const disposers = makeArchiveRoutes(next).map((route) => ctx.webServer.register(route))
+      const disposers = makeArchiveRoutes(next).map((route) => ctx.webServer.register({ ...route, auth: 'anonymous' }))
       disposeRoutes = () => {
         for (const dispose of disposers) {
           try {
