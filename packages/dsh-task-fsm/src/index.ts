@@ -70,7 +70,7 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
     // actor = 渠道名 fsm-host、seal 红不 force、失败留痕不回滚）。
     const leg = parsed.archiveLeg === false ? undefined : new ArchiveLeg()
     const routes = makeTaskFsmRoutes({ store, dshHome, maxRedisp: parsed.maxRedisp ?? 3, freezeEnabled: parsed.sessionFreezeEnabled ?? true, ...(leg === undefined ? {} : { leg }) })
-    const disposers = routes.map((route) => ctx.webServer.register(route))
+    const disposers = routes.map((route) => ctx.webServer.register({ ...route, auth: 'anonymous' }))
     // §6.4 双阈值扳机 (freeze-reclaim-phase2-1127): bounded low-frequency
     // watcher; period is clamped ≥30s inside the class, reads are os.freemem-class
     // (zero subprocess) and every anomaly fails open.进场 800M 冻结 / 中带死区 /
