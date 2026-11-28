@@ -12,7 +12,7 @@ import { zstdCompressSync } from 'node:zlib'
 import { appendPluginRecord, type Session } from '@deepseek-ai/dsh-session'
 import type { LedgerDocument } from '../src/host/ledger.ts'
 import type { InventorySources } from '../src/host/inventory.ts'
-import type { AliveBinding, FsmTaskLike, VerdictSources } from '../src/host/archive-verdict.ts'
+import type { AliveBinding, BindingOutcome, FsmTaskLike, VerdictSources } from '../src/host/archive-verdict.ts'
 
 export interface FeedItem {
   sessionId: string
@@ -336,8 +336,13 @@ export const FIXTURE_SAVE_GREEN = 'SAVE_STATUS=DONE repo=C:/virtual/m-note commi
  * source could not be read (unreadable → fail-closed fold).
  */
 export function fixtureSources(spec: {
-  /** session → binding: object = alive, `undefined` = none alive (red), `null` = unreadable. Omitted table = alive for every session. */
-  bindings?: Record<string, AliveBinding | undefined | null>
+  /**
+   * session → binding: object = alive record, `{kind:'dead'}` = a record that
+   * exists but is not alive (contract red), `undefined` = NO record (FSM
+   * authority decides: fsm-bound or non-task), `null` = unreadable.
+   * Omitted table = alive for every session.
+   */
+  bindings?: Record<string, AliveBinding | { readonly kind: 'dead'; readonly taskRef?: string; readonly workspaceId?: string } | undefined | null>
   /** taskRef → FSM record; `null` = FSM unreadable; omitted = every bound taskRef reads done+E8. */
   fsm?: Readonly<Record<string, FsmTaskLike>> | null
   /** save-status stdout line; `null` = unreadable; omitted = {@link FIXTURE_SAVE_GREEN}. */
@@ -346,21 +351,34 @@ export function fixtureSources(spec: {
   debt?: { readonly count: number } | { readonly error: string } | null
   /** workspace root; `null` = unresolvable; omitted = {@link FIXTURE_ROOT}. */
   root?: string | null
+  /** Workspace owner of a session (FSM-fallback root key); omitted = `ws-fixture`. */
+  owner?: string | undefined | null
 } = {}): VerdictSources {
   const defaultTasks: Record<string, FsmTaskLike> = {}
   if (spec.bindings !== undefined) {
     for (const entry of Object.values(spec.bindings)) {
-      if (entry !== undefined && entry !== null) defaultTasks[entry.taskRef] = { state: 'done', history: [{ event: 'E8' }] }
+      if (entry !== undefined && entry !== null && 'taskRef' in entry && typeof entry.taskRef === 'string') defaultTasks[entry.taskRef] = { state: 'done', history: [{ event: 'E8' }] }
     }
   } else {
     defaultTasks[FIXTURE_TASK_REF] = { state: 'done', history: [{ event: 'E8' }] }
   }
   const root = spec.root === undefined ? FIXTURE_ROOT : spec.root
   const save = spec.save === undefined ? FIXTURE_SAVE_GREEN : spec.save
+  const toOutcome = (entry: AliveBinding | { readonly kind: 'dead'; readonly taskRef?: string; readonly workspaceId?: string } | undefined | null): BindingOutcome | null => {
+    if (entry === null) return null
+    if (entry === undefined) return { kind: 'none' }
+    if ('kind' in entry) {
+      return { kind: 'dead', taskRef: entry.taskRef ?? FIXTURE_TASK_REF, workspaceId: entry.workspaceId ?? 'ws-fixture' }
+    }
+    return { kind: 'alive', taskRef: entry.taskRef, workspaceId: entry.workspaceId }
+  }
   return {
     async binding(sessionId: string) {
-      if (spec.bindings === undefined) return { taskRef: FIXTURE_TASK_REF, workspaceId: 'ws-fixture' }
-      return spec.bindings[sessionId]
+      if (spec.bindings === undefined) return { kind: 'alive', taskRef: FIXTURE_TASK_REF, workspaceId: 'ws-fixture' }
+      return toOutcome(spec.bindings[sessionId])
+    },
+    workspaceOf() {
+      return spec.owner === undefined ? 'ws-fixture' : spec.owner
     },
     workspaceRoot() {
       return root ?? undefined

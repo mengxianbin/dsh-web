@@ -1,10 +1,12 @@
 /**
- * S2 archive execution leg (fsm-seam-archive-build-1125, 判据②): real
- * transition/ack handlers over a real FsmStore, with the leg's fetch injected
- * so every archive POST is observable —
+ * S2 archive execution leg (fsm-seam-archive-build-1125 判据, revised by
+ * archive-reliable-managed-1128 B-⑧⑨): real transition/ack handlers over a
+ * real FsmStore, with the leg's fetch injected so every archive POST is
+ * observable —
  *   触发① 根落 done → E18 自动补发（pendingAck + 黄档，通知面断头接通）
- *   触发② 父落 done → archive POST 带非空 childSessions（父收口即归子）
- *   触发③ ack E19 成功 → 归根会话（ids 非空、actor=渠道名 fsm-host、无 force）
+ *   触发② 记录落 done → 归该记录自己的会话（ids 非空、managedOnly=true、
+ *         actor=fsm-host、无 force；`[/]` 非终态永不触发）
+ *   触发③ 已退役：ack E19 不再打归档 POST（人回执只管通知面）
  * 失败面 = 留痕不回滚 + 连续 3 败降级只留痕 + seal 红逐 id 跳过不计败。
  */
 import { describe, expect, it, vi } from 'vitest'
@@ -79,7 +81,7 @@ async function call(route: Route, payload: unknown): Promise<{ status: number; b
 
 interface ArchiveCall {
   url: string
-  body: { ids: string[]; actor: string; force?: unknown }
+  body: { ids: string[]; actor: string; force?: unknown; managedOnly?: unknown }
 }
 
 /** A leg whose POSTs are captured; every id answers `ok` unless overridden. */
@@ -138,7 +140,7 @@ async function seedActive(
 const GREEN_E8 = { evidence: { readings: [{ name: 'vitest', ok: true }, { name: 'typecheck', ok: true }], writer: 'acceptance-gate' } }
 
 describe('S2 archive execution leg (event-driven triggers → POST /archive)', () => {
-  it('判据②: 根 done → E18 pendingAck → ack E19 → archive POST ids 非空 + actor=fsm-host + 无 force', async () => {
+  it('判据②(B-⑧⑨): 根落 done → E18 补发 + 立即归自己会话（managedOnly=true）；ack E19 不再打 POST', async () => {
     const { leg, calls } = capturingLeg()
     const t = setup(leg)
     try {
@@ -152,27 +154,28 @@ describe('S2 archive execution leg (event-driven triggers → POST /archive)', (
       expect(e8.body.record?.pendingAck).toBe(true)
       expect(e8.body.record?.history?.some((h) => h.event === 'E18')).toBe(true)
       expect(t.store.load().tasks[ROOT_REF]?.queue).toBe('yellow')
-      expect(calls).toHaveLength(0) // 根留人归：回执前不归
+      await leg.idle()
+
+      // 触发②: 终态即归自己的会话（旧「回执前不归 + E19 后归」二阶腿退役）。
+      expect(calls).toHaveLength(1)
+      expect(calls[0].url).toContain('/api/dsh-session-archive/archive')
+      expect(calls[0].body.ids).toEqual(['session-root-1'])
+      expect(calls[0].body.actor).toBe(ARCHIVE_ACTOR)
+      expect(calls[0].body.actor).not.toMatch(/^session-/) // 反例：actor 不得是会话 id（identity-denied 必现）
+      expect(calls[0].body.force).toBeUndefined() // seal 红不 force
+      expect(calls[0].body.managedOnly).toBe(true) // 托管档闸 (B-⑧)
 
       const ack = await call(t.ack, { taskRef: ROOT_REF })
       expect(ack.status).toBe(200)
       expect(ack.body.record?.pendingAck).toBe(false)
       await leg.idle()
-
-      // 触发③: E19 收据后归根会话。
-      expect(calls).toHaveLength(1)
-      expect(calls[0].url).toContain('/api/dsh-session-archive/archive')
-      expect(calls[0].body.ids).toEqual(['session-root-1'])
-      expect(calls[0].body.ids.length).toBeGreaterThan(0)
-      expect(calls[0].body.actor).toBe(ARCHIVE_ACTOR)
-      expect(calls[0].body.actor).not.toMatch(/^session-/) // 反例：actor 不得是会话 id（identity-denied 必现）
-      expect(calls[0].body.force).toBeUndefined() // seal 红不 force
+      expect(calls).toHaveLength(1) // 触发③退役：E19 回执不再归档
     } finally {
       t.cleanup()
     }
   })
 
-  it('判据②: 父归 childSessions 非空路径在场（父落 done → POST ids = 子会话，父自身不入）', async () => {
+  it('判据②(B-⑨): 父落 done → POST ids = 父自己的会话（父归子腿退役，子会话由子记录终态自归）', async () => {
     const { leg, calls } = capturingLeg()
     const t = setup(leg)
     try {
@@ -186,11 +189,37 @@ describe('S2 archive execution leg (event-driven triggers → POST /archive)', (
       await leg.idle()
 
       expect(calls).toHaveLength(1)
-      expect(calls[0].body.ids.length).toBeGreaterThan(0)
-      expect([...calls[0].body.ids].sort()).toEqual(['session-child-1', 'session-child-2'])
-      expect(calls[0].body.ids).not.toContain('session-parent-1') // 父自身等 E19（触发③）
+      expect(calls[0].body.ids).toEqual(['session-parent-1']) // 自归，不再代归子
+      expect(calls[0].body.ids).not.toContain('session-child-1')
+      expect(calls[0].body.ids).not.toContain('session-child-2')
       expect(calls[0].body.actor).toBe(ARCHIVE_ACTOR)
       expect(calls[0].body.force).toBeUndefined()
+      expect(calls[0].body.managedOnly).toBe(true)
+
+      // 子记录自己落 done → 各归各的会话。
+      const childDone = await call(t.transition, { taskRef: CHILD_REFS[0], event: 'E8', ...GREEN_E8 })
+      expect(childDone.status).toBe(200)
+      await leg.idle()
+      expect(calls).toHaveLength(2)
+      expect(calls[1].body.ids).toEqual(['session-child-1'])
+    } finally {
+      t.cleanup()
+    }
+  })
+
+  it('判据②(B-⑧): 非终态（active）转移不触发归档 POST（`[/]` 永不自动归档）', async () => {
+    const { leg, calls } = capturingLeg()
+    const t = setup(leg)
+    try {
+      await seedScope(t)
+      await seedActive(t, ROOT_REF, 'session-root-1')
+
+      // E3 拦回 backlog（非终态）→ 零 POST。
+      const e3 = await call(t.transition, { taskRef: ROOT_REF, event: 'E3' })
+      expect(e3.status).toBe(200)
+      expect(e3.body.record?.state).toBe('backlog')
+      await leg.idle()
+      expect(calls).toHaveLength(0)
     } finally {
       t.cleanup()
     }

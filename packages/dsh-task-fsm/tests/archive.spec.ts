@@ -1,6 +1,7 @@
 /**
- * Archive layering + terminal notification specs (design §5): 子 worker 父归,
- * 根 worker 留人归, 根终态入队待查收通知（黄档）.
+ * Archive layering + terminal notification specs (design §5, B-⑨ 修订):
+ * 归档面 = 记录终态归自己的会话（managedOnly 托管档闸）, 根只多 E18 通知面;
+ * 父归子与 E19 二阶归档退役, leaveToHuman 已废.
  */
 import { describe, expect, it } from 'vitest'
 import { archivePlan, childrenOf, pendingReceipts } from '../src/core/archive.ts'
@@ -40,11 +41,12 @@ describe('§5 归档分层', () => {
     expect(plan.childSessions).toEqual(['session-a', 'session-b'])
   })
 
-  it('a root terminal awaiting receipt → notify (黄档) + 留人归', () => {
+  it('a root terminal awaiting receipt → notify (黄档); 归档授权不再挂 leaveToHuman', () => {
     const file = fileWith([task('tasks.md#root', { root: true, state: 'done', pendingAck: true })])
     const plan = archivePlan(file, 'tasks.md#root')
     expect(plan.notify).toBe(true)
-    expect(plan.leaveToHuman).toBe(true)
+    // B-⑨: leaveToHuman 已废 — 归档由「记录落 done → 自己的会话 + managedOnly」触发。
+    expect('leaveToHuman' in plan).toBe(false)
   })
 
   it('a root without pendingAck → no notify (E18 not yet fired)', () => {
@@ -57,7 +59,6 @@ describe('§5 归档分层', () => {
     const plan = archivePlan(file, 'tasks.md#sub')
     expect(plan.root).toBe(false)
     expect(plan.notify).toBe(false)
-    expect(plan.leaveToHuman).toBe(false)
   })
 
   it('cancelled roots do not notify (通知只对 [x])', () => {
@@ -67,7 +68,7 @@ describe('§5 归档分层', () => {
 
   it('unknown taskRef yields an inert plan (no crash, no archive)', () => {
     expect(archivePlan(emptyFsmFile(), 'tasks.md#ghost')).toEqual({
-      taskRef: 'tasks.md#ghost', root: true, children: [], childSessions: [], leaveToHuman: false, notify: false,
+      taskRef: 'tasks.md#ghost', root: true, children: [], childSessions: [], notify: false,
     })
   })
 })

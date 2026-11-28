@@ -6,7 +6,7 @@
  * @module @linxin666/dsh-session-archive/client/archive-controller
  */
 
-import type { ArchiveSessionRow, BatchResponse, DeletePlanView, OpResult } from '../core/types.ts'
+import type { ArchiveSessionRow, BatchResponse, DeletePlanView, ManagedStateRow, OpResult } from '../core/types.ts'
 import { clientProtectedReason, planDelete } from '../core/cascade.ts'
 import { createArchiveApi, type ArchiveApi } from './api.ts'
 import { createArchiveStore, type ArchiveStoreInstance, type BatchKind } from './archive-store.ts'
@@ -221,6 +221,25 @@ export class ArchiveController {
     } catch {
       actions.setAutoPreview(null, false)
     }
+  }
+
+  /**
+   * 托管档 query (2026-11-28, B-⑦): effective mode for a set of rows.
+   * Rejects when the host's mode store is unreadable — the UI must show the
+   * failure, never a default rendered as a fact (fail-closed).
+   */
+  loadManaged(ids: readonly string[]): Promise<ManagedStateRow[]> {
+    if (ids.length === 0) return Promise.resolve([])
+    return this.api.managedState([...ids])
+  }
+
+  /**
+   * 托管档 write (2026-11-28, B-⑦): flip one row's override and return its
+   * new effective state (`'default'` clears the override).
+   */
+  async setManaged(id: string, mode: 'managed' | 'non-managed' | 'default'): Promise<ManagedStateRow | undefined> {
+    const rows = await this.api.setManaged([id], mode)
+    return rows.find((row) => row.id === id)
   }
 
   async runAuto(kind: 'archive' | 'delete'): Promise<void> {
