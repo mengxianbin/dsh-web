@@ -87,7 +87,7 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), 'fsm-seam-'))
     store = new FsmStore(join(dir, 'task-fsm-state.json'))
-    const fsmRoutes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3 })
+    const fsmRoutes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true })
     // Scratch loopback server hosting the REAL fsm routes; every request is
     // recorded — the create/transition pair is the log face of 判据①.
     const scratch = createServer((req, res) => {
