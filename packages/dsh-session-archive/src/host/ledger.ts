@@ -24,8 +24,12 @@ import type { RunStats } from '../core/types.ts'
  *   C3) — either `force:true + reason` through `POST /archive`, or the native
  *   dialog's `POST /archive-override` write-back. The reason travels in
  *   {@link LedgerEntry.reason}, the seal judgement in {@link LedgerEntry.seal}.
+ * - `managed`: an automatic archive performed under the session's managed-mode
+ *   setting (托管档, 2026-11-28) — only reached through `source:'managed'`
+ *   callers, so the four-tuple gate still runs and non-managed sessions are
+ *   skipped instead of archived.
  */
-export type LedgerSource = 'manual' | 'auto' | 'observed' | 'override'
+export type LedgerSource = 'manual' | 'auto' | 'observed' | 'override' | 'managed'
 
 /** One archive-time record. The ledger stays the only archive-time fact source. */
 export interface LedgerEntry {
@@ -106,10 +110,10 @@ export function deserializeLedger(raw: string): LedgerDocument {
     if (typeof entry.archivedAt !== 'number' || !Number.isFinite(entry.archivedAt)) continue
     // Documents written before `observed`/`override` existed keep deserializing
     // unchanged; an unknown source is still dropped. `override` (added with the
-    // seal gate, 2026-10-28) MUST survive this whitelist: dropping it here
-    // would be downgrade-lost accounting — see the note in deserializeLedger's
-    // callers and the README "Downgrade note".
-    if (entry.source !== 'manual' && entry.source !== 'auto' && entry.source !== 'observed' && entry.source !== 'override') continue
+    // seal gate, 2026-10-28) and `managed` (托管档, 2026-11-28) MUST survive this
+    // whitelist: dropping it here would be downgrade-lost accounting — see the
+    // note in deserializeLedger's callers and the README "Downgrade note".
+    if (entry.source !== 'manual' && entry.source !== 'auto' && entry.source !== 'observed' && entry.source !== 'override' && entry.source !== 'managed') continue
     const restored: LedgerEntry = { archivedAt: entry.archivedAt, source: entry.source }
     if (typeof entry.reason === 'string' && entry.reason !== '') restored.reason = entry.reason
     if (typeof entry.seal === 'string' && entry.seal !== '') restored.seal = entry.seal

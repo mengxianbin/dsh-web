@@ -1,10 +1,11 @@
 /**
  * Archive execution leg — S2 (fsm-seam-archive-build-1125, 方案 = 调查档 §3.2):
- * the HTTP half of the three event-driven triggers. Trigger① (root lands done
- * → auto E18) runs inline in the transition route; this module owns the two
- * `POST /api/dsh-session-archive/archive {ids, actor}` calls —
- *   触发② 父落 done → 父归 archivePlan().childSessions（父收口即归子，§5）
- *   触发③ ack E19 成功 → 归根会话自己（leaveToHuman = 人查收回执是归档授权闸）
+ * the HTTP half of the event-driven triggers. Trigger① (root lands done
+ * → auto E18) runs inline in the transition route; this module owns the
+ * `POST /api/dsh-session-archive/archive {ids, actor, managedOnly}` call —
+ *   触发② 记录落 done → 归该记录自己的会话（archive-reliable-managed-1128 B-⑧⑨：
+ *   终态才触发、`[/]` 永不；managedOnly = 托管档闸，非托管 id 逐 id `not-managed`
+ *   跳过等人工；父归子与 E19 二阶归档两条旧腿已退役）
  * actor = 宿主渠道名 `fsm-host`（identity.ts 渠道名分支 = human 级授权；⛔ 不改
  * identity 裁决表本体，AGENTS #12）。绝不传 `force`：seal 红/UNKNOWN 的 id 由
  * 归档服务逐 id `seal-required` 跳过（不连坐、不 force，force 归人）。
@@ -64,7 +65,7 @@ export class ArchiveLeg {
    * previous one — the archive service holds a global lock (BusyError 409 on
    * overlap), so concurrent triggers must not race each other.
    * @param taskRef - the FSM record being closed (failure-counter key).
-   * @param ids - session ids straight from archivePlan (mechanical input only).
+   * @param ids - session ids the closing record names (mechanical input only).
    * @param origin - loopback origin of this request's own server.
    * @returns the run promise (never rejects).
    */
@@ -97,13 +98,16 @@ export class ArchiveLeg {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         // ⛔ 不带 force：seal 红/UNKNOWN 由服务逐 id seal-required 跳过（seal 红不 force）。
-        body: JSON.stringify({ ids: [...ids], actor: ARCHIVE_ACTOR }),
+        // managedOnly = 托管档闸 (B-⑧)：服务逐 id 拒非托管（`not-managed`）。
+        body: JSON.stringify({ ids: [...ids], actor: ARCHIVE_ACTOR, managedOnly: true }),
         signal: AbortSignal.timeout(this.timeoutMs),
       })
       if (response.status !== 200) throw new Error(`archive HTTP ${response.status}`)
       const body = await response.json().catch(() => ({})) as { results?: ArchiveOpResult[] }
       this.failures.delete(taskRef)
-      const noteworthy = (body.results ?? []).filter((row) => row.status !== 'ok')
+      // `not-managed` 是托管档的预期放行结果（非托管 = 等人工，不是错误），
+      // 静默不进 SKIP 日志；其余 skip 照旧逐 id 留痕。
+      const noteworthy = (body.results ?? []).filter((row) => row.status !== 'ok' && row.reason !== 'not-managed')
       if (noteworthy.length > 0) {
         // 逐 id 留痕：seal-required / identity-denied / not-found 等跳过不静默。
         const rows = noteworthy

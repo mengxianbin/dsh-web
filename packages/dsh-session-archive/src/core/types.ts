@@ -25,7 +25,20 @@ export type OpReason =
   | 'busy'
   | 'seal-required'
   | 'identity-denied'
+  | 'not-managed'
+  | 'managed-state-unreadable'
   | 'error'
+
+/** One row of the 托管档 query (`POST /managed` without mode) / write result. */
+export interface ManagedStateRow {
+  readonly id: string
+  /** Effective mode: the override when set, else the session-type default. */
+  readonly mode: 'managed' | 'non-managed'
+  /** Where the effective mode came from: a human override or the type default. */
+  readonly source: 'override' | 'default'
+  /** Session type behind the default: unrecorded = human. */
+  readonly sessionType: 'human' | 'bot-boss' | 'bot-worker'
+}
 
 /**
  * Seal (收口) verdict — the six-value grouping of the archive seal gate
@@ -124,7 +137,7 @@ export interface ArchiveSessionRow {
    * real archive moment. `override` marks a forced archive carrying an
    * explicit reason (contract C3).
    */
-  readonly archivedAtSource?: 'manual' | 'auto' | 'observed' | 'override'
+  readonly archivedAtSource?: 'manual' | 'auto' | 'observed' | 'override' | 'managed'
   /**
    * Forced-archive reason from the ledger entry (`source: "override"`),
    * surfaced so the inventory can show why an archive was forced (contract C3).

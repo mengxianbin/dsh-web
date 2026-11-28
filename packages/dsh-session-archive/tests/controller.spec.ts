@@ -74,6 +74,8 @@ function stubApi(overrides: Partial<ArchiveApi> = {}): { api: ArchiveApi; calls:
     },
     autoPreview: () => Promise.reject(new Error('not used')),
     autoRun: () => Promise.reject(new Error('not used')),
+    managedState: () => Promise.reject(new Error('not used')),
+    setManaged: () => Promise.reject(new Error('not used')),
     ...overrides,
   }
   return { api, calls }
