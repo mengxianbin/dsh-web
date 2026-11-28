@@ -22,6 +22,10 @@
  * task-fsm 路由不可达（fetch 失败 = status 0）同样拒派并写明 error。
  * @module dsh-session-dispatch/host/fsm-seam
  */
+import { createHash, createHmac } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { resolveDshHome } from '../dsh-home.ts'
 
 /** One loopback response from the task-fsm API (`status 0` = fetch failed). */
 export interface FsmSeamResponse {
@@ -104,14 +108,84 @@ export function planSeam(input: { taskRef: string; sessionClass: string; prompt:
   return { kind: 'run', scope, worktreePlan: planLine.slice(0, 500) }
 }
 
+/** b64url without padding (cookie codec, same as m-note dispatch-send.mjs). */
+const b64url = (buf: Buffer): string =>
+  Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+
+/**
+ * Browser-session secret out of `$DSH_HOME/.credentials.yaml`, record
+ * `client-connection/browser-session` — the very secret the webserver's
+ * `browser-auth` validates cookies with (recipe mirrors m-note
+ * `scripts/dsh/dispatch-send.mjs` / `f5-restore-probe.mjs`, keep in step).
+ * @returns the raw 32-byte secret.
+ * @throws when the record/secret is missing or not 32 bytes (mint fails loud).
+ */
+function readSessionSecret(): Buffer {
+  const raw = readFileSync(join(resolveDshHome(), '.credentials.yaml'), 'utf8')
+  const at = raw.indexOf('client-connection/browser-session')
+  if (at < 0) throw new Error('credential record not found: client-connection/browser-session')
+  const section = raw.slice(at, at + 600)
+  const match = section.match(/secret:\s*"?([A-Za-z0-9_-]+)"?/)
+  if (!match) throw new Error('secret not found in record section')
+  const secret = Buffer.from(match[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64')
+  if (secret.length !== 32) throw new Error(`secret length ${secret.length} != 32`)
+  return secret
+}
+
+/**
+ * Mint a browser-auth v1 cookie for one loopback origin (harness
+ * 0.2.3-alpha.2 flipped the route-auth default to `required`, so a bare
+ * internal fetch is answered 401 — the seam now authenticates itself).
+ * The authority is derived from the target origin, because the server
+ * validates the cookie name/value against the request's Host header.
+ * @param origin - loopback origin, e.g. `http://127.0.0.1:3080`.
+ * @returns the `dsh-auth-…=v1.<body>.<sig>` cookie pair.
+ */
+export function mintCookie(origin: string): string {
+  const authority = new URL(origin).host
+  const secret = readSessionSecret()
+  const issuedAt = Date.now()
+  const payload = { version: 1, authority, issuedAt, expiresAt: issuedAt + 3600 * 1000 }
+  const body = b64url(Buffer.from(JSON.stringify(payload), 'utf8'))
+  const sig = b64url(createHmac('sha256', secret).update(body).digest())
+  const name = 'dsh-auth-' + b64url(createHash('sha256').update(authority).digest())
+  return `${name}=v1.${body}.${sig}`
+}
+
+/**
+ * Cookie header for one loopback call — mint failure must stay loud but
+ * non-fatal: warn once with the reason, send the request unauthenticated,
+ * and let the server's 401 surface through the existing fail-closed gates
+ * (`fsm state unreadable (fail-closed): … status=401`).
+ * @param origin - loopback origin being called.
+ * @returns the cookie header value, or undefined when minting failed.
+ */
+function cookieHeaderFor(origin: string): string | undefined {
+  try {
+    return mintCookie(origin)
+  } catch (error) {
+    console.warn(
+      `[dsh-session-dispatch] loopback cookie mint failed (request goes unauthenticated, gate stays fail-closed): `
+      + `${error instanceof Error ? error.message : String(error)}`,
+    )
+    return undefined
+  }
+}
+
 /**
  * One loopback call against `/api/task-fsm/<path>` — module-scoped so the
- * factory below stays a pure binding; `status 0` = fetch failed.
+ * factory below stays a pure binding; `status 0` = fetch failed. Carries a
+ * self-minted browser-auth cookie (leg② dispatch-auth-401-1129): the host's
+ * own internal self-calls are ordinary requests to `auth: 'required'` routes.
  */
 async function fsmFetch(origin: string, path: string, init: RequestInit): Promise<FsmSeamResponse> {
   try {
+    const headers = new Headers(init.headers)
+    const cookie = cookieHeaderFor(origin)
+    if (cookie !== undefined) headers.set('cookie', cookie)
     const response = await fetch(`${origin}/api/task-fsm/${path}`, {
       ...init,
+      headers,
       signal: AbortSignal.timeout(5_000),
     })
     return { status: response.status, json: await response.json().catch(() => ({})) as Record<string, unknown> }
