@@ -43,20 +43,29 @@ afterEach(() => {
 })
 
 describe('resolveChromeProfile contract (three states, Go cdp_integration_test.go:233 sibling)', () => {
-  it('state 3: resolveConfig() with no config ends in .cdp (homedir/.cdp) when CHROME_PROFILE is unset', () => {
+  it('operator lands on homedir/.cdp when neither config nor CHROME_PROFILE is set', () => {
+    // Given CHROME_PROFILE is absent from the environment
+    // When resolveConfig() runs with no arguments
+    // Then the profile is homedir/.cdp — the contract's third state
     const resolved = resolveConfig()
     expect(resolved.profile.endsWith('.cdp')).toBe(true)
     expect(resolved.profile).toBe(path.join(os.homedir(), '.cdp'))
     expect(resolveChromeProfile()).toBe(path.join(os.homedir(), '.cdp'))
   })
 
-  it('state 2: CHROME_PROFILE env is respected while explicit config stays absent', () => {
+  it('operator lands on the CHROME_PROFILE value while explicit config stays absent', () => {
+    // Given CHROME_PROFILE points at a directory of the operator's choosing
+    // When the config resolves without an explicit chromeProfile
+    // Then the env value wins — the contract's second state
     process.env[ENV_KEY] = 'D:/profiles/from-env'
     expect(resolveConfig().profile).toBe('D:/profiles/from-env')
     expect(resolveChromeProfile()).toBe('D:/profiles/from-env')
   })
 
-  it('state 1: explicit chromeProfile wins over the env (highest priority)', () => {
+  it('operator lands on the explicit chromeProfile even while CHROME_PROFILE is set', () => {
+    // Given CHROME_PROFILE points elsewhere and the caller passes chromeProfile
+    // When the config resolves
+    // Then the explicit value wins — the contract's highest state
     process.env[ENV_KEY] = 'D:/profiles/from-env'
     expect(resolveConfig({ chromeProfile: 'D:/profiles/explicit' }).profile).toBe('D:/profiles/explicit')
     expect(resolveChromeProfile('D:/profiles/explicit')).toBe('D:/profiles/explicit')
@@ -64,7 +73,10 @@ describe('resolveChromeProfile contract (three states, Go cdp_integration_test.g
 })
 
 describe('src/ evicted-path literal gate', () => {
-  it('keeps m-note .local/chrome-profile out of live src code (comment lines exempt)', () => {
+  it('operator ships no live src line carrying the evicted m-note path (comments exempt)', () => {
+    // Given every source file under src/
+    // When each line is scanned for the evicted `local.chrome-profile` literal
+    // Then only comment lines may hit — live code hits fail the gate
     const files = readdirSync(SRC_DIR, { recursive: true, encoding: 'utf8' }) as string[]
     const hits: Array<{ file: string; line: number; text: string; comment: boolean }> = []
     for (const relative of files) {
