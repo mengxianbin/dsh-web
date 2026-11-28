@@ -66,7 +66,7 @@ async function call(route: Route, req: IncomingMessage): Promise<{ status: numbe
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'fsm-session-route-'))
   const store = new FsmStore(join(dir, 'task-fsm-state.json'))
-  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3 })
+  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true })
   const byPath = (p: string): Route => {
     const route = routes.find((r) => r.path === p)
     if (route === undefined) throw new Error(`route missing: ${p}`)

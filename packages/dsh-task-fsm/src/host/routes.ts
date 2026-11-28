@@ -48,6 +48,16 @@ export interface FsmRouteServices {
   /** G5 redisp breaker cap (design §6.1 N 建议初值 3, 判据归人). */
   maxRedisp: number
   /**
+   * Freeze master switch (freeze-master-switch-1128 分期3) — one key, three
+   * faces 同开同关: `false` refuses the human entries (wake / freeze-control)
+   * 403 loud + zero动作, and the session view projects `freezeEnabled: false`
+   * so the client hides its buttons; the watcher reads the same config key in
+   * index.ts. **Required, no silent-open default** — omitting it at a
+   * construction site is a compile error, which is what keeps the switch from
+   * going half-on (⛔ 禁只开冻结不解冻/只关托管留半截).
+   */
+  freezeEnabled: boolean
+  /**
    * S2 归档执行腿 (fsm-seam-archive-build-1125 §3.2): when absent, no E18
    * auto-notice and no archive POST ever fires — pre-leg deployments and
    * tests stay byte-identical.
@@ -266,7 +276,11 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         const file = store.load()
         const record = Object.values(file.tasks).find((r) => r.session?.id === id)
         if (record === undefined) { writeJson(res, 404, { ok: false, found: false }); return }
-        writeJson(res, 200, { ok: true, found: true, view: sessionView(record) })
+        // 分期3 总闸投影: the same key the routes and the watcher read rides
+        // the view, so the client gates its human entries without a second
+        // fetch (client gets config only via server projection — cordis
+        // client apply() has no config channel).
+        writeJson(res, 200, { ok: true, found: true, view: { ...sessionView(record), freezeEnabled: services.freezeEnabled } })
       } catch (error) {
         writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }
@@ -538,6 +552,14 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
     handler: async (req, res) => {
       if (!fenced(req, res)) return
       if (req.method !== 'POST') { writeJson(res, 405, { ok: false, error: 'method not allowed: use POST' }); return }
+      if (services.freezeEnabled === false) {
+        // 总闸关态 (freeze-master-switch-1128 分期3): 人解面同键拒绝 — loud,
+        // zero动作 (机检③ 关态三面全拒). Checked before the body so the
+        // refusal does not depend on payload shape.
+        console.warn('[task-fsm] wake REFUSED status=403 gate=sessionFreezeEnabled=false')
+        writeJson(res, 403, { ok: false, error: 'freeze master switch off (sessionFreezeEnabled=false)' })
+        return
+      }
       let body: Record<string, unknown> | undefined
       try { body = isObject(await readBoundedJson(req, BODY_MAX_BYTES)) } catch { /* fallthrough */ }
       const taskRef = typeof body?.taskRef === 'string' ? body.taskRef : ''
@@ -787,6 +809,14 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
     handler: async (req, res) => {
       if (!fenced(req, res)) return
       if (req.method !== 'POST') { writeJson(res, 405, { ok: false, error: 'method not allowed: use POST' }); return }
+      if (services.freezeEnabled === false) {
+        // 总闸关态 (freeze-master-switch-1128 分期3): 人冻面同键拒绝 — loud,
+        // zero动作 (机检③ 关态三面全拒), before the body so no payload shape
+        // can slip past a closed switch.
+        console.warn('[task-fsm] freeze-control REFUSED status=403 gate=sessionFreezeEnabled=false')
+        writeJson(res, 403, { ok: false, error: 'freeze master switch off (sessionFreezeEnabled=false)' })
+        return
+      }
       let body: Record<string, unknown> | undefined
       try { body = isObject(await readBoundedJson(req, BODY_MAX_BYTES)) } catch { /* fallthrough */ }
       const taskRef = typeof body?.taskRef === 'string' ? body.taskRef : ''

@@ -422,6 +422,37 @@ describe('human entries on the frozen card (分期2: 人解 + 人冻)', () => {
   })
 })
 
+// freeze-master-switch-1128 分期3: one key, three faces 同开同关. The host
+// projects `freezeEnabled` on the session view (the client has no config
+// channel); false = the whole human action block does not render — 0动作 on
+// the card — while the readonly snapshot itself stays (it is not gated).
+describe('freeze master switch on the card (分期3: 总闸)', () => {
+  const match: FsmFrozenMatch = { sessionId: 'session-1', mode: 'frozen', reason: '等前置：#hibernate-wake-1122 未终态' }
+
+  it('关态 freezeEnabled:false hides the whole action block (0动作)', async () => {
+    const base = sessionView('frozen')
+    fetchMock.mockResolvedValue(jsonOk({ ...base, view: { ...base.view, freezeEnabled: false } }))
+    await lookupFsmView('session-1')
+    render(<FsmFrozenComposer matched={match} />)
+    // Neither entry renders: no buttons at all, no wake-row explanation.
+    expect(screen.queryByRole('button')).toBeNull()
+    expect(screen.queryByText('唤醒：前置终态到达 / 配额空（两触发自动解冻）')).toBeNull()
+    expect(screen.queryByText(/已标记人冻/)).toBeNull()
+    // The readonly card is not gated — the snapshot still renders.
+    expect(screen.getByRole('status').textContent).toContain('会话已冻结')
+  })
+
+  it('开态 freezeEnabled:true keeps both entries (same key, opposite face)', async () => {
+    const base = sessionView('frozen')
+    fetchMock.mockResolvedValue(jsonOk({ ...base, view: { ...base.view, freezeEnabled: true } }))
+    await lookupFsmView('session-1')
+    render(<FsmFrozenComposer matched={match} />)
+    expect(screen.getAllByRole('button')).toHaveLength(2)
+    expect(screen.getByRole('button', { name: /解冻/ })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /人冻/ })).toBeTruthy()
+  })
+})
+
 describe('FsmFrozenWatcher (invisible freshness poll)', () => {
   it('renders nothing and fetches immediately, then on every tick', async () => {
     vi.useFakeTimers()

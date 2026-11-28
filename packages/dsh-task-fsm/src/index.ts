@@ -30,8 +30,15 @@ export interface Config {
   enabled?: boolean
   /** G5 redisp circuit-breaker cap (design §6.1 N 建议初值 3, 判据归人). */
   maxRedisp?: number
-  /** Memory-floor watcher switch — the §6.4 dual-threshold E7/E4 trigger (freeze-reclaim-phase2-1127, default on). */
-  memFloorWatcher?: boolean
+  /**
+   * Freeze master switch (freeze-master-switch-1128 分期3; renamed from
+   * memFloorWatcher — a watcher is one sub-part of the feature, not the
+   * feature itself, and "floor" never named it): one key gates the three
+   * faces 同开同关 — human-freeze entry, human-thaw (wake) entry and the
+   * §6.4 dual-threshold watcher. Default on; the profile pins false until
+   * all three land together (攒窗).
+   */
+  sessionFreezeEnabled?: boolean
   /** Free-memory floor as a ratio of total (default 0.10, 地板值零改 — reported reading only since §6.4). */
   memFloorRatio?: number
   /** Watcher period ms — clamped to ≥30s regardless of config (判据③). */
@@ -45,7 +52,7 @@ export interface Config {
 export const Config: z<Config> = z.object({
   enabled: z.boolean().default(true),
   maxRedisp: z.number().default(3),
-  memFloorWatcher: z.boolean().default(true),
+  sessionFreezeEnabled: z.boolean().default(true),
   memFloorRatio: z.number().default(DEFAULT_FLOOR_RATIO),
   memFloorPeriodMs: z.number().default(DEFAULT_WATCH_PERIOD_MS),
   memFloorTimeAxisMs: z.number().default(DEFAULT_TIME_AXIS_MS),
@@ -62,13 +69,13 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
     // （触发① E18 在 transition 路由内原子补发，触发②③ 走本腿 POST archive；
     // actor = 渠道名 fsm-host、seal 红不 force、失败留痕不回滚）。
     const leg = parsed.archiveLeg === false ? undefined : new ArchiveLeg()
-    const routes = makeTaskFsmRoutes({ store, dshHome, maxRedisp: parsed.maxRedisp ?? 3, ...(leg === undefined ? {} : { leg }) })
+    const routes = makeTaskFsmRoutes({ store, dshHome, maxRedisp: parsed.maxRedisp ?? 3, freezeEnabled: parsed.sessionFreezeEnabled ?? true, ...(leg === undefined ? {} : { leg }) })
     const disposers = routes.map((route) => ctx.webServer.register(route))
     // §6.4 双阈值扳机 (freeze-reclaim-phase2-1127): bounded low-frequency
     // watcher; period is clamped ≥30s inside the class, reads are os.freemem-class
     // (zero subprocess) and every anomaly fails open.进场 800M 冻结 / 中带死区 /
     // 唤醒 1600M 放行, each line held ≥30s (memFloorTimeAxisMs) before acting.
-    const watcher = parsed.memFloorWatcher === false ? null : new MemFloorWatcher({
+    const watcher = parsed.sessionFreezeEnabled === false ? null : new MemFloorWatcher({
       store,
       dshHome,
       maxRedisp: parsed.maxRedisp ?? 3,

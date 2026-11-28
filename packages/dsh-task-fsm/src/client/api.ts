@@ -58,6 +58,15 @@ export interface FsmSessionView {
   session?: { id: string; mode: 'active' | 'frozen' | 'locked'; reason: string }
   subreasons: FsmSubReasons
   pendingAck: boolean
+  /**
+   * Freeze master switch as projected by GET /api/task-fsm/session
+   * (freeze-master-switch-1128 分期3): false = the human freeze/thaw entries
+   * on the frozen card are gated off — same config key as the host routes and
+   * the watcher (one switch, three faces 同开同关). Optional with absent =
+   * open, mirroring the config schema's default(true): only an explicit false
+   * closes it, and the routes enforce server-side either way.
+   */
+  freezeEnabled?: boolean
 }
 
 const cache = new Map<string, FsmSessionView | null>()

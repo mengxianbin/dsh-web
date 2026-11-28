@@ -109,6 +109,7 @@ function setup(sealCheck?: SealCheckFake) {
     store,
     dshHome: dir,
     maxRedisp: 3,
+    freezeEnabled: true,
     ...(sealCheck === undefined ? {} : { sealCheck }),
   })
   const byPath = (p: string): Route => {

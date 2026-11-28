@@ -68,7 +68,7 @@ function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'fsm-e8-route-'))
   const file = join(dir, 'task-fsm-state.json')
   const store = new FsmStore(file)
-  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3 })
+  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true })
   const byPath = (p: string): Route => {
     const route = routes.find((r) => r.path === p)
     if (route === undefined) throw new Error(`route missing: ${p}`)

@@ -81,7 +81,7 @@ async function post(route: Route, payload: unknown, host = '127.0.0.1:3080'): Pr
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'fsm-session-attach-'))
   const store = new FsmStore(join(dir, 'task-fsm-state.json'))
-  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3 })
+  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true })
   const byPath = (p: string): Route => {
     const route = routes.find((r) => r.path === p)
     if (route === undefined) throw new Error(`route missing: ${p}`)
@@ -310,7 +310,7 @@ describe('POST /api/task-fsm/session/attach (session 挂载口)', () => {
       await seed(t, PARENT_REF, 'attach 夹具·父')
       await seed(t, CHILD_REF, 'attach 夹具·子')
       // 父记录挂 parent 边（parent 路由既有语义）→ 子记录归入 children。
-      const parentRoute = makeTaskFsmRoutes({ store: t.store, dshHome: '', maxRedisp: 3 })
+      const parentRoute = makeTaskFsmRoutes({ store: t.store, dshHome: '', maxRedisp: 3, freezeEnabled: true })
         .find((r) => r.path === '/api/task-fsm/parent')
       if (parentRoute === undefined) throw new Error('parent route missing')
       expect((await post(parentRoute, { taskRef: CHILD_REF, parent: PARENT_REF })).status).toBe(200)

@@ -125,7 +125,7 @@ describe('E2 退役 · 发射面（路由拒绝，容忍只读不回写）', () 
     try {
       const store = new FsmStore(join(dir, 'task-fsm-state.json'))
       store.save(legacyFile())
-      const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3 })
+      const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true })
       const transition = routes.find((r) => r.path === '/api/task-fsm/transition')
       if (transition === undefined) throw new Error('transition route missing')
 

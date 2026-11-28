@@ -51,6 +51,12 @@ export function FsmFrozenComposer({ matched }: FsmFrozenComposerProps) {
   const view: FsmSessionView | null | undefined = peekFsmView(matched.sessionId)
   const sub = view?.subreasons
   const taskRef = view?.taskRef ?? ''
+  // 分期3 总闸 (freeze-master-switch-1128): the whole human action block —
+  // wake row, both buttons, the human-freeze confirmation line and the alert
+  // line — renders only while the host projects the master switch open
+  // (absent = open, see FsmSessionView.freezeEnabled). 关态 = 整块不渲染,
+  // 0动作; the routes refuse 403 anyway (defense in depth, 机检③).
+  const humanEntries = taskRef !== '' && view?.freezeEnabled !== false
   const [pending, setPending] = useState<'wake' | 'freeze' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [marked, setMarked] = useState(false)
@@ -116,8 +122,8 @@ export function FsmFrozenComposer({ matched }: FsmFrozenComposerProps) {
           )}
         </>
       )}
-      <div className={css.frozenWake}>{t('fsm.frozen.wake')}</div>
-      {taskRef !== '' && (
+      {humanEntries && <div className={css.frozenWake}>{t('fsm.frozen.wake')}</div>}
+      {humanEntries && (
         <div className={css.frozenActions}>
           <button
             type="button"
@@ -137,8 +143,8 @@ export function FsmFrozenComposer({ matched }: FsmFrozenComposerProps) {
           </button>
         </div>
       )}
-      {marked && <div className={css.frozenMarked}>{t('fsm.frozen.freezeOk')}</div>}
-      {error !== null && <div className={css.frozenError} role="alert">{error}</div>}
+      {humanEntries && marked && <div className={css.frozenMarked}>{t('fsm.frozen.freezeOk')}</div>}
+      {humanEntries && error !== null && <div className={css.frozenError} role="alert">{error}</div>}
     </div>
   )
 }
