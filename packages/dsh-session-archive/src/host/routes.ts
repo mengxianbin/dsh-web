@@ -304,8 +304,13 @@ export function makeArchiveRoute(service: ArchiveService): WebRoute {
         writeJson(res, 400, { ok: false, error: 'force requires a non-empty reason' })
         return
       }
+      // 托管档 (2026-11-28, B-⑧): `managedOnly:true` routes the batch through
+      // source `managed` — the service then refuses non-managed ids with
+      // `not-managed` and runs the same four-tuple gate. Force and managed are
+      // orthogonal (a forced managed batch still archives only managed ids).
+      const managedOnly = record.managedOnly === true
       try {
-        const response = await service.archive(body.ids, 'manual', body.currentSessionId, body.actor, forced ? { force: { reason } } : {})
+        const response = await service.archive(body.ids, managedOnly ? 'managed' : 'manual', body.currentSessionId, body.actor, forced ? { force: { reason } } : {})
         writeJson(res, 200, response, { 'cache-control': 'no-store' })
       } catch (error) {
         if (error instanceof BusyError) {
@@ -376,6 +381,57 @@ export function makeUnarchiveRoute(service: ArchiveService): WebRoute {
   return batchRoute(service, `${ARCHIVE_API_PREFIX}/unarchive`, (body) => service.unarchive(body.ids))
 }
 
+/**
+ * `POST /managed` (托管档, 2026-11-28, B-⑦): the bidirectional human
+ * override face. Body `{ids}` alone queries the effective mode per id
+ * (override ?? session-type default); body `{ids, mode}` writes —
+ * `mode: 'managed' | 'non-managed'` sets the override, `mode: 'default'`
+ * clears it so the type default applies again. An unreadable mode store is a
+ * loud 500 (fail-closed: never render a default as if it were a fact).
+ */
+export function makeManagedRoute(service: ArchiveService): WebRoute {
+  return {
+    kind: 'exact',
+    path: `${ARCHIVE_API_PREFIX}/managed`,
+    handler: async (req, res) => {
+      if (!fenced(req, res)) return
+      if (req.method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: 'method not allowed' })
+        return
+      }
+      let record: Record<string, unknown>
+      try {
+        record = bodyRecord(await readBody(req))
+      } catch (error) {
+        writeJson(res, 400, { ok: false, error: errorDetail(error) })
+        return
+      }
+      const ids = idList(record.ids)
+      if (ids.length === 0) {
+        writeJson(res, 400, { ok: false, error: 'no session ids' })
+        return
+      }
+      if (ids.length > 20_000) {
+        writeJson(res, 413, { ok: false, error: 'too many session ids' })
+        return
+      }
+      const hasMode = Object.hasOwn(record, 'mode')
+      if (hasMode && record.mode !== 'managed' && record.mode !== 'non-managed' && record.mode !== 'default') {
+        writeJson(res, 400, { ok: false, error: "mode must be 'managed', 'non-managed' or 'default'" })
+        return
+      }
+      try {
+        const rows = hasMode
+          ? await service.setManaged(ids, record.mode as 'managed' | 'non-managed' | 'default')
+          : await service.managedState(ids)
+        writeJson(res, 200, { ok: true, results: rows }, { 'cache-control': 'no-store' })
+      } catch (error) {
+        writeJson(res, 500, { ok: false, error: errorDetail(error) })
+      }
+    },
+  }
+}
+
 export function makeDeleteRoute(service: ArchiveService): WebRoute {
   return batchRoute(service, `${ARCHIVE_API_PREFIX}/delete`, (body) => service.deleteSessions(body.ids, {
     currentSessionId: body.currentSessionId,
@@ -444,5 +500,6 @@ export function makeArchiveRoutes(service: ArchiveService): WebRoute[] {
     makeAutoRunRoute(service),
     makeSealCheckRoute(service),
     makeArchiveOverrideRoute(service),
+    makeManagedRoute(service),
   ]
 }

@@ -16,7 +16,7 @@ import {
   AUTO_DELETE_DAYS_MIN,
   validateDays,
 } from '../core/config.ts'
-import type { ArchiveSessionRow } from '../core/types.ts'
+import type { ArchiveSessionRow, ManagedStateRow } from '../core/types.ts'
 import { filterRows, PAGE_SIZE, selectionSummary, sortRows, type SortDir, type SortKey } from '../core/selection.ts'
 import type { ArchiveController } from './archive-controller.ts'
 import { formatBytes, formatTime, BatchDialog, DeleteConfirmDialog, PreviewDialog } from './dialogs.tsx'
@@ -77,6 +77,54 @@ export function SessionArchiveCard(props: SessionArchiveProps): ReactNode {
   const shown = filtered.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE)
   const busy = ui.batch !== null && ui.batch.running
 
+  // 托管档 (2026-11-28, B-⑦): effective mode for the rows on THIS page —
+  // one batched query per page window (no per-row spam, no polling). An
+  // unreadable mode store keeps the buttons in their unknown/disabled face
+  // (fail-closed: a default never renders as a fact).
+  const pageKey = shown.map((row) => row.id).join(',')
+  const [managed, setManaged] = useState<Record<string, ManagedStateRow>>({})
+  const [managedError, setManagedError] = useState<string | null>(null)
+  useEffect(() => {
+    const ids = pageKey === '' ? [] : pageKey.split(',')
+    if (ids.length === 0) {
+      setManaged({})
+      setManagedError(null)
+      return
+    }
+    let cancelled = false
+    controller.loadManaged(ids)
+      .then((stateRows) => {
+        if (cancelled) return
+        const next: Record<string, ManagedStateRow> = {}
+        for (const stateRow of stateRows) next[stateRow.id] = stateRow
+        setManaged(next)
+        setManagedError(null)
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return
+        setManaged({})
+        setManagedError(error instanceof Error ? error.message : String(error))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [controller, pageKey])
+
+  const flipManaged = (row: ArchiveSessionRow): void => {
+    const current = managed[row.id]
+    if (current === undefined) return
+    const next = current.mode === 'managed' ? 'non-managed' : 'managed'
+    void controller.setManaged(row.id, next)
+      .then((updated) => {
+        if (updated === undefined) return
+        setManaged((previous) => ({ ...previous, [updated.id]: updated }))
+        setManagedError(null)
+      })
+      .catch((error: unknown) => {
+        setManagedError(error instanceof Error ? error.message : String(error))
+      })
+  }
+
   const workspaceTitle = (id: string): string => workspaces.find((workspace) => workspace.id === id)?.title ?? id
 
   const onSelectAll = (): void => {
@@ -106,6 +154,12 @@ export function SessionArchiveCard(props: SessionArchiveProps): ReactNode {
         <div className={styles.errorBanner}>
           <span>{t('arch.error', { error: ui.error ?? '' })}</span>
           <button type="button" className={styles.button} onClick={() => { void controller.load() }}>{t('arch.retry')}</button>
+        </div>
+      )}
+
+      {managedError !== null && (
+        <div className={styles.errorBanner} data-dsh-part="managed-error">
+          <span>{t('arch.managed.error', { error: managedError })}</span>
         </div>
       )}
 
@@ -233,6 +287,24 @@ export function SessionArchiveCard(props: SessionArchiveProps): ReactNode {
                 {row.archived && (
                   <button type="button" className={styles.linkButton} disabled={busy} onClick={() => { void controller.runBatch('unarchive', [row.id]) }}>
                     {t('arch.op.unarchive')}
+                  </button>
+                )}
+                {/* 托管档 toggle (B-⑦): effective mode as the label, click
+                    flips the override both ways; unknown until the page's
+                    managed query answers (fail-closed face). */}
+                {!row.archived && (
+                  <button
+                    type="button"
+                    className={styles.linkButton}
+                    disabled={busy || managed[row.id] === undefined}
+                    title={managed[row.id] === undefined
+                      ? (managedError === null ? t('arch.managed.loading') : t('arch.managed.unknown'))
+                      : t('arch.managed.flip', { mode: managed[row.id].mode === 'managed' ? t('arch.managed.on') : t('arch.managed.off') })}
+                    onClick={() => { flipManaged(row) }}
+                  >
+                    {managed[row.id] === undefined
+                      ? (managedError === null ? t('arch.managed.loading') : t('arch.managed.unknown'))
+                      : `${managed[row.id].mode === 'managed' ? t('arch.managed.on') : t('arch.managed.off')}${managed[row.id].source === 'default' ? t('arch.managed.default') : ''}`}
                   </button>
                 )}
                 <button type="button" className={`${styles.linkButton} ${styles.linkDanger}`} disabled={busy} onClick={() => { requestDelete([row.id]) }}>

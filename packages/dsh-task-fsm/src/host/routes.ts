@@ -487,9 +487,9 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         ...(rawPayload.rulingReceipt === true ? { rulingReceipt: true } : {}),
         ...(typeof rawPayload.sessionId === 'string' ? { sessionId: rawPayload.sessionId } : {}),
       }
-      // S2 触发②的出参通道：update 回调内算好的父归 ids，写盘成功后再发 POST
+      // S2 触发②的出参通道：update 回调内算好的本会话归档 ids，写盘成功后再发 POST
       // （回调内发 HTTP 会把网络延迟塞进读改写临界区）。
-      let parentArchiveIds: readonly string[] = []
+      let ownArchiveIds: readonly string[] = []
       const origin = typeof req.headers.host === 'string' && req.headers.host !== ''
         ? `http://${req.headers.host}`
         : undefined
@@ -503,15 +503,18 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
           // S2 事件驱动触发①② (fsm-seam-archive-build-1125 §3.2, 腿在场才生效)：
           // 「落 done」= from ≠ done（E17/E19 在已 done 记录上不再触发，防 E18 重发
           // 撤销已回执状态）。① 根终态 → E18 同笔原子补发（pendingAck + 黄档通知面
-          // 接通，生产零调用方的断头根因）；② 父落 done → childSessions 交归档腿
-          // （父收口即归子，§5；写盘后 fire-and-forget，失败留痕不回滚）。
+          // 接通，生产零调用方的断头根因）；② 本记录落终态 → 自己的会话交归档腿
+          // （archive-reliable-managed-1128 B-⑧⑨：归档面 = 记录终态的会话自己，
+          // 带 managedOnly 由托管档逐 id 放行——`[/]` 非终态永不触发，根/子一视同仁，
+          // 父归子与 E19 二阶验收两条旧腿退役；写盘后 fire-and-forget，失败留痕不回滚）。
           if (next.state === 'done' && record.state !== 'done' && services.leg !== undefined) {
             const isRoot = next.root === true || next.parent === undefined
             if (isRoot && next.pendingAck !== true) {
               const notice = applyTransition(next, 'E18', depsFor(services, file, next, {}), {})
               if (notice.ok) next = notice.record
             }
-            parentArchiveIds = archivePlan(file, taskRef).childSessions
+            const own = next.session?.id
+            ownArchiveIds = typeof own === 'string' && own !== '' ? [own] : []
           }
           file.tasks[taskRef] = next
           return { status: 200 as const, record: next }
@@ -529,9 +532,10 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
           writeJson(res, outcome.status, { ok: false, kind: outcome.refusal.kind, detail: outcome.refusal.detail, ...(outcome.refusal.guard !== undefined ? { guard: outcome.refusal.guard } : {}) })
           return
         }
-        // S2 触发②：父归 POST（fail-open —— 归档失败不碰已写好的 FSM 转移）。
-        if (parentArchiveIds.length > 0 && services.leg !== undefined && origin !== undefined) {
-          void services.leg.archive(taskRef, parentArchiveIds, origin)
+        // S2 触发②：本会话归 POST（fail-open —— 归档失败不碰已写好的 FSM 转移；
+        // managedOnly = 托管档闸，非托管 id 逐 id `not-managed` 跳过）。
+        if (ownArchiveIds.length > 0 && services.leg !== undefined && origin !== undefined) {
+          void services.leg.archive(taskRef, ownArchiveIds, origin)
         }
         writeJson(res, 200, { ok: true, record: outcome.record, queue: deriveQueue(outcome.record) })
       } catch (error) {
@@ -602,9 +606,6 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
       }
       const taskRef = typeof body?.taskRef === 'string' ? body.taskRef : ''
       if (body === undefined || taskRef === '') { writeJson(res, 400, { ok: false, error: 'body needs { taskRef }' }); return }
-      const origin = typeof req.headers.host === 'string' && req.headers.host !== ''
-        ? `http://${req.headers.host}`
-        : undefined
       try {
         const outcome = store.update<UpdateOutcome>((file) => {
           const record = file.tasks[taskRef]
@@ -628,12 +629,9 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
           writeJson(res, outcome.status, { ok: false, kind: outcome.refusal.kind, detail: outcome.refusal.detail, ...(outcome.refusal.guard !== undefined ? { guard: outcome.refusal.guard } : {}) })
           return
         }
-        // S2 触发③：E19 人回执成功 → 归根会话自己（leaveToHuman：人查收即归档授权，
-        // 宿主是机械执行手；fire-and-forget，失败留痕不回滚 FSM）。
-        if (services.leg !== undefined && origin !== undefined) {
-          const id = outcome.record.session?.id
-          if (typeof id === 'string' && id !== '') void services.leg.archive(taskRef, [id], origin)
-        }
+        // 触发③已退役 (archive-reliable-managed-1128 B-⑨): E19 查收回执不再触发
+        // 归档——归档腿改由「记录落 done」触发（触发②，managedOnly 托管档闸），
+        // 人回执只管通知面（E18→E19 黄档闭环），不再承担二阶归档授权。
         writeJson(res, 200, { ok: true, record: outcome.record })
       } catch (error) {
         writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })

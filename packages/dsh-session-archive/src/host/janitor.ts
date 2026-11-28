@@ -25,6 +25,7 @@ import type {
   AutoStateView,
   BatchResponse,
   InventoryView,
+  ManagedStateRow,
   OpResult,
   RunStats,
   SessionPreviewView,
@@ -43,6 +44,7 @@ import {
 } from './ledger.ts'
 import { analyzeSeal, isGreenSeal, isStaleSeal, sealMarker, type AnalyzeSealOptions } from './seal.ts'
 import { mayArchive, readIdentityTable, resolveActorClass, type IdentityClass } from './identity.ts'
+import { readManaged, resolveManaged, writeManaged, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { computeFourTuple, createVerdictSources, fourTupleRefOf, unresolvedReadings, type ArchiveVerdict, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
 import { DirIndexCache } from './dir-index-cache.ts'
@@ -304,6 +306,7 @@ export class ArchiveService {
     this.verdictSources = options.verdictSources ?? createVerdictSources({
       origin: () => this.origin(),
       workspacePath: (workspaceId) => this.workspacePath(workspaceId),
+      workspaceOwner: (sessionId) => this.workspaceOwner(sessionId),
     })
     this.ledgerPath = join(this.dshHome, 'dsh-session-archive', 'archive-ledger.json')
     this.statePath = join(this.dshHome, 'dsh-session-archive', 'state.json')
@@ -859,6 +862,28 @@ export class ArchiveService {
   }
 
   /**
+   * The workspace whose durable `sessionIds` account holds a session — the
+   * root key for an FSM-fallback binding (archive-reliable-managed-1128 子任务A
+   * ③): the dispatch quick-ledger may have no record for the session, but the
+   * registry row still owns it. `undefined` = no owner, `null` = the registry
+   * face could not be read (both fold to `no-root` unreadable below).
+   */
+  private workspaceOwner(sessionId: string): string | undefined | null {
+    const registry = this.serviceFace<{ list(): readonly { id: string; sessionIds?: readonly unknown[] }[] }>('workspaceRegistry')
+    try {
+      const list = registry?.list()
+      if (!Array.isArray(list)) return null
+      const wanted = canonicalSessionId(sessionId)
+      const hit = list.find((workspace) =>
+        Array.isArray(workspace.sessionIds)
+        && (workspace.sessionIds as readonly unknown[]).some((sid) => typeof sid === 'string' && canonicalSessionId(sid) === wanted))
+      return hit?.id
+    } catch {
+      return null
+    }
+  }
+
+  /**
    * The four-tuple verdict for one session — THE single computation behind
    * both lamp legs and the archive gate (lamp-wiring-1126): same inputs, same
    * output, whatever the channel (先例 seal-lamp-consistency-1114).
@@ -868,6 +893,48 @@ export class ArchiveService {
    */
   async sessionVerdict(id: string, memo?: VerdictMemo): Promise<ArchiveVerdict> {
     return computeFourTuple(id, this.verdictSources, memo)
+  }
+
+  /**
+   * 托管档 query (2026-11-28, B-⑦ read face): the effective mode of each id —
+   * override when set, else the session-type default (human → non-managed,
+   * bot-* → managed). The mode store itself is unreadable only when the whole
+   * read fails, which the route turns into a loud 500 (fail-closed: the UI
+   * must not render a default as if it were a fact).
+   */
+  async managedState(ids: readonly string[]): Promise<ManagedStateRow[]> {
+    const doc = await readManaged(this.dshHome)
+    if (doc === null) throw new Error('managed mode store unreadable')
+    const identity = await readIdentityTable(this.dshHome)
+    return ids.map((id) => {
+      const reading = resolveManaged(doc, id, identity.get(id))
+      return { id, mode: reading.mode, source: reading.source, sessionType: identity.get(id) ?? 'human' }
+    })
+  }
+
+  /**
+   * 托管档 write (2026-11-28, B-⑦ override face): `mode` sets/clears the
+   * per-session override — `'default'` removes it so the type default
+   * applies again. Single-process read-modify-write like archiveOverride;
+   * the store is written atomically (fsync + rename) by writeManaged.
+   */
+  async setManaged(ids: readonly string[], mode: ManagedMode | 'default'): Promise<ManagedStateRow[]> {
+    const doc = await readManaged(this.dshHome)
+    if (doc === null) throw new Error('managed mode store unreadable')
+    let changed = false
+    for (const id of ids) {
+      if (mode === 'default') {
+        if (doc.entries[id] !== undefined) {
+          delete doc.entries[id]
+          changed = true
+        }
+      } else if (doc.entries[id] !== mode) {
+        doc.entries[id] = mode
+        changed = true
+      }
+    }
+    if (changed) await writeManaged(this.dshHome, doc)
+    return this.managedState(ids)
   }
 
   // ------------------------------------------------------------------
@@ -914,14 +981,16 @@ export class ArchiveService {
    * after the identity gate (contract C2: green/stale archive, true red and
    * UNKNOWN refuse with `seal-required`, no batch contagion either).
    * @param ids - canonical session ids.
-   * @param source - ledger source tag (`manual` from the REST route).
+   * @param source - ledger source tag (`manual` from the REST route;
+   * `managed` = 托管档 automatic archive, which additionally refuses ids
+   * whose effective mode is non-managed or whose mode store is unreadable).
    * @param currentSessionId - caller's currently open session (auto path protection).
    * @param actor - who ordered this archive (deciding session id or channel
    * name); absent resolves to no identity, which the gate always refuses —
    * the route 400s before this can happen.
    * @param gate - archive seal gate (contract C2); absent = no seal reads.
    */
-  async archive(ids: readonly string[], source: 'manual' | 'auto', currentSessionId?: string, actor?: string, gate?: ArchiveGate): Promise<BatchResponse> {
+  async archive(ids: readonly string[], source: 'manual' | 'auto' | 'managed', currentSessionId?: string, actor?: string, gate?: ArchiveGate): Promise<BatchResponse> {
     // Manual archives decide from targeted per-id state (方向①) — no whole
     // inventory rebuild anywhere on this request path. The automatic path is
     // candidate-grade (its caller hands ids chosen from whole rows), so it
@@ -929,6 +998,11 @@ export class ArchiveService {
     // the lock is already held) and re-verifies each target inside it.
     if (source === 'auto' && this.lockHeld) throw new BusyError()
     const built = source === 'auto' ? await this.buildFull() : undefined
+    // 托管档 (2026-11-28): read the mode store ONCE per batch. `null` =
+    // unreadable — fail-closed, every id in this batch skips with
+    // `managed-state-unreadable` (档位读失败拒绝自动化, 可用性门 §二).
+    // `undefined` = source is not `managed`, the gate does not apply.
+    const managedDoc: ManagedDocument | null | undefined = source === 'managed' ? await readManaged(this.dshHome) : undefined
     return this.withLock(async () => {
       const results: OpResult[] = []
       const events: JournalEvent[] = []
@@ -971,6 +1045,22 @@ export class ArchiveService {
           const reason = protectedBase.get(id) ?? (state.running === true ? 'running' : undefined)
           if (reason !== undefined) {
             results.push({ id, status: 'skipped', reason: reason as OpResult['reason'] })
+            continue
+          }
+        }
+        // 托管档 (2026-11-28, B-⑧): only `source:'managed'` enforces it — a
+        // human's manual archive works regardless of mode (非托管 = 等人工,
+        // not 禁人工). Unreadable mode store → fail-closed skip for every id.
+        if (source === 'managed') {
+          // `undefined` is unreachable here (source is `managed`); `== null`
+          // keeps TS's narrowing honest without a cast.
+          if (managedDoc == null) {
+            results.push({ id, status: 'skipped', reason: 'managed-state-unreadable' })
+            continue
+          }
+          const reading = resolveManaged(managedDoc, id, identity.get(id))
+          if (reading.mode !== 'managed') {
+            results.push({ id, status: 'skipped', reason: 'not-managed', detail: `effective mode ${reading.mode} (${reading.source})` })
             continue
           }
         }

@@ -79,6 +79,8 @@ function stubApi(overrides: Partial<ArchiveApi> = {}): ArchiveApi {
     deleteSessions: () => Promise.reject(new Error('not used')),
     autoPreview: () => Promise.reject(new Error('not used')),
     autoRun: () => Promise.reject(new Error('not used')),
+    managedState: () => Promise.reject(new Error('not used')),
+    setManaged: () => Promise.reject(new Error('not used')),
     ...overrides,
   }
   return api
@@ -176,5 +178,85 @@ describe('archived-sessions card list state', () => {
     resolveFresh?.(makeInventory([row({ id: 'session-b', title: 'Beta', archived: true })]))
     await screen.findByText('Beta')
     expect(screen.queryByText('Alpha')).toBeNull()
+  })
+})
+
+describe('managed-mode toggle button (B-⑦)', () => {
+  beforeEach(() => {
+    document.documentElement.lang = 'en'
+  })
+
+  afterEach(() => {
+    cleanup()
+    document.documentElement.lang = ''
+  })
+
+  it('shows the effective mode and flips the override both ways on click', async () => {
+    // Given one active row whose effective mode starts at the type default
+    const flips: string[] = []
+    let current: 'managed' | 'non-managed' = 'non-managed'
+    const api = stubApi({
+      inventory: () => Promise.resolve(makeInventory([row({ id: 'session-a', title: 'Alpha' })])),
+      managedState: () => Promise.resolve([
+        { id: 'session-a', mode: current, source: current === 'non-managed' ? 'default' : 'override', sessionType: 'human' },
+      ]),
+      setManaged: (_ids, mode) => {
+        flips.push(mode)
+        current = mode === 'default' ? 'non-managed' : mode
+        return Promise.resolve([
+          { id: 'session-a', mode: current, source: mode === 'default' ? 'default' : 'override', sessionType: 'human' },
+        ])
+      },
+    })
+    mount(api)
+    // The section opens on the archived tab; the managed button only exists
+    // on live rows, so switch to the full list first.
+    fireEvent.click(screen.getByRole('tab', { name: en['arch.filter.all'] }))
+
+    // Then the button reads the default state once the managed query lands
+    const button = await screen.findByRole('button', { name: `${en['arch.managed.off']}${en['arch.managed.default']}` }) as HTMLButtonElement
+    expect(button.disabled).toBe(false)
+
+    // When the user flips it up
+    fireEvent.click(button)
+    // Then the label follows the new effective mode
+    const managedButton = await screen.findByRole('button', { name: en['arch.managed.on'] })
+    expect(flips).toEqual(['managed'])
+
+    // And flipping back down works too (bidirectional) — now an override,
+    // so the (default) suffix is gone.
+    fireEvent.click(managedButton)
+    await screen.findByRole('button', { name: en['arch.managed.off'] })
+    expect(flips).toEqual(['managed', 'non-managed'])
+  })
+
+  it('fails closed when the mode store is unreadable: unknown label, disabled button, loud banner', async () => {
+    // Given a managed query the host cannot answer (unreadable mode store)
+    const api = stubApi({
+      inventory: () => Promise.resolve(makeInventory([row({ id: 'session-a', title: 'Alpha' })])),
+      managedState: () => Promise.reject(new Error('managed mode store unreadable')),
+    })
+    mount(api)
+    // The section opens on the archived tab; switch to the full list so the
+    // live row (and its managed button) is on screen.
+    fireEvent.click(screen.getByRole('tab', { name: en['arch.filter.all'] }))
+
+    // Then the row never renders a default as a fact
+    const button = await screen.findByRole('button', { name: en['arch.managed.unknown'] }) as HTMLButtonElement
+    expect(button.disabled).toBe(true)
+    // And the failure is loud on the card, not silent.
+    expect(await screen.findByText(en['arch.managed.error'].replace('{error}', 'managed mode store unreadable'))).toBeTruthy()
+  })
+
+  it('archived rows carry no managed button (the mode only gates live sessions)', async () => {
+    const api = stubApi({
+      inventory: () => Promise.resolve(makeInventory([row({ id: 'session-a', title: 'Alpha', archived: true })])),
+      managedState: () => Promise.resolve([]),
+    })
+    mount(api)
+    await screen.findByText('Alpha')
+    expect(screen.queryByRole('button', { name: en['arch.managed.on'] })).toBeNull()
+    expect(screen.queryByRole('button', { name: en['arch.managed.off'] })).toBeNull()
+    expect(screen.queryByRole('button', { name: en['arch.managed.loading'] })).toBeNull()
   })
 })

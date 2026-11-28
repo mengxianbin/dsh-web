@@ -17,7 +17,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { AddressInfo } from 'node:net'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { Session } from '@deepseek-ai/dsh-session'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -25,9 +25,10 @@ import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import { computeFourTuple, foldFourTuple, fourTupleRefOf, type FourTuple, type VerdictSources } from '../src/host/archive-verdict.ts'
 import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService } from '../src/host/janitor.ts'
+import { analyzeSeal, clearSealMemo } from '../src/host/seal.ts'
 import { sessionSealProjection } from '../src/host/seal-projection.ts'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { FIXTURE_ROOT, FIXTURE_SAVE_GREEN, createFakeHost, fakeContext, fixtureSources, modelHostAppend, type FakeHost } from './fixtures.ts'
+import { FIXTURE_ROOT, FIXTURE_SAVE_GREEN, assistantMsg, createFakeHost, fakeContext, fixtureSources, modelHostAppend, userMsg, writeTranscript, type FakeHost } from './fixtures.ts'
 
 function startServer(routes: WebRoute[]): Promise<{ server: Server; url: string }> {
   return new Promise((resolve) => {
@@ -105,14 +106,54 @@ describe('computeFourTuple — the four machine readings', () => {
     })
   })
 
-  it('operator reads no alive binding as a red contract dim', async () => {
-    const result = await verdict(fixtureSources({ bindings: { [SID]: undefined } }))
+  it('operator reads no dispatch record AND no FSM record as a non-task session — 纯查询会话不再要哨兵', async () => {
+    // 子任务A ③ / 机检 A-3: a pure query/test chat was never dispatched, so
+    // it carries no contract, no task and no save chain — demanding a save
+    // sentinel (old transcript judge) or a回约 (first four-tuple cut) both
+    // mis-blocked it. Both authoritative sources readable + no match =
+    // definitive non-task: vacuous pass, detail `4t-non-task`.
+    const result = await verdict(fixtureSources({ bindings: { [SID]: undefined }, fsm: {} }))
+    expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-non-task' }))
+    expect(result.readings).toEqual({
+      contract: { state: 'pass', source: 'GET /api/session-dispatch/bindings', note: 'non-task-session' },
+      e8: { state: 'pass', source: 'GET /api/task-fsm/state', note: 'not-applicable' },
+      pushed: { state: 'pass', source: 'scripts/git/save-status.py (repos= cell)', note: 'not-applicable' },
+      debt: { state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'not-applicable' },
+    })
+  })
+
+  it('operator reads a present-but-dead binding record as a red contract dim (该拦的仍要拦)', async () => {
+    const result = await verdict(fixtureSources({
+      bindings: { [SID]: { kind: 'dead', taskRef: REF, workspaceId: 'ws-1' } },
+      fsm: { [REF]: { state: 'done', history: [{ event: 'E8' }] } },
+    }))
     expect(result).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-contract' }))
-    expect(result.readings.contract.note).toBe('no-alive-binding')
-    // No taskRef ⇒ the other dims honestly report no-taskref, never a pass.
-    expect(result.readings.e8.state).toBe('unreadable')
-    expect(result.readings.pushed.state).toBe('unreadable')
-    expect(result.readings.debt.state).toBe('unreadable')
+    expect(result.readings.contract.note).toBe('binding-not-alive')
+  })
+
+  it('operator falls back to the FSM binding authority when the quick-ledger has no record', async () => {
+    // #bindings-retire-1126: the dispatch quick-ledger is half-retired
+    // (EPERM append misses) — a session the FSM plainly binds must still be
+    // judged as bound, not mis-blocked `no-alive-binding` (11-27/28 误拦面②).
+    const fsmBound = {
+      [REF]: { state: 'active', history: [], session: { id: SID } },
+    }
+    const bound = await verdict(fixtureSources({ bindings: { [SID]: undefined }, fsm: fsmBound }))
+    expect(bound.readings.contract).toEqual({ state: 'pass', source: 'GET /api/task-fsm/state', note: 'fsm-bound' })
+    // …and the task dims still key on that record: an active task is NOT done → red e8.
+    expect(bound).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-e8' }))
+
+    const done = await verdict(fixtureSources({
+      bindings: { [SID]: undefined },
+      fsm: { [REF]: { state: 'done', history: [{ event: 'E8' }], session: { id: SID } } },
+    }))
+    expect(done).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-pass' }))
+
+    // Fail-closed: no record anywhere AND the authority unreadable → UNKNOWN,
+    // never a silent non-task pass.
+    const unreadable = await verdict(fixtureSources({ bindings: { [SID]: undefined }, fsm: null }))
+    expect(unreadable).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-contract' }))
+    expect(unreadable.readings.contract.note).toBe('fsm-unreadable')
   })
 
   it('operator reads an unreadable bindings source as UNKNOWN (查不清即拦)', async () => {
@@ -398,5 +439,69 @@ describe('per-request source dedup — one fetch/scan per request, never across'
     // And the next request recomputes: no cross-request cache exists.
     await service.sealCheck(['session-a'])
     expect(fsmSpy).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('machine check A-2 — 判定锚在结构化信号，不在转录哨兵行文本', () => {
+  /** A closed-out transcript: real work traces (backticked hash / board backfill) and NO `SAVE_STATUS=` sentinel line anywhere. */
+  const CLOSED_OUT_NO_SENTINEL = [
+    userMsg('看下 content/tech/ai/dsh/tasks.md#some-task 的进度'),
+    assistantMsg('已核 `deadbeef` 落点头，随注已补，任务书判据逐条过'),
+  ]
+
+  function transcriptService(host: FakeHost, sources: VerdictSources): ArchiveService {
+    return new ArchiveService(fakeContext(host) as never, { dshHome: host.home, verdictSources: sources })
+  }
+
+  it('operator judges a closed-out session DONE even though its transcript carries no sentinel line text', async () => {
+    // Given a session whose transcript would trip the OLD text anchor
+    // (SAVE_TRACE/WORK_TRACE grep → UNSEALED) but whose structured sources
+    // all read green (FSM done+E8, save-status repos= green, zero debt)
+    const host = createFakeHost({ feedItems: [{ sessionId: SID, updatedAt: 1 }], persistedIds: [SID] })
+    const transcriptDir = dirname(writeTranscript(host, SID, CLOSED_OUT_NO_SENTINEL))
+    const service = transcriptService(host, bindingsFor(SID))
+    const rows = await service.sealCheck([SID])
+
+    // When the OLD transcript-text judge reads the same fixture it refuses…
+    clearSealMemo()
+    const oldAnchor = analyzeSeal(SID, transcriptDir)
+    expect(oldAnchor.verdict).toBe('UNSEALED')
+    expect(oldAnchor.detail).toBe('work-trace-no-sentinel')
+
+    // …the structured verdict answers DONE (the anchor moved, 机检 A-2①).
+    expect(rows[0]).toEqual(expect.objectContaining({ id: SID, verdict: 'DONE', detail: '4t-pass' }))
+    await service.stop()
+  })
+
+  it('operator keeps refusing a truly-unclosed session (reversal: 真未收口仍 UNSEALED)', async () => {
+    // Same transcript, but the task is NOT E8-done: the four-tuple must
+    // still refuse — the fix never turns UNSEALED off (反例判据 guard).
+    const host = createFakeHost({ feedItems: [{ sessionId: SID, updatedAt: 1 }], persistedIds: [SID] })
+    writeTranscript(host, SID, CLOSED_OUT_NO_SENTINEL)
+    const service = transcriptService(host, fixtureSources({
+      bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } },
+      fsm: { [REF]: { state: 'active', history: [] } },
+    }))
+    const rows = await service.sealCheck([SID])
+    expect(rows[0]).toEqual(expect.objectContaining({ id: SID, verdict: 'UNSEALED', detail: '4t-red-e8' }))
+    await service.stop()
+  })
+
+  it('operator archives a non-task session through the gate without any sentinel (机检 A-3 route leg)', async () => {
+    // Given a pure query/test session (no dispatch record, no FSM record)
+    const host = createFakeHost({ feedItems: [{ sessionId: SID, updatedAt: 1 }], persistedIds: [SID] })
+    const service = transcriptService(host, fixtureSources({ bindings: { [SID]: undefined }, fsm: {} }))
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+
+    // When both channels are asked…
+    const lamp = await post(url, '/api/dsh-session-archive/seal-check', { ids: [SID] })
+    const archived = await post(url, '/api/dsh-session-archive/archive', { ids: [SID], actor: 'manual' })
+
+    // …the lamp is green and the gate archives: no sentinel demanded.
+    expect(lamp.body.results[0]).toEqual(expect.objectContaining({ id: SID, verdict: 'DONE', detail: '4t-non-task' }))
+    expect(archived.body.results).toEqual([{ id: SID, status: 'ok' }])
+    expect(service.ledgerSnapshot().entries[SID]).toEqual(expect.objectContaining({ source: 'manual' }))
+    await service.stop()
   })
 })

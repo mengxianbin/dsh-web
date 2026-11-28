@@ -8,6 +8,7 @@ import type {
   AutoPreviewView,
   BatchResponse,
   InventoryView,
+  ManagedStateRow,
   RunStats,
   SessionPreviewView,
 } from '../core/types.ts'
@@ -65,6 +66,10 @@ export interface ArchiveApi {
   deleteSessions(ids: string[], currentSessionId: string | undefined, expectedTotal: number): Promise<BatchResponse>
   autoPreview(): Promise<AutoPreviewView>
   autoRun(kind: 'archive' | 'delete', currentSessionId?: string): Promise<RunStats>
+  /** 托管档 query (2026-11-28, B-⑦): effective mode per id (override ?? type default). */
+  managedState(ids: string[]): Promise<ManagedStateRow[]>
+  /** 托管档 write (2026-11-28, B-⑦): set the override, or `'default'` to clear it. */
+  setManaged(ids: string[], mode: 'managed' | 'non-managed' | 'default'): Promise<ManagedStateRow[]>
 }
 
 function post(ids: string[], extra: Record<string, unknown>): RequestInit {
@@ -95,6 +100,16 @@ export function createArchiveApi(): ArchiveApi {
       { method: 'POST', body: JSON.stringify({ kind, ...(currentSessionId === undefined ? {} : { currentSessionId }) }) },
       BATCH_TIMEOUT_MS,
     ),
+    managedState: (ids) => request(
+      `${prefix}/managed`,
+      post(ids, {}),
+      DEFAULT_TIMEOUT_MS,
+    ).then((body) => (body as { results: ManagedStateRow[] }).results),
+    setManaged: (ids, mode) => request(
+      `${prefix}/managed`,
+      post(ids, { mode }),
+      DEFAULT_TIMEOUT_MS,
+    ).then((body) => (body as { results: ManagedStateRow[] }).results),
   }
 }
 

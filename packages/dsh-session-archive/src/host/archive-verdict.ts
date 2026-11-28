@@ -20,9 +20,18 @@
  *
  * Dimension sources (structured, injectable — tests replace the whole
  * {@link VerdictSources}; production wires {@link createVerdictSources}):
- * 1. 回合约态 — the alive binding from `GET /api/session-dispatch/bindings`
- *    (m-note `task-status.py:554 alive_of` semantics: a session bound to a
- *    live taskRef). The activity half of 回合约态（无 active turn/job）stays
+ * 1. 回合约态 — the dispatch binding from `GET /api/session-dispatch/bindings`
+ *    (alive record = pass; a record present but not alive = red
+ *    `binding-not-alive`). Two triage分流 land here (archive-reliable-managed-
+ *    1128 子任务A ③): **the bindings quick-ledger is half-retired**
+ *    (`#bindings-retire-1126`, append-only with EPERM write misses), so a
+ *    session with NO record falls back to the **FSM binding authority** (a
+ *    record whose `session.id` matches — `m-note task-status.py tri_source`
+ *    「活」改由 FSM 记录自答); and a session neither source knows (pure
+ *    query/test chat, never dispatched) is a **non-task session**: it carries
+ *    no contract, no task and no save chain to verify, so all four dims read
+ *    vacuous-pass (`4t-non-task`) instead of demanding a sentinel it can
+ *    never produce. The activity half of 回合约态（无 active turn/job）stays
  *    on its existing legs, which the task book lists as this dimension's
  *    sources too: the `janitor.ts:913-918` running skip (auto cycles), the
  *    C′ activity waterfall + harness `archiveOne` 活动性拒 (archive time),
@@ -35,6 +44,12 @@
  *    new `--json` flag so save-status.py itself stays untouched — rationale
  *    in progress.md). Cell `n/n` green, `0/0` vacuous green (no changed
  *    repo ⇒ nothing unpushed), `n/a…` unreadable.
+ *    ⚠️ **taskRef 轴单轨**（archive-reliable-managed-1128 子任务A 定罪②）:
+ *    the production call passes `--taskref` + `--hashes` ONLY — `--session`
+ *    was retired by m-note `8f1a9df7f`（2026-11-27 23:21, save 第七维会话轴
+ *    退役改 taskRef 单轨）, and passing it made argparse exit 2 with empty
+ *    stdout → this leg read `null` → `save-status-unreadable` → UNKNOWN
+ *    永续（ledger 首条 UNKNOWN override = 11-27 23:31，退役后 9 分钟）。
  * 4. 欠账显式化 — m-note `scripts/dsh/debt-scan.py --json`: `count === 0`
  *    pass; `count > 0` fail (markers hidden in prose); the script's fail-open
  *    `error` shape maps `diff 为空` → pass (nothing to scan) and any git
@@ -81,10 +96,24 @@ export interface AliveBinding {
   readonly workspaceId: string
 }
 
-/** Structural view of one FSM task record (only the fields the E8 dim reads). */
+/**
+ * The binding source's answer for one session (archive-reliable-managed-1128
+ * 子任务A ③): `alive` = a live record (contract pass), `dead` = a record
+ * exists but its session is not alive (contract red `binding-not-alive`),
+ * `none` = the quick-ledger has no record at all → the FSM authority is
+ * consulted next; `null` (read failure) stays fail-closed UNKNOWN.
+ */
+export type BindingOutcome =
+  | (AliveBinding & { readonly kind: 'alive' })
+  | (AliveBinding & { readonly kind: 'dead' })
+  | { readonly kind: 'none' }
+
+/** Structural view of one FSM task record (only the fields the E8 dim and the binding fallback read). */
 export interface FsmTaskLike {
   readonly state?: unknown
   readonly history?: readonly { readonly event?: unknown }[]
+  /** Session node of the record (binding-authority fallback: `session.id` match). */
+  readonly session?: { readonly id?: unknown }
 }
 
 /**
@@ -93,18 +122,27 @@ export interface FsmTaskLike {
  * dimension can be driven pass / fail / unreadable independently.
  *
  * Read-failure conventions: `null` = the source could not be read
- * (unreadable → fail-closed); `undefined` from {@link VerdictSources.binding}
- * = read fine, no alive binding (a definitive fail, not a read failure).
+ * (unreadable → fail-closed); `{kind:'none'}` from {@link VerdictSources.binding}
+ * = read fine, the quick-ledger has no record (a definitive answer, not a
+ * read failure — the FSM authority decides next whether the session is
+ * non-task or fsm-bound).
  */
 export interface VerdictSources {
-  /** Alive binding for a session: `null` unreadable, `undefined` none alive. */
-  binding(sessionId: string): Promise<AliveBinding | undefined | null>
+  /** Dispatch binding for a session: `null` unreadable, `none` no record. */
+  binding(sessionId: string): Promise<BindingOutcome | null>
+  /**
+   * Workspace id that owns a session (registry `sessionIds` account) — the
+   * root key for an FSM-fallback binding whose quick-ledger record is gone.
+   * `null` unreadable, `undefined` = no owner (both fold to `no-root`
+   * unreadable below — fail-closed, never a silent pass).
+   */
+  workspaceOf(sessionId: string): string | undefined | null
   /** Filesystem root of a workspace (registry path) for the script legs. */
   workspaceRoot(workspaceId: string): string | undefined
   /** FSM task records keyed by taskRef; `null` unreadable. */
   fsmTasks(): Promise<Readonly<Record<string, FsmTaskLike>> | null>
-  /** `save-status.py` stdout for one (root, taskRef, session); `null` unreadable. */
-  saveStatus(root: string, taskRef: string, sessionId: string): Promise<string | null>
+  /** `save-status.py` stdout for one (root, taskRef); `null` unreadable. */
+  saveStatus(root: string, taskRef: string): Promise<string | null>
   /** `debt-scan.py --json` reading: normal `{count}`, script fail-open `{error}`, or `null` unreadable. */
   debtScan(root: string): Promise<{ readonly count: number } | { readonly error: string } | null>
 }
@@ -171,6 +209,29 @@ export function foldFourTuple(readings: FourTuple): { verdict: SealVerdict; deta
 }
 
 /**
+ * The FSM record bound to one session (binding-authority fallback): any
+ * record whose `session.id` matches canonically. A live (non-terminal)
+ * contract wins over a terminal one, so a rebound session answers with its
+ * current task instead of a stale done/cancelled record; among equals the
+ * first in taskRef order decides (deterministic).
+ * @param tasks - FSM records keyed by taskRef (readable by construction).
+ * @param id - the session id being judged.
+ * @returns the bound taskRef, or `undefined` when the FSM knows no record for it.
+ */
+function sessionRecordOf(tasks: Readonly<Record<string, FsmTaskLike>>, id: string): { readonly taskRef: string } | undefined {
+  const wanted = canonicalSessionId(id)
+  let terminal: string | undefined
+  for (const [taskRef, record] of Object.entries(tasks)) {
+    const sid = record.session?.id
+    if (typeof sid !== 'string' || sid === '') continue
+    if (canonicalSessionId(sid) !== wanted) continue
+    if (record.state !== 'done' && record.state !== 'cancelled') return { taskRef }
+    terminal ??= taskRef
+  }
+  return terminal === undefined ? undefined : { taskRef: terminal }
+}
+
+/**
  * Compute the four-tuple for one session.
  * @param id - canonical session id.
  * @param sources - the injectable dimension sources.
@@ -182,20 +243,61 @@ export async function computeFourTuple(
   sources: VerdictSources,
   memo?: VerdictMemo,
 ): Promise<ArchiveVerdict> {
-  // -- dim 1: 回合约态 — the alive binding (activity legs stay external) ---
-  let binding: AliveBinding | undefined | null
+  // -- dim 1: 回合约态 — binding record → FSM authority → non-task 分流 ----
+  // (activity legs stay external; the two误拦分流 land here, see module doc)
+  let binding: BindingOutcome | null
   binding = await guarded(() => memoized(memo, `binding:${id}`, () => sources.binding(id)))
   let contract: DimReading
   let taskRef: string | undefined
   let workspaceId: string | undefined
+  let nonTask = false
   if (binding === null) {
     contract = dim('unreadable', SRC_BINDINGS, 'bindings-unreadable')
-  } else if (binding === undefined) {
-    contract = dim('fail', SRC_BINDINGS, 'no-alive-binding')
-  } else {
+  } else if (binding.kind === 'alive') {
     taskRef = binding.taskRef
     workspaceId = binding.workspaceId
     contract = dim('pass', SRC_BINDINGS, 'alive-binding')
+  } else if (binding.kind === 'dead') {
+    // A record exists but its session is not alive: a definitive red (该拦的
+    // 仍要拦) — the record still names the task the other dims key on.
+    taskRef = binding.taskRef
+    workspaceId = binding.workspaceId
+    contract = dim('fail', SRC_BINDINGS, 'binding-not-alive')
+  } else {
+    // No quick-ledger record: the bindings file is half-retired
+    // (#bindings-retire-1126, EPERM append misses), so absence proves
+    // nothing — the FSM is the binding authority and decides next.
+    const tasks = await guarded(() => memoized(memo, 'fsm', () => sources.fsmTasks()))
+    const hit = tasks === null ? undefined : sessionRecordOf(tasks, id)
+    if (tasks === null) {
+      // Can't prove non-task without the authority: fail-closed UNKNOWN.
+      contract = dim('unreadable', SRC_FSM, 'fsm-unreadable')
+    } else if (hit !== undefined) {
+      taskRef = hit.taskRef
+      contract = dim('pass', SRC_FSM, 'fsm-bound')
+      try {
+        workspaceId = sources.workspaceOf(id) ?? undefined
+      } catch {
+        workspaceId = undefined
+      }
+    } else {
+      // Both authoritative sources readable and neither knows this session:
+      // a non-task session (pure query/test chat, never dispatched) carries
+      // no contract, no task and no save chain — vacuous pass, never a
+      // sentinel demand it can never produce (子任务A ③, 机检 A-3).
+      nonTask = true
+      contract = dim('pass', SRC_BINDINGS, 'non-task-session')
+    }
+  }
+
+  if (nonTask) {
+    const readings: FourTuple = {
+      contract,
+      e8: dim('pass', SRC_FSM, 'not-applicable'),
+      pushed: dim('pass', SRC_SAVE, 'not-applicable'),
+      debt: dim('pass', SRC_DEBT, 'not-applicable'),
+    }
+    return { id, verdict: 'DONE', detail: '4t-non-task', readings }
   }
 
   // -- dim 2: 验收E8 — FSM done ∧ history contains E8 ----------------------
@@ -238,7 +340,10 @@ export async function computeFourTuple(
     pushed = dim('unreadable', SRC_SAVE, 'no-root')
   } else {
     const line = await guarded(() =>
-      memoized(memo, `save:${root as string}|${taskRef as string}|${id}`, () => sources.saveStatus(root as string, taskRef as string, id)))
+      // Keyed root|taskRef (NOT the session): the leg reads the task's save
+      // chain, so one run per distinct task per request — several sessions
+      // bound to the same task share the reading.
+      memoized(memo, `save:${root as string}|${taskRef as string}`, () => sources.saveStatus(root as string, taskRef as string)))
     if (line === null || line === '') {
       pushed = dim('unreadable', SRC_SAVE, 'save-status-unreadable')
     } else {
@@ -299,7 +404,7 @@ export function unresolvedReadings(id: string): FourTuple {
 
 /** Per-dim action remedies for a red receipt (§8.4 缺因归因); UNKNOWN rows carry none. */
 const TUPLE_REMEDIES: Readonly<Record<string, string>> = {
-  '4t-red-contract': '回合约态不满足（会话无活绑定）：恢复任务绑定后重试归档；确需强归走 force+reason。',
+  '4t-red-contract': '回合约态不满足（绑定记录已死/会话不活）：恢复任务绑定后重试归档；确需强归走 force+reason。',
   '4t-red-e8': '验收未过（FSM 任务非 done 或 history 无 E8）：完成验收使任务到终态后重试；确需强归走 force+reason。',
   '4t-red-pushed': '产出未入仓（改动仓未全达 push_lines）：push/merge 后重试；确需强归走 force+reason。',
   '4t-red-debt': '欠账未显式化（debt-scan 命中标记词）：走 ask 三选把欠账落板后重试；确需强归走 force+reason。',
@@ -326,6 +431,12 @@ export interface VerdictSourceOptions {
   origin(): string | undefined
   /** Registry path of a workspace id; `undefined` = unresolvable. */
   workspacePath(workspaceId: string): string | undefined
+  /**
+   * Workspace id whose durable `sessionIds` account holds a session
+   * (registry face, same account `workspace-store.ts` mutates);
+   * `undefined` = no owner, `null` = the registry face could not be read.
+   */
+  workspaceOwner(sessionId: string): string | undefined | null
 }
 
 /** Subprocess budget: longer than the measured ~2.9 s save-status run, short enough to fail visible. */
@@ -388,7 +499,7 @@ async function fetchJson(url: string): Promise<unknown | null> {
  */
 export function createVerdictSources(options: VerdictSourceOptions): VerdictSources {
   return {
-    async binding(sessionId: string): Promise<AliveBinding | undefined | null> {
+    async binding(sessionId: string): Promise<BindingOutcome | null> {
       const origin = options.origin()
       if (origin === undefined) return null
       const body = await fetchJson(`${origin}/api/session-dispatch/bindings`)
@@ -396,14 +507,26 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       const record = body as { ok?: unknown; bindings?: unknown }
       if (record.ok !== true || !Array.isArray(record.bindings)) return null
       const wanted = canonicalSessionId(sessionId)
+      let dead: BindingOutcome | undefined
       for (const raw of record.bindings) {
         const entry = raw as { sessionId?: unknown; alive?: unknown; taskRef?: unknown; workspaceId?: unknown }
-        if (entry.alive !== true || typeof entry.sessionId !== 'string') continue
+        if (typeof entry.sessionId !== 'string') continue
         if (canonicalSessionId(entry.sessionId) !== wanted) continue
         if (typeof entry.taskRef !== 'string' || entry.taskRef === '' || typeof entry.workspaceId !== 'string') continue
-        return { taskRef: entry.taskRef, workspaceId: entry.workspaceId }
+        if (entry.alive === true) return { kind: 'alive', taskRef: entry.taskRef, workspaceId: entry.workspaceId }
+        // A record whose session is not alive: remember it (an alive twin for
+        // the same session, if any, still wins above).
+        dead ??= { kind: 'dead', taskRef: entry.taskRef, workspaceId: entry.workspaceId }
       }
-      return undefined
+      return dead ?? { kind: 'none' }
+    },
+
+    workspaceOf(sessionId: string): string | undefined | null {
+      try {
+        return options.workspaceOwner(sessionId)
+      } catch {
+        return null
+      }
     },
 
     workspaceRoot(workspaceId: string): string | undefined {
@@ -427,17 +550,21 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       return tasks as Readonly<Record<string, FsmTaskLike>>
     },
 
-    async saveStatus(root: string, taskRef: string, sessionId: string): Promise<string | null> {
+    async saveStatus(root: string, taskRef: string): Promise<string | null> {
       const script = join(root, 'scripts', 'git', 'save-status.py')
       if (!existsSync(script)) return null
       // The output tip: the workspace's HEAD travels as the hash axis, so the
       // current repo's `pushedMain` reading answers "is this task's tip at a
       // push line" (§8.4 会话 hash 可达 push_lines) without the gate having
       // to know the session's batch hashes.
+      // ⛔ NO `--session`: the save-status 会话轴 was retired by m-note
+      // `8f1a9df7f`（2026-11-27 taskRef 轴单轨）; passing it makes argparse
+      // exit 2 with empty stdout and this leg read `null` forever
+      // (archive-reliable-managed-1128 子任务A 定罪②, UNKNOWN 永续事故).
       const head = await run('git', ['-C', root, 'rev-parse', 'HEAD'], root)
       const hash = head?.trim()
       if (hash === undefined || hash === '' || !/^[0-9a-f]{7,64}$/i.test(hash)) return null
-      const out = await run('python', [script, '--taskref', taskRef, '--session', sessionId, '--hashes', hash], root)
+      const out = await run('python', [script, '--taskref', taskRef, '--hashes', hash], root)
       return out === null || out.trim() === '' ? null : out
     },
 
