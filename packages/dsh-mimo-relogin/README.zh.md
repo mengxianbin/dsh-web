@@ -24,7 +24,7 @@
 | --- | --- | --- |
 | `enabled` | `true` | 完全禁用本套件。 |
 | `chromePath` | `C:\Program Files\Google\Chrome\Application\chrome.exe` | 冷启动路径使用的 Chrome 可执行文件。 |
-| `chromeProfile` | `D:\tech\m-note\.local\chrome-profile` | 专用调试 profile（沿用 chrome-debug 约定；与日常浏览器隔离）。 |
+| `chromeProfile` | CDP 配置契约：显式配置 > `$CHROME_PROFILE` > `~/.cdp` | 专用调试 profile（与 chrome-debug / chrome-headed / `cdp.ChromeProfile()` 同一解析契约，单源 = m-note `fetch-runbook.md`「profile 位置（单一权威指针）」；2026-11-29 起不再内置路径默认值，cdp-profile-evict-1122 迁出仓外后旧默认已失效）。 |
 | `cdpPort` | `9224` | 调试端口（chrome-debug 约定）。 |
 | `platformUrl` | `https://platform.xiaomimimo.com/` | 套件登录并探测的平台源。 |
 | `autoRenew` | `true` | 运行常驻 auto-renew 循环（`verdict: interactive` 时暂停）。 |
@@ -53,7 +53,7 @@ dsh plugin --profile <name> add link:<repo>/packages/dsh-mimo-relogin
 ## 已知限制与遗留工作
 
 - 续期链依赖平台内部 `genLoginUrl`/`serviceLogin`/`/sts` 的形态；平台侧变更会以 `verdict: failed` 加页面上的链路明细呈现，而非静默失效。`passToken` 失效的信号是"账号主页应答一个登录页"（2026-10-30 起为 JS SPA 外壳），链条对"账号主机返回 HTML 而非重定向"一律判 `interactive`——若平台未来在非登录场景也这么做，会得到偏保守的 409（人工看一眼即可，无害）。
-- 调试 profile 路径默认指向本机 chrome-debug 约定位置；按机器覆盖 `chromeProfile`。
+- 调试 profile 路径按 CDP 配置契约解析（显式配置 > `$CHROME_PROFILE` > `~/.cdp`）；按机器覆盖 `chromeProfile` 或设 `CHROME_PROFILE`。
 - Cookie 值以明文存于托管凭据文件（该存储内所有凭据皆如此）；账号 jar 携带约 30 天的 SSO 根凭据，链条报 `interactive` 时应通过重新登录轮换。
 - watch 用一个进程内闩锁防并发；多个 dsh web 实例（不支持的拓扑）间不互斥。watch 期间关掉调试窗口会在连续 5 次 CDP 读不到后返回 503。
 - auto-renew 调度按进程计：重启会重置 24h 节奏，`interactive` 暂停会持续到一次成功的人工入库或下一次重启。
