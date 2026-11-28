@@ -1106,13 +1106,60 @@ const JSON_HEADERS = {
 	"content-type": "application/json; charset=utf-8",
 	"referrer-policy": "no-referrer"
 };
+/** Error code for a request body that is not valid UTF-8. */
+const CHARSET_ERROR_CODE = "E_CHARSET_INVALID";
+/**
+* Guidance returned alongside {@link CHARSET_ERROR_CODE}: which hop refused and
+* what the sender must change. This host decodes request bytes as UTF-8 only and
+* never transcodes, so a legacy code page (GBK, CP1252, ...) must be fixed on the
+* sending side; the receiving hop is where the bad bytes are first noticed.
+*/
+const CHARSET_GUIDANCE = `${CHARSET_ERROR_CODE}: request body is not valid UTF-8 (expected UTF-8, RFC 8259). This host never transcodes; the bad bytes were noticed at the receiving hop. Fix the sender: encode the JSON body as UTF-8 (Buffer.from(JSON.stringify(v), "utf8")) and send charset=utf-8.`;
+/**
+* Thrown by the body readers when the raw request bytes are not valid UTF-8.
+* Never silently substituted: `Buffer.toString("utf8")` would replace every
+* invalid byte with U+FFFD and let the mojibake parse as JSON.
+*/
+var CharsetError = class extends Error {
+	code = CHARSET_ERROR_CODE;
+	constructor(message = CHARSET_GUIDANCE) {
+		super(message);
+		this.name = "CharsetError";
+	}
+};
+/** Strict UTF-8 decoder reused across requests (stateless without stream:true). */
+const UTF8_BODY_DECODER = new TextDecoder("utf-8", {
+	fatal: true,
+	ignoreBOM: true
+});
+/**
+* Decode one request body as strict UTF-8, failing loudly on legacy bytes.
+* @param bytes - the raw request body.
+* @returns the decoded text.
+* @throws {@link CharsetError} when the bytes are not valid UTF-8.
+*/
+function decodeUtf8Body(bytes) {
+	try {
+		return UTF8_BODY_DECODER.decode(bytes);
+	} catch {
+		throw new CharsetError();
+	}
+}
 /**
 * Lenient bounded body reader: parse a request body as JSON, or null on an
 * empty body, invalid JSON, or a body past maxBytes (default 64 KiB).
 * Overflow destroys the request instead of draining the remainder (no drain
 * call, matching the current repo-wide behavior); callers must not keep
 * reading the request afterwards. With objectOnly, non-JSON-object payloads
-* also yield null.
+* also yield null, and so does a body that is not valid UTF-8 — the charset
+* guard rejects instead of transcoding, matching how this reader already
+* reports malformed JSON.
+*
+* With throwOnCharset, a non-UTF-8 body throws {@link CharsetError} instead
+* of yielding null, so a route can surface the failure as
+* `{ ok: false, code: 'E_CHARSET_INVALID', error: 指引 }` through
+* writeBodyReadError. Default off keeps the reject-as-null contract for
+* callers that do not opt in (charset-code-surface-1128).
 */
 async function readJsonBody(req, opts = {}) {
 	const maxBytes = opts.maxBytes ?? DEFAULT_JSON_BODY_MAX_BYTES;
@@ -1127,7 +1174,13 @@ async function readJsonBody(req, opts = {}) {
 		}
 		chunks.push(buffer);
 	}
-	const text = Buffer.concat(chunks).toString("utf8");
+	let text;
+	try {
+		text = decodeUtf8Body(Buffer.concat(chunks));
+	} catch (error) {
+		if (opts.throwOnCharset === true) throw error;
+		return null;
+	}
 	if (text === "") return null;
 	try {
 		const parsed = JSON.parse(text);
@@ -1175,6 +1228,28 @@ function writeJson(res, status, body, headers = {}) {
 		...headers
 	});
 	res.end(payload);
+}
+/**
+* Write the 400 a route owes after a body read failed: the charset failure
+* carries its error code and guidance, every other read failure keeps the
+* generic message it had before the guard existed.
+* @param res - the response to write.
+* @param error - the error thrown by a body reader.
+* @param headers - extra response headers (e.g. a family's cache-control).
+*/
+function writeBodyReadError(res, error, headers = {}) {
+	if (error instanceof CharsetError) {
+		writeJson(res, 400, {
+			ok: false,
+			code: error.code,
+			error: error.message
+		}, headers);
+		return;
+	}
+	writeJson(res, 400, {
+		ok: false,
+		error: "body must be valid JSON"
+	}, headers);
 }
 //#endregion
 //#region src/core/installer.ts
@@ -1523,12 +1598,12 @@ function makeMarketRoutes(deps = {}) {
 		}
 		let body;
 		try {
-			body = await readJsonBody(req, { maxBytes: 16 * 1024 }) ?? {};
-		} catch {
-			writeJson(res, 400, {
-				ok: false,
-				error: "invalid-body"
-			}, { "cache-control": "no-store" });
+			body = await readJsonBody(req, {
+				maxBytes: 16 * 1024,
+				throwOnCharset: true
+			}) ?? {};
+		} catch (error) {
+			writeBodyReadError(res, error, { "cache-control": "no-store" });
 			return;
 		}
 		const id = typeof body.id === "string" ? body.id : "";
