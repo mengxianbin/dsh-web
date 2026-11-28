@@ -2,13 +2,15 @@
 /**
  * Frozen-open acceptance (frozen-open-1123, design §3.5 点开形态): opening a
  * frozen/locked session elects a true read-only snapshot — the takeover
- * card is non-interactive (no input/textarea/button), carries the freeze
- * notice + state snapshot + wake triggers, and the publish bridge drives it
- * through the pending-interaction channel ahead of the ask card. The
- * non-frozen half of the acceptance is selector null + watcher silence: a
- * plain session elects nothing and renders exactly as before.
+ * card takes no text input (no input/textarea/select/contenteditable; the
+ * freeze-master-switch-1128 分期2 batch adds exactly two human action
+ * buttons, 解冻 + 人冻, whose failures must surface loudly), carries the
+ * freeze notice + state snapshot + wake triggers, and the publish bridge
+ * drives it through the pending-interaction channel ahead of the ask card.
+ * The non-frozen half of the acceptance is selector null + watcher silence:
+ * a plain session elects nothing and renders exactly as before.
  */
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apply } from '../src/client/index.ts'
 import { FsmFrozenComposer, type FsmFrozenMatch } from '../src/client/FsmFrozenComposer.tsx'
@@ -137,6 +139,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
   vi.useRealTimers()
 })
 
@@ -257,11 +260,17 @@ describe('FsmFrozenComposer (打不进字: the readonly snapshot card)', () => {
     }
   })
 
-  it('is non-interactive: no input, textarea, button or editable region', async () => {
+  it('takes no text input, but carries exactly the two human entries (分期2)', async () => {
     await warmView('frozen')
     const match: FsmFrozenMatch = { sessionId: 'session-1', mode: 'frozen', reason: '等前置' }
     const { container } = render(<FsmFrozenComposer matched={match} />)
-    expect(container.querySelector('input, textarea, button, select, [contenteditable="true"]')).toBeNull()
+    // Read-only half: no typing surface anywhere on the card.
+    expect(container.querySelector('input, textarea, select, [contenteditable="true"]')).toBeNull()
+    // 分期2: exactly the two human buttons — 人解 (wake) + 人冻 (freeze-control), no others.
+    const buttons = container.querySelectorAll('button')
+    expect(buttons).toHaveLength(2)
+    expect(buttons[0]?.textContent).toContain('解冻')
+    expect(buttons[1]?.textContent).toContain('人冻')
   })
 
   it('shows the locked variant mark for a locked session', async () => {
@@ -278,6 +287,138 @@ describe('FsmFrozenComposer (打不进字: the readonly snapshot card)', () => {
     const card = screen.getByRole('status')
     expect(card.textContent).toContain('只读快照')
     expect(card.textContent).toContain('排队位：等待开工核验')
+    // No view → no taskRef → no action row (the buttons ride with the view).
+    expect(screen.queryByRole('button')).toBeNull()
+  })
+})
+
+// freeze-master-switch-1128 分期2: the two human entries on the frozen card.
+// 择一 = wake (人解): freeze-control 只写门控位不解冻 (routes.ts 头注自证
+// 「冻结/解冻本体走既有面」), 且 §6.4 human-thaw 预设「已醒」— 对冻结卡
+// 写它语义矛盾。人冻对称 = freeze-control human-freeze (人冻的，机器不许捞)。
+describe('human entries on the frozen card (分期2: 人解 + 人冻)', () => {
+  const match: FsmFrozenMatch = { sessionId: 'session-1', mode: 'frozen', reason: '等前置：#hibernate-wake-1122 未终态' }
+
+  function wakeCalls() {
+    return fetchMock.mock.calls.filter(([url]) => String(url) === '/api/task-fsm/wake')
+  }
+
+  function freezeCalls() {
+    return fetchMock.mock.calls.filter(([url]) => String(url) === '/api/task-fsm/freeze-control')
+  }
+
+  it('人解: the wake button POSTs /api/task-fsm/wake with prereq-terminal on a deferred record', async () => {
+    await warmView('frozen') // fixture state = deferred → trigger must be prereq-terminal (E6)
+    fetchMock.mockResolvedValue(jsonOk({ ok: true, woke: true, sessionId: 'session-1' }))
+    render(<FsmFrozenComposer matched={match} />)
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /解冻/ }))
+    })
+    const calls = wakeCalls()
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.[1]).toMatchObject({ method: 'POST' })
+    expect(JSON.parse(String((calls[0]?.[1] as RequestInit).body))).toEqual({
+      taskRef: 'content/tech/ai/dsh/tasks.md#demo',
+      trigger: 'prereq-terminal',
+    })
+  })
+
+  it('人解: an active-state frozen record (quota-wait) wakes with quota-free (E4)', async () => {
+    // E7 freezes an active record in place: state stays active, mode = frozen.
+    const base = sessionView('frozen')
+    fetchMock.mockResolvedValue(jsonOk({
+      ...base,
+      view: { ...base.view, state: 'active', session: { id: 'session-1', mode: 'frozen', reason: '内存让路：FreeMB 512 < 进场线 800M' } },
+    }))
+    await lookupFsmView('session-1')
+    fetchMock.mockResolvedValue(jsonOk({ ok: true, woke: true, sessionId: 'session-1' }))
+    render(<FsmFrozenComposer matched={match} />)
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /解冻/ }))
+    })
+    const calls = wakeCalls()
+    expect(calls).toHaveLength(1)
+    expect(JSON.parse(String((calls[0]?.[1] as RequestInit).body))).toEqual({
+      taskRef: 'content/tech/ai/dsh/tasks.md#demo',
+      trigger: 'quota-free',
+    })
+  })
+
+  it('人解: a refused wake fails LOUD — alert line shows the server detail, console.warn fires', async () => {
+    await warmView('frozen')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({ ok: false, kind: 'na', detail: '未在等待无前置终态' }),
+    } as Response)
+    render(<FsmFrozenComposer matched={match} />)
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /解冻/ }))
+    })
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain('操作失败')
+    expect(alert.textContent).toContain('未在等待无前置终态')
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('wake REFUSED status=409'))
+    // No success side-effect: the view was never refreshed after a refusal.
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/api/task-fsm/session'))).toHaveLength(1)
+    warn.mockRestore()
+  })
+
+  it('人冻: the freeze button POSTs /api/task-fsm/freeze-control with human-freeze and confirms', async () => {
+    await warmView('frozen')
+    fetchMock.mockResolvedValue(jsonOk({ ok: true, record: {} }))
+    render(<FsmFrozenComposer matched={match} />)
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /人冻/ }))
+    })
+    const calls = freezeCalls()
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.[1]).toMatchObject({ method: 'POST' })
+    expect(JSON.parse(String((calls[0]?.[1] as RequestInit).body))).toEqual({
+      taskRef: 'content/tech/ai/dsh/tasks.md#demo',
+      control: 'human-freeze',
+    })
+    expect(screen.getByRole('status').textContent).toContain('已标记人冻')
+    // Idempotent hold: the button disables itself after a successful mark.
+    expect((screen.getByRole('button', { name: /人冻/ }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('人冻: a 404 fails LOUD — alert line shows the server error, console.warn fires', async () => {
+    await warmView('frozen')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 404,
+      json: async () => ({ ok: false, error: 'unknown taskRef', hint: 'hint' }),
+    } as Response)
+    render(<FsmFrozenComposer matched={match} />)
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /人冻/ }))
+    })
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain('操作失败')
+    expect(alert.textContent).toContain('unknown taskRef')
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('freeze-control REFUSED status=404'))
+    // Not marked: no confirmation line, button stays enabled for a retry.
+    expect(screen.queryByText(/已标记人冻/)).toBeNull()
+    expect((screen.getByRole('button', { name: /人冻/ }) as HTMLButtonElement).disabled).toBe(false)
+    warn.mockRestore()
+  })
+
+  it('网络失败也响亮: a transport error surfaces in the alert line (never quiet)', async () => {
+    await warmView('frozen')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    fetchMock.mockRejectedValue(new Error('network down'))
+    render(<FsmFrozenComposer matched={match} />)
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /解冻/ }))
+    })
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain('操作失败')
+    expect(alert.textContent).toContain('network down')
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('wake FAILED'))
+    warn.mockRestore()
   })
 })
 

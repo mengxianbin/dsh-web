@@ -20,6 +20,11 @@ export const zh = {
   'fsm.frozen.readonly': '会话已冻结 · 只读快照（不解冻）',
   'fsm.frozen.state': '任务状态',
   'fsm.frozen.wake': '唤醒：前置终态到达 / 配额空（两触发自动解冻）',
+  // freeze-master-switch-1128 分期2: the two human entries on the frozen card.
+  'fsm.frozen.wakeBtn': '解冻（人解）',
+  'fsm.frozen.freezeBtn': '人冻（机器不许自动解）',
+  'fsm.frozen.freezeOk': '已标记人冻 · 只有人能解',
+  'fsm.frozen.fail': '操作失败',
 } as const
 
 export const en = {
@@ -35,6 +40,11 @@ export const en = {
   'fsm.frozen.readonly': 'Session frozen · read-only snapshot',
   'fsm.frozen.state': 'Task state',
   'fsm.frozen.wake': 'Wake: prerequisite terminal / quota free (two triggers, auto-thaw)',
+  // freeze-master-switch-1128 分期2: the two human entries on the frozen card.
+  'fsm.frozen.wakeBtn': 'Unfreeze (human)',
+  'fsm.frozen.freezeBtn': 'Human-freeze (machine must not auto-wake)',
+  'fsm.frozen.freezeOk': 'Marked human-frozen · only a human can wake it',
+  'fsm.frozen.fail': 'Action failed',
 } as const
 
 export type FsmKey = keyof typeof zh

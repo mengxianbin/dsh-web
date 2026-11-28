@@ -16,6 +16,12 @@
  * (fsm-poll-404-1124): exactly 404 means the session has no FSM record, which
  * is the watcher's stop-polling signal; 5xx / network / timeout resolve with
  * `notFound: false` so a transient failure never silences a live watcher.
+ *
+ * The two human actions (freeze-master-switch-1128 分期2) invert the quiet
+ * rule on purpose: `wakeFsmSession` / `setFsmFreezeControl` are POSTs whose
+ * refusal must be loud — a `console.warn` on every failure path plus the
+ * error text returned for the card's alert line. Quiet absence is for
+ * lookups; it never extends to a human's click that did not happen.
  * @module @linxin666/dsh-task-fsm/client/api
  */
 
@@ -181,4 +187,76 @@ export function refreshFsmViewOutcome(sessionId: string): Promise<FsmRefreshOutc
   const request = fetchFsmView(sessionId)
   inflight.set(sessionId, request)
   return request
+}
+
+/** Verdict of one human write action (wake / freeze-control): loud by contract. */
+export interface FsmActionResult {
+  /** True only on a 2xx answer whose body said `ok: true`. */
+  readonly ok: boolean
+  /** HTTP status when the server answered; absent on network failure. */
+  readonly status?: number
+  /** Server's `error` (or `detail`) text — surfaced verbatim in the card. */
+  readonly error?: string
+}
+
+/**
+ * POST one human freeze/wake action. Every failure path is loud (task book
+ * 分期2: 失败必须响亮): a `console.warn` plus the server's own text returned
+ * to the caller, which renders it in the frozen card's alert line. Nothing
+ * here ever resolves to quiet absence.
+ * @param path - `/api/task-fsm/wake` or `/api/task-fsm/freeze-control`.
+ * @param body - JSON body for the route.
+ * @param label - log prefix (`wake` / `freeze-control`).
+ * @returns the structured verdict.
+ */
+async function postFsmAction(path: string, body: unknown, label: string): Promise<FsmActionResult> {
+  try {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(5_000),
+    })
+    const payload = await response.json().catch(() => undefined) as { ok?: boolean; error?: string; detail?: string } | undefined
+    if (!response.ok || payload?.ok !== true) {
+      const error = payload?.detail ?? payload?.error ?? `HTTP ${response.status}`
+      console.warn(`[task-fsm] ${label} REFUSED status=${response.status}: ${error}`)
+      return { ok: false, status: response.status, error }
+    }
+    return { ok: true, status: response.status }
+  } catch (cause) {
+    // Network failure / timeout / non-JSON body: still loud, never silent.
+    const error = cause instanceof Error ? cause.message : String(cause)
+    console.warn(`[task-fsm] ${label} FAILED: ${error}`)
+    return { ok: false, error }
+  }
+}
+
+/**
+ * 人解入口 (freeze-master-switch-1128 分期2): release a frozen/locked
+ * session through the wake route — the state transition itself (E6 for
+ * `prereq-terminal`, E4 for `quota-free`; the host 409s a trigger that does
+ * not fit the record's state, and that refusal comes back loud here).
+ * @param taskRef - the record to wake.
+ * @param trigger - which of the two §3.3 wake triggers to fire.
+ * @returns the action verdict (ok / loud error).
+ */
+export function wakeFsmSession(taskRef: string, trigger: 'prereq-terminal' | 'quota-free'): Promise<FsmActionResult> {
+  return postFsmAction('/api/task-fsm/wake', { taskRef, trigger }, 'wake')
+}
+
+/**
+ * 人冻/人解门位 (freeze-master-switch-1128 分期2): write a record's
+ * `freezeControl` gate (`human-freeze` = machine must not auto-wake,
+ * `human-thaw` = machine must not auto-freeze, `auto` = back to托管).
+ * Idempotent by contract; only 404 fails, and it fails loud.
+ * @param taskRef - the record whose gate to set.
+ * @param control - the §6.4 three-state control value.
+ * @returns the action verdict (ok / loud error).
+ */
+export function setFreezeControl(
+  taskRef: string,
+  control: 'auto' | 'human-freeze' | 'human-thaw',
+): Promise<FsmActionResult> {
+  return postFsmAction('/api/task-fsm/freeze-control', { taskRef, control }, 'freeze-control')
 }
