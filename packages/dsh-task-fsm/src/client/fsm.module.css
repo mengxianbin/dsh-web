@@ -164,3 +164,173 @@
   font-size: 12px;
   word-break: break-all;
 }
+
+/* Pointer line on the frozen card — one control surface only: the state
+ * actions live in the row-end three-state dropdown (2026-11-29 返工). */
+.frozenHint {
+  color: var(--dsw-alias-label-secondary, #9a9a9a);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+/* ---- 行尾三态 (2026-11-29 返工: action-strip dropdown + resting lamp) ---- */
+
+/* Resting trailing lamp (🔒/☀️). 托管不放图标 — absence is the third state. */
+.triLamp {
+  display: inline-flex;
+  align-items: center;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.triRoot {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Compact dropdown button in the hover action strip — same visual family
+ * as the neighbouring row buttons (L3468 口径⑥: 按钮不能做太大). */
+.triBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.5));
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-base, rgba(128, 128, 128, 0.06));
+  color: var(--dsw-alias-label-secondary, #9a9a9a);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.triBtn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #e6e6e6) 12%, transparent);
+  color: var(--dsw-alias-label-primary, #e6e6e6);
+}
+
+.triBtnOpen {
+  border-color: var(--dsw-alias-label-secondary, #9a9a9a);
+  color: var(--dsw-alias-label-primary, #e6e6e6);
+}
+
+.triBtn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.triStateDim {
+  font-size: 11px;
+}
+
+.triStateIcon {
+  font-size: 12px;
+  line-height: 1;
+}
+
+.triCar {
+  font-size: 9px;
+  opacity: 0.75;
+}
+
+/* Body-portal menu: position:fixed + inline left/top (viewport-clamped in
+ * FsmTriStateControl); escapes the hover strip's display:none. */
+.triMenu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 300px;
+  max-width: 360px;
+  padding: 4px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.5));
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-overlay, #26262b);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.triItem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary, #e6e6e6);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.triItem:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #e6e6e6) 12%, transparent);
+}
+
+.triItem:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.triItemCur {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #e6e6e6) 8%, transparent);
+}
+
+.triIcon {
+  flex: none;
+  width: 16px;
+  font-size: 13px;
+  line-height: 1;
+  text-align: center;
+}
+
+.triTx {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.triName {
+  color: var(--dsw-alias-label-primary, #e6e6e6);
+  font-size: 12px;
+  line-height: 15px;
+}
+
+.triItemCur .triName {
+  font-weight: 600;
+}
+
+.triDesc {
+  color: var(--dsw-alias-label-secondary, #9a9a9a);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.triCheck {
+  flex: none;
+  color: var(--dsw-alias-accent, #4c8dff);
+  font-size: 12px;
+  line-height: 1;
+}
+
+/* Loud failure line inside the menu (分期2: 失败必须响亮). */
+.triError {
+  margin-top: 4px;
+  padding: 4px 8px;
+  color: #e5484d;
+  font-size: 11px;
+  line-height: 14px;
+  word-break: break-all;
+}
+
+.triMenuHint {
+  margin-top: 4px;
+  padding: 6px 8px 2px;
+  border-top: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.5));
+  color: var(--dsw-alias-label-secondary, #9a9a9a);
+  font-size: 10px;
+  line-height: 13px;
+}

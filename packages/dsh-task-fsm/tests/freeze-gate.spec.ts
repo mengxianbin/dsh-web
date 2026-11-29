@@ -10,11 +10,16 @@
  *  ② 关态 freeze-control → 403 + loud warn + `freezeControl` stays unset and
  *     the ledger is byte-identical (nothing written, nothing marked).
  *  ③ 关态 session view → projects `freezeEnabled:false`, so the client hides
- *     its whole human action block (0动作 on the card).
+ *     its action faces — card pointer lines, row-end dropdown and lamp
+ *     (0 动作 0 指引; the occupant half is tri-state-control.spec.tsx).
  *  ④ 开态 session view → projects `freezeEnabled:true`, and wake reaches the
  *     real handler (never the 403 gate) — the third face (watcher
  *     construction) is index.ts `sessionFreezeEnabled === false ? null`,
  *     rg-checked alongside these routes in the closeout readings.
+ *  ⑤ 关态 transition E7 → 403 (2026-11-29 返工·动作即置态 adds a fourth
+ *     face: the human freeze body rides the transition route, so the gate
+ *     closes it too — otherwise sessionFreezeEnabled=false still allowed a
+ *     manual E7 = 关态半开). Open state passes E7 through to the handler.
  *
  * test-standards-allow: dsh-task-fsm machine-behavior fixture — no user role
  * exists for a loopback route contract (bdd-title would be fiction, the
@@ -185,6 +190,32 @@ describe('总闸关态 (freezeEnabled=false) — 三面全拒 0动作 (机检③
       t.cleanup()
     }
   })
+
+  it('transition E7 refuses 403 (the human-freeze body rides this route too)', async () => {
+    const t = setup(false)
+    try {
+      await seed(t, GATED_REF, 'freeze-gate 夹具·E7 关态')
+      const before = readFileSync(t.statePath, 'utf8')
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+      const hit = await post(t.transition, {
+        taskRef: GATED_REF,
+        event: 'E7',
+        payload: { reason: '人工冻结（人冻 · 行尾三态下拉）' },
+      })
+
+      expect(hit.status).toBe(403)
+      expect(hit.body.ok).toBe(false)
+      expect(String(hit.body.error)).toContain('freeze master switch off')
+      expect(
+        warn.mock.calls.map(([m]) => String(m)).some((m) => m.includes('transition REFUSED status=403')),
+      ).toBe(true)
+      // zero动作: no history entry, no mode change, ledger byte-identical.
+      expect(readFileSync(t.statePath, 'utf8')).toBe(before)
+    } finally {
+      t.cleanup()
+    }
+  })
 })
 
 describe('总闸开态 (freezeEnabled=true) — 同键全在', () => {
@@ -208,6 +239,24 @@ describe('总闸开态 (freezeEnabled=true) — 同键全在', () => {
       const hit = await post(t.wake, { taskRef: GATED_REF, trigger: 'quota-free' })
       // The gate is the only difference: open = the handler answers its own
       // verdict (active row → 409 "not frozen"; never the switch's 403).
+      expect(hit.status).not.toBe(403)
+      expect([200, 409]).toContain(hit.status)
+    } finally {
+      t.cleanup()
+    }
+  })
+
+  it('transition E7 reaches the real handler when open (never the 403 gate)', async () => {
+    const t = setup(true)
+    try {
+      await seed(t, GATED_REF, 'freeze-gate 夹具·E7 开态')
+      const hit = await post(t.transition, {
+        taskRef: GATED_REF,
+        event: 'E7',
+        payload: { reason: '人工冻结（人冻 · 行尾三态下拉）' },
+      })
+      // Same shape as the wake-open case: a seeded (queued) record has no
+      // legal E7 transfer, so the handler 409s — but never the gate's 403.
       expect(hit.status).not.toBe(403)
       expect([200, 409]).toContain(hit.status)
     } finally {

@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 /**
- * Browser-half specs: the two row seats register under this package's own
- * occupant ids, the freeze mark renders ❄️/🔒 with the reason as its title,
- * and the hover lines render the queue tier + four-piece only when a record
- * exists (quiet absence otherwise).
+ * Browser-half specs: the four row seats register under this package's own
+ * occupant ids (the 2026-11-29 行尾三态返工 adds the action-strip dropdown +
+ * the resting lamp), the freeze mark renders ❄️/🔒 with the reason as its
+ * title, and the hover lines render the queue tier + four-piece only when a
+ * record exists (quiet absence otherwise).
  */
 import { act, cleanup, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -51,7 +52,7 @@ afterEach(() => {
 })
 
 describe('seat registration (apply)', () => {
-  it('seats both row occupants under this package’s ids', () => {
+  it('seats all four row occupants under this package’s ids', () => {
     const registrations: { name: string; id?: string }[] = []
     const ctx = {
       effect: (fn: () => unknown) => { fn(); return () => {} },
@@ -77,6 +78,11 @@ describe('seat registration (apply)', () => {
     expect(names).toContain('sidebar.session.row.hover')
     expect(registrations.some((r) => r.id === 'task-fsm-freeze-mark')).toBe(true)
     expect(registrations.some((r) => r.id === 'task-fsm-hover-lines')).toBe(true)
+    // 2026-11-29 行尾三态返工: the action-strip dropdown + the resting lamp.
+    expect(names).toContain('sidebar.workspaces.session.row.action')
+    expect(names).toContain('sidebar.session.row.trailing')
+    expect(registrations.some((r) => r.id === 'task-fsm-tri-state')).toBe(true)
+    expect(registrations.some((r) => r.id === 'task-fsm-tri-lamp')).toBe(true)
   })
 })
 
