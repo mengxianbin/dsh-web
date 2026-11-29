@@ -343,3 +343,55 @@ describe('失败必须响亮 (loud inside the menu)', () => {
     expect(screen.queryByRole('menu')).not.toBeNull()
   })
 })
+
+describe('新鲜度与关闭范围 (2026-11-30 实测返修)', () => {
+  it('a pick refreshes BOTH occupants in place: button flips to the new state, lamp drops on 托管', async () => {
+    // The server truth flips with the bit write; the refresh GET serves it,
+    // and the subscription must land it without a row remount (实测 bug:
+    // the button kept its mount-time state after a successful switch).
+    let spec: ViewSpec = { control: 'human-thaw', mode: 'active' }
+    fetchMock.mockImplementation(async (url: unknown) => {
+      const u = String(url)
+      if (u.startsWith('/api/task-fsm/session')) return jsonOk(viewBody(spec))
+      if (u === '/api/task-fsm/freeze-control') {
+        spec = { control: 'auto', mode: 'active' }
+        return jsonOk({ ok: true, record: {} })
+      }
+      return jsonOk({ ok: false, error: `unexpected ${u}` })
+    })
+    render(<FsmTriStateControl sessionId="session-1" />)
+    render(<FsmTriStateLamp sessionId="session-1" />)
+    await flush()
+    expect(screen.getByRole('img', { name: /人解/ })).not.toBeNull()
+
+    const items = await openMenu()
+    await act(async () => {
+      fireEvent.click(items[2] as HTMLElement) // 托管
+    })
+    await flush()
+
+    expect(screen.queryByRole('menu')).toBeNull()
+    // Button shows the fresh state (自动托管), not the stale 人解.
+    await screen.findByRole('button', { name: /自动托管/ })
+    // 托管不放图标: the lamp is gone the same instant.
+    expect(screen.queryByRole('img', { name: /人解/ })).toBeNull()
+  })
+
+  it('scroll close is anchor-scoped: an unrelated pane scrolling keeps the menu, the row list scrolling closes it', async () => {
+    routeFetch({ control: 'auto', mode: 'active' })
+    const { container } = render(<FsmTriStateControl sessionId="session-1" />)
+    await flush()
+    await openMenu()
+    expect(screen.queryByRole('menu')).not.toBeNull()
+
+    // The conversation pane streaming past does not move the anchor.
+    const foreign = document.createElement('div')
+    document.body.appendChild(foreign)
+    fireEvent.scroll(foreign)
+    expect(screen.queryByRole('menu')).not.toBeNull()
+
+    // The row's own list scrolling DOES drift the fixed menu off its row.
+    fireEvent.scroll(container)
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+})
