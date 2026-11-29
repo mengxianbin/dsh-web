@@ -71,6 +71,12 @@ dsh plugin --profile web add link:/path/to/dsh-web/packages/dsh-session-archive
 
 - **降级注记**：不认识 `override` 源的旧版插件读取（并随后改写）新台账时会丢弃 `override` 条目——该会话归档时间变回"未知"、不启动保留期倒计时。方向安全：降级至多丢账，绝不会提前安排物理删除。
 
+## 半态对账与自愈（half-states）
+
+`GET /api/dsh-session-archive/half-states` 只读回答「FSM = `done` ∧ 该记录的会话未归档」（archive-leg-auth401-1129）：读取 `$DSH_HOME/task-fsm-state.json`（dsh-task-fsm 的机器权威，本插件只读不写），把每条点名了会话的 done 记录按 `POST /archive` 同一套逐 id 状态分类——对账结论与归档动作永不对不上。`totals` 覆盖 `done` / `noSession`（无归档对象，永不入半态）/ `archived` / `halfStates` / `sessionGone`；响应只列异常行：`half-state`（在册但未归档 = 可补归档的缺口）与 `session-gone`（既未归档也不在册 = 响亮记账，绝不虚构归档条目或时间）。FSM 文件缺失或损坏一律 `500` 并带路径——坏输入绝不会读成「零半态」。
+
+`POST /api/dsh-session-archive/half-states/heal` 只对半态做补归档，安全契约写死：`actor` 必填（与 `POST /archive` 同判据同文案）；不带 `apply: true` = dry-run 只回计划、零动作；`apply: true` 还须显式 `ids` 或 `taskRefs`（禁盲批自愈）；选择集与**当前**半态行取交集——已归档或已消失的 id 永远选不中（干净态回答 `nothing-to-heal`）；本路由**从不读 `force`**——归档走 `service.archive` source `managed`，即归档腿面对的同三闸（身份闸 + 托管档闸 + 收口闸：seal 红仍 `seal-required`、非托管仍 `not-managed`，批内不连坐）。
+
 ## 安全模型
 
 全部 HTTP 路由（`/api/dsh-session-archive/*`）要求回环套接字 + 回环 Host 头 + 浏览器同源标记；永不信任 `X-Forwarded-For`。删除只通过插件自己的会话根目录索引解析存储路径，移除前再次校验 realpath，并拒绝任何位于 `$DSH_HOME/sessions` 之外的路径。客户端只提交会话 ID，从不提交文件路径。session-rdb（SQLite）在删除前校验存储指纹。归档请求另须声明 `actor` 并通过三值身份闸（见「语义说明」）；actor 为回环 REST 自报字段——自报身份拦的是出错的自动化，不是蓄意伪造者。

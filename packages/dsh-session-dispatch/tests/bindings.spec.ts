@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -11,6 +11,28 @@ import {
   FileBindingStore,
   writeJsonAtomic,
 } from '../src/host/bindings.ts'
+
+/** rename fault injection for the backoff fixtures (atomic-write-retry-1129):
+ * `failures` more rename calls refuse with EPERM before the real fs rename
+ * runs; `calls` counts every rename attempt the writer made. */
+const renameInject = vi.hoisted(() => ({ failures: 0, calls: 0 }))
+
+vi.mock('node:fs/promises', async (importOriginal) => { // test-standards-allow: one-shot EPERM cannot be staged against the real filesystem deterministically
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    rename: async (...args: Parameters<typeof actual.rename>) => {
+      renameInject.calls += 1
+      if (renameInject.failures > 0) {
+        renameInject.failures -= 1
+        const error = new Error(`EPERM: operation not permitted, rename '${String(args[0])}' -> '${String(args[1])}'`) as NodeJS.ErrnoException
+        error.code = 'EPERM'
+        throw error
+      }
+      return actual.rename(...args)
+    },
+  }
+})
 
 const tempDirs: string[] = []
 async function tempDir(): Promise<string> {
@@ -171,5 +193,37 @@ describe('writeJsonAtomic', () => {
     expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({ version: 1, bindings: [] })
     const files = await readdir(join(dir, 'nested'))
     expect(files).toEqual(['doc.json'])
+  })
+
+  it('operator: writeJsonAtomic retries a refused rename until it lands', async () => {
+    // Given a ledger path whose first rename attempt is refused with EPERM (one-shot injection)
+    renameInject.failures = 1
+    renameInject.calls = 0
+    const dir = await tempDir()
+    const path = join(dir, 'nested', 'doc.json')
+
+    // When the atomic write runs
+    await writeJsonAtomic(path, createBindingsDocument())
+
+    // Then the backoff retry lands the payload, leaves no temp, and costs exactly one extra rename attempt
+    expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({ version: 1, bindings: [] })
+    expect(await readdir(join(dir, 'nested'))).toEqual(['doc.json'])
+    expect(renameInject.calls).toBe(2)
+  })
+
+  it('operator: writeJsonAtomic throws after the rename budget instead of retrying forever', async () => {
+    // Given a ledger path whose rename is refused on every attempt (persistent injection)
+    renameInject.failures = Number.POSITIVE_INFINITY
+    renameInject.calls = 0
+    const dir = await tempDir()
+    const path = join(dir, 'doc.json')
+
+    // When the atomic write runs
+    const write = writeJsonAtomic(path, createBindingsDocument())
+
+    // Then it rejects loudly once the bounded budget is spent, and the temp file is cleaned up
+    await expect(write).rejects.toThrow('rename failed after 4 attempts')
+    expect(renameInject.calls).toBe(4)
+    expect(await readdir(dir)).toEqual([])
   })
 })
