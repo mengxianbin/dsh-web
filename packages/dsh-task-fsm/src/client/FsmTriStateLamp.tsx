@@ -15,7 +15,7 @@
  */
 
 import { useEffect, useState } from 'react'
-import { lookupFsmView, type FsmSessionView } from './api.ts'
+import { lookupFsmView, subscribeFsmViews, type FsmSessionView } from './api.ts'
 import { t } from './locales.ts'
 import css from './fsm.module.css'
 
@@ -43,6 +43,14 @@ export function FsmTriStateLamp({ sessionId }: FsmTriStateLampProps) {
       live = false
     }
   }, [sessionId])
+
+  // Freshness: every resolved fetch (my own switch's refresh, the frozen
+  // card's watcher poll) notifies subscribers — without this the lamp kept
+  // its mount-time state until the row remounted (实测 2026-11-30: a switch
+  // left the old icon up).
+  useEffect(() => subscribeFsmViews((id, value) => {
+    if (id === sessionId) setView(value)
+  }), [sessionId])
 
   if (view === undefined || view === null) return null
   if (view.taskRef === '') return null

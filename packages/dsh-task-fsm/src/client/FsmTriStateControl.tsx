@@ -25,7 +25,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  lookupFsmView, refreshFsmView, setFreezeControl, transitionFsmSession, wakeFsmSession,
+  lookupFsmView, refreshFsmView, setFreezeControl, subscribeFsmViews, transitionFsmSession, wakeFsmSession,
   type FsmSessionView,
 } from './api.ts'
 import { t } from './locales.ts'
@@ -94,6 +94,14 @@ export function FsmTriStateControl({ sessionId, blank }: FsmTriStateControlProps
     }
   }, [sessionId])
 
+  // Freshness: every resolved fetch notifies subscribers — my own switch's
+  // refresh lands here (button + menu check update in place), and so does
+  // the frozen card's watcher poll. Mount-only reads left the button on its
+  // first paint until the row remounted (实测 2026-11-30).
+  useEffect(() => subscribeFsmViews((id, value) => {
+    if (id === sessionId) setView(value)
+  }), [sessionId])
+
   const open = anchor !== null
 
   // Close on outside press (button + portaled menu both count as inside),
@@ -110,7 +118,15 @@ export function FsmTriStateControl({ sessionId, blank }: FsmTriStateControlProps
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.key === 'Escape') setAnchor(null)
     }
-    const close = () => setAnchor(null)
+    // Close on ANCHOR DRIFT only: a scroll of the row's own list (the button
+    // lives inside it) or of the page moves the fixed menu off its row; the
+    // conversation pane streaming past must not kill an open menu (实测
+    // 2026-11-30: a capture-everything listener closed it mid-pick).
+    const close = (event: Event): void => {
+      const target = event.target
+      if (target instanceof Node && buttonRef.current !== null && !target.contains(buttonRef.current)) return
+      setAnchor(null)
+    }
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey)
     window.addEventListener('scroll', close, true)
