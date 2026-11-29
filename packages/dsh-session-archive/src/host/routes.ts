@@ -498,6 +498,57 @@ export function makeArchiveEventsRoute(service: ArchiveService): WebRoute {
   }
 }
 
+/**
+ * `GET /patch?rev=` — the delta leg of 分期③ 真·增量刷新
+ * (archive-inventory-refresh-1129, design §4.2). A panel that already knows
+ * the revision it rendered asks here first instead of rebuilding the whole
+ * inventory on every archive event: a current caller is told `patch: []`, a
+ * caller one step behind gets the single archive-set change it missed, and
+ * anything else gets `full` and falls back to `inventory?fresh=1`.
+ *
+ * GET-only and never cached — the answer depends on the caller's `rev` and on
+ * changes that land between requests, so browser or proxy reuse would hand out
+ * a delta the caller may already have applied or one it has outgrown.
+ * @param service - the archive service holding the revision and the delta.
+ * @returns the exact-path patch route.
+ */
+export function makeArchivePatchRoute(service: ArchiveService): WebRoute {
+  return {
+    kind: 'exact',
+    path: `${ARCHIVE_API_PREFIX}/patch`,
+    handler: (req, res) => {
+      if (!fenced(req, res)) return
+      if (req.method !== 'GET') {
+        writeJson(res, 405, { ok: false, error: 'method not allowed' })
+        return
+      }
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const raw = url.searchParams.get('rev')
+      let rev: number | undefined
+      if (raw !== null) {
+        // A revision is a non-negative integer. Anything else is a caller we
+        // cannot place in the sequence, and a 400 says so loudly instead of a
+        // silent `full` that would mask a client bug behind an invisible
+        // full reload.
+        if (!/^\d+$/.test(raw)) {
+          writeJson(res, 400, { ok: false, error: 'rev must be a non-negative integer' })
+          return
+        }
+        rev = Number(raw)
+        if (!Number.isSafeInteger(rev)) {
+          writeJson(res, 400, { ok: false, error: 'rev must be a non-negative integer' })
+          return
+        }
+      }
+      try {
+        writeJson(res, 200, service.serveArchivePatch(rev), { 'cache-control': 'no-store' })
+      } catch (error) {
+        writeJson(res, 500, { ok: false, error: errorDetail(error) })
+      }
+    },
+  }
+}
+
 export function makeAutoPreviewRoute(service: ArchiveService): WebRoute {
   return {
     kind: 'exact',
@@ -673,6 +724,7 @@ export function makeArchiveRoutes(service: ArchiveService): WebRoute[] {
   return [
     makeInventoryRoute(service),
     makeArchiveEventsRoute(service),
+    makeArchivePatchRoute(service),
     makePreviewRoute(service),
     makeArchiveRoute(service),
     makeUnarchiveRoute(service),

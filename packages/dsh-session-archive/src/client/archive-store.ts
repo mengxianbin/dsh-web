@@ -8,6 +8,7 @@
 import { defineStore } from '@deepseek-ai/dsh-client-store'
 import type { EngineStoreHandle, EngineStoreInstance } from '@deepseek-ai/dsh-client-store'
 import type {
+  ArchivePatchEntry,
   ArchiveSessionRow,
   AutoPreviewView,
   InventoryView,
@@ -66,6 +67,21 @@ export interface ArchiveUiState {
 
 export type ArchiveUiActions = {
   setInventory: (draft: ArchiveUiState, inventory: InventoryView) => void
+  /**
+   * Fold one archive-set delta into the rows already held (分期③ 真·增量刷新).
+   *
+   * Only the archive columns of the named rows change. `filter` / `sortKey` /
+   * `sortDir` / `page` / `selection` are the user's view state and are left
+   * exactly as they are: a background refresh must not move the page, reset
+   * the filter, or drop what the user ticked. `inventory.rev` advances to the
+   * delta's revision so a later whole-inventory response can be arbitrated
+   * against it (design §5.4).
+   *
+   * Callers must check first that every named row exists; this action assumes
+   * that and silently skips unknown ids rather than inventing a row (rows are
+   * created by a whole-inventory pass only, N4).
+   */
+  applyPatch: (draft: ArchiveUiState, entries: readonly ArchivePatchEntry[], rev: number) => void
   setStatus: (draft: ArchiveUiState, status: ArchiveUiState['status'], error: string | null) => void
   setFilter: (draft: ArchiveUiState, patch: Partial<FilterState>) => void
   setSort: (draft: ArchiveUiState, key: SortKey, dir: SortDir) => void
@@ -113,6 +129,40 @@ export function createArchiveStore(): EngineStoreHandle<ArchiveUiState, ArchiveU
           const pruned = draft.selection.filter((id) => alive.has(id))
           if (pruned.length !== draft.selection.length) draft.selection = pruned
         }
+      },
+      applyPatch: (draft, entries, rev) => {
+        const inventory = draft.inventory
+        if (inventory === null || entries.length === 0) return
+        const byId = new Map(entries.map((entry) => [entry.id, entry]))
+        const rows = inventory.rows.map((row) => {
+          const entry = byId.get(row.id)
+          if (entry === undefined) return row
+          // Destructure the four archive-attribution fields away so a stale
+          // override reason/seal can never survive an entry that lacks them —
+          // the same shape the host's own in-place patch uses
+          // (janitor.patchFreshBuiltArchived).
+          const { archivedAt: _archivedAt, archivedAtSource: _source, reason: _reason, seal: _seal, ...rest } = row
+          const kept = row.issues.includes('no-archive-time')
+            ? row.issues.filter((issue) => issue !== 'no-archive-time')
+            : row.issues
+          // The full pass flags an archive whose time is unknown (inventory.ts
+          // `no-archive-time`); mirror it so a patched row never disagrees
+          // with what a rebuild would say about the same state.
+          const issues = entry.archived && entry.archivedAt === undefined
+            ? [...kept, 'no-archive-time' as const]
+            : kept
+          if (!entry.archived) return { ...rest, archived: false, issues }
+          return {
+            ...rest,
+            archived: true,
+            ...(entry.archivedAt !== undefined ? { archivedAt: entry.archivedAt } : {}),
+            ...(entry.archivedAtSource !== undefined ? { archivedAtSource: entry.archivedAtSource } : {}),
+            ...(entry.reason !== undefined ? { reason: entry.reason } : {}),
+            ...(entry.seal !== undefined ? { seal: entry.seal } : {}),
+            issues,
+          }
+        })
+        draft.inventory = { ...inventory, rows, rev }
       },
       setStatus: (draft, status, error) => {
         draft.status = status

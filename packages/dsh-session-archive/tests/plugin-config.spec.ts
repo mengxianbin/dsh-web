@@ -31,6 +31,8 @@ const ROUTE_PATHS = [
   '/api/dsh-session-archive/inventory',
   // The panel's external-change stream (分期②, archive-inventory-refresh-1129)
   '/api/dsh-session-archive/events',
+  // The delta leg the stream's reload asks first (分期③, archive-inventory-refresh-1129)
+  '/api/dsh-session-archive/patch',
   '/api/dsh-session-archive/preview',
   '/api/dsh-session-archive/archive',
   '/api/dsh-session-archive/unarchive',

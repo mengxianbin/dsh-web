@@ -1,8 +1,10 @@
 /**
- * The archive section's external-change trigger (分期②,
+ * The archive section's external-change trigger (分期② 止血 + 分期③ 增量,
  * archive-inventory-refresh-1129). While the section is mounted it listens to
  * the host's change stream and to document visibility, debounces both into a
- * single `load({ fresh: true })`, and tears everything down on unmount — so a
+ * single refresh — the panel asks `/patch` for the archive delta first and
+ * only falls back to a whole `load({ fresh: true })` when the host says the
+ * caller cannot be patched — and tears everything down on unmount, so a
  * session archived elsewhere reaches the open panel without a manual Refresh
  * and without a polling timer.
  * @module @linxin666/dsh-session-archive/client/archive-events
@@ -21,7 +23,12 @@ export const ARCHIVE_EVENTS_PATH = '/api/dsh-session-archive/events'
 export const ARCHIVE_RELOAD_DEBOUNCE_MS = 750
 
 export interface ArchiveReloadSeatOptions {
-  /** Ask the host for a rebuild; the rows already on screen stay put. */
+  /**
+   * Run the panel's external-change refresh. Since 分期③ this is
+   * "ask `/patch` first, fall back to a whole rebuild" — the seat does not
+   * care which, it only debounces and guards the call. The rows already on
+   * screen stay put either way.
+   */
   reload: () => void
   /**
    * True while a batch pipeline runs. That pipeline reloads when it finishes,

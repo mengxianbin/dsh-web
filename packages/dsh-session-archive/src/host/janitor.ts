@@ -20,6 +20,8 @@ import {
 import { planDelete } from '../core/cascade.ts'
 import { resolveAutoConfig, type ResolvedAutoConfig } from '../core/config.ts'
 import type {
+  ArchivePatchEntry,
+  ArchivePatchResponse,
   ArchiveSessionRow,
   AutoPreviewView,
   AutoStateView,
@@ -280,8 +282,14 @@ export class ArchiveService {
   private readonly responseCache = new InventoryResponseCache({
     ttlMs: INVENTORY_RESPONSE_TTL_MS,
     build: async (signal) => {
+      // Captured before the pass, same reason as inventory(): the retained
+      // bytes must never advertise a revision their rows have not caught up
+      // with. A change landing mid-build bumps archiveRev AND the cache
+      // generation, so this payload is discarded either way — capturing first
+      // only matters for the uncached callers, and keeps the rule uniform.
+      const rev = this.archiveRev
       const built = await this.buildFull(signal)
-      return { payload: JSON.stringify(this.viewOf(built)), generatedAt: Date.now() }
+      return { payload: JSON.stringify(this.viewOf(built, rev)), generatedAt: Date.now() }
     },
   })
   /**
@@ -326,6 +334,36 @@ export class ArchiveService {
    * half subscribes for exactly as long as the archive section is mounted.
    */
   private readonly archiveEventSubscribers = new Set<() => void>()
+  /**
+   * Monotonic count of archive-set changes seen since this service booted
+   * (分期③ 真·增量刷新, archive-inventory-refresh-1129). A panel remembers the
+   * rev it last rendered and `GET /patch?rev=` answers with exactly the change
+   * it missed — or refuses to guess when it has fallen more than one step
+   * behind. Bumped by {@link noteArchiveChange} on **every** channel: this
+   * plugin's own archive/unarchive goes through `registry.archiveSession`, so
+   * it dispatches the very same harness event a native sidebar archive does —
+   * one hook therefore keeps the revision honest for both, and a delta the
+   * caller has already applied is a harmless no-op rather than a contradiction.
+   *
+   * Seeded with the boot instant rather than 0 so a restart cannot be mistaken
+   * for "no change": a panel still holding the previous boot's revision is
+   * then behind by a whole epoch, which {@link serveArchivePatch} answers with
+   * `full` instead of a delta the fresh ledger cannot vouch for.
+   */
+  private archiveRev = Date.now()
+  /**
+   * The most recent archive-set change, held as a field-level delta so a panel
+   * one step behind can be patched without a full pass (design §4.1a). Read at
+   * request time, not event time: `workspace/session-unarchiving` is dispatched
+   * **before** the registry's durable write, so registry and ledger only carry
+   * the new truth once that write has landed. Overwritten, never accumulated —
+   * a caller that missed two steps gets `full` rather than a merge neither
+   * side can trust.
+   */
+  private archiveDelta:
+    | { fromRev: number; toRev: number; sessionId: string; archived: boolean }
+    | { fromRev: number; toRev: number; full: true }
+    | undefined
   private readonly sealCompute: SealStateOptions['compute']
   /** The four-tuple dimension sources behind both lamp legs and the gate (lamp-wiring-1126). */
   private readonly verdictSources: VerdictSources
@@ -410,6 +448,11 @@ export class ArchiveService {
       }
     }
     this.archiveEventSubscribers.clear()
+    // Start a fresh boot epoch: a panel still holding this service's previous
+    // revision must be told `full`, never handed a delta from a ledger whose
+    // changes it never saw.
+    this.archiveRev = Date.now()
+    this.archiveDelta = undefined
     if (this.schedulerTimer !== undefined) clearTimeout(this.schedulerTimer)
     this.schedulerTimer = undefined
     if (this.prewarmTimer !== undefined) clearTimeout(this.prewarmTimer)
@@ -480,6 +523,95 @@ export class ArchiveService {
   }
 
   /**
+   * Record one archive-set change and advance {@link archiveRev}
+   * (分期③ 真·增量刷新, archive-inventory-refresh-1129, design §4.1a).
+   *
+   * Never throws, by construction: the body is an integer increment and two
+   * assignments, and it runs on `workspace/session-unarchiving`, which the
+   * harness dispatches **before** the registry's durable write and outside its
+   * own try/catch — a throw here would fail the user's unarchive.
+   *
+   * @param sessionId - the row the change moves; absent only for a bare
+   *   dispatch, which is remembered as "cannot name the row" so the next patch
+   *   request answers `full` instead of guessing.
+   * @param archived - the state the change moves the row **to**.
+   */
+  private noteArchiveChange(sessionId: string | undefined, archived: boolean): void {
+    const fromRev = this.archiveRev
+    this.archiveRev = fromRev + 1
+    this.archiveDelta = sessionId === undefined
+      ? { fromRev, toRev: this.archiveRev, full: true }
+      : { fromRev, toRev: this.archiveRev, sessionId, archived }
+  }
+
+  /**
+   * The archive columns one row would carry after this change, computed on
+   * demand for a single id (design §4.1a). Mirrors `buildInventory`'s archive
+   * block (inventory.ts) field for field — host stamp first, ledger as
+   * fallback, source only alongside a real time, reason/seal only while
+   * archived — **without** running that pass: the pass builds every row from a
+   * directory + feed scan, which is exactly the second full sweep §5.2 rules
+   * out.
+   *
+   * Read at request time rather than event time because
+   * `workspace/session-unarchiving` fires before the registry write and the
+   * ledger entry may only exist once the caller's mutation has landed.
+   *
+   * @param sessionId - event payload; canonicalised to the row's own spelling.
+   * @param archived - target state from the event, not re-read from the
+   *   registry: for an unarchive the registry has not been written yet.
+   */
+  private archivePatchEntry(sessionId: string, archived: boolean): ArchivePatchEntry {
+    const id = canonicalSessionId(sessionId)
+    if (!archived) return { id, archived: false }
+    const registry = this.serviceFace<{ archivedAtById?: Record<string, number | undefined> }>('workspaceRegistry')
+    const stamps = registry?.archivedAtById
+    // The registry map is keyed by raw spellings while `buildInventory`
+    // canonicalises on read; try both forms directly instead of walking it.
+    const archivedAt = stamps === undefined ? undefined : (stamps[id] ?? stamps[sessionId])
+    const entry = ledgerEntryFor(this.ledger, id, sessionId)
+    const resolvedAt = archivedAt ?? entry?.archivedAt
+    return {
+      id,
+      archived: true,
+      ...(resolvedAt !== undefined ? { archivedAt: resolvedAt } : {}),
+      ...(resolvedAt !== undefined && entry?.source !== undefined ? { archivedAtSource: entry.source } : {}),
+      ...(entry?.reason !== undefined ? { reason: entry.reason } : {}),
+      ...(entry?.seal !== undefined ? { seal: entry.seal } : {}),
+    }
+  }
+
+  /**
+   * Answer one panel's delta request (分期③, design §4.2).
+   *
+   * Three outcomes, and the caller must treat them differently:
+   * - `patch: []` — the caller is current; nothing to do.
+   * - `patch: [entry]` — the caller missed exactly one change; apply it.
+   * - `full: true` — the caller is not exactly one step behind (a restart put
+   *   it in another epoch, it missed two changes, or it named no row), so a
+   *   field-wise patch cannot be trusted and it must take a whole inventory.
+   *
+   * A caller one step behind may be handed a change its own full reload has
+   * already applied; re-applying an archive column is idempotent, which is what
+   * makes the "own operations also bump the revision" rule safe.
+   *
+   * @param rev - the revision the caller last rendered; `undefined` when it
+   *   has none, which is answered `full` (it cannot claim to be current).
+   */
+  serveArchivePatch(rev: number | undefined): ArchivePatchResponse {
+    const current = this.archiveRev
+    if (rev === undefined || !Number.isInteger(rev) || rev < 0 || rev > current) {
+      return { rev: current, full: true }
+    }
+    if (rev === current) return { rev: current, patch: [] }
+    const delta = this.archiveDelta
+    if (rev !== current - 1 || delta === undefined || delta.fromRev !== rev || 'full' in delta) {
+      return { rev: current, full: true }
+    }
+    return { rev: current, patch: [this.archivePatchEntry(delta.sessionId, delta.archived)] }
+  }
+
+  /**
    * Arm the harness archive/unarchive subscriptions. Fail-open on
    * registration: a service-level fixture context serves no cordis event
    * surface (no `on`), and a host that cannot dispatch must still boot the
@@ -495,12 +627,23 @@ export class ArchiveService {
       return
     }
     try {
-      const disposeArchived = this.ctx.on('workspace/session-archived', () => {
-        this.invalidateForExternalChange()
-      })
-      const disposeUnarchiving = this.ctx.on('workspace/session-unarchiving', () => {
-        this.invalidateForExternalChange()
-      })
+      // The payload is read defensively: the harness always carries
+      // `sessionId`, but a bare dispatch must degrade to `full` (a guessed row
+      // is worse than a reload), never to a throw on the user's archive path.
+      const disposeArchived = this.ctx.on(
+        'workspace/session-archived',
+        (payload: { sessionId?: string } | undefined) => {
+          this.noteArchiveChange(payload?.sessionId, true)
+          this.invalidateForExternalChange()
+        },
+      )
+      const disposeUnarchiving = this.ctx.on(
+        'workspace/session-unarchiving',
+        (payload: { sessionId?: string } | undefined) => {
+          this.noteArchiveChange(payload?.sessionId, false)
+          this.invalidateForExternalChange()
+        },
+      )
       this.disposeWorkspaceEvents = () => {
         for (const dispose of [disposeArchived, disposeUnarchiving]) {
           try {
@@ -694,13 +837,25 @@ export class ArchiveService {
   // ------------------------------------------------------------------
 
   async inventory(): Promise<InventoryView> {
-    return this.viewOf(await this.buildFull())
+    // Captured before the pass, never after: a change landing mid-build bumps
+    // archiveRev while the rows it would rewrite are still being assembled, so
+    // a post-build read would advertise a revision this payload does not hold.
+    // Reading it first keeps 整包.rev ≤ the rows' own state, which is the
+    // direction §5.4's arbitration needs (a client may safely re-apply a delta
+    // it already has; it may not skip one it never saw).
+    const rev = this.archiveRev
+    return this.viewOf(await this.buildFull(), rev)
   }
 
-  /** The wire view of one built inventory (serialized by the response cache). */
-  private viewOf(built: BuiltInventory): InventoryView {
+  /**
+   * The wire view of one built inventory (serialized by the response cache).
+   * @param rev - the archive revision captured **before** the pass that
+   *   produced `built`; see {@link inventory} for why it is a parameter.
+   */
+  private viewOf(built: BuiltInventory, rev: number): InventoryView {
     return {
       generatedAt: Date.now(),
+      rev,
       rows: built.rows,
       workspaces: built.workspaces,
       archivedSessionIds: built.archivedSessionIds,

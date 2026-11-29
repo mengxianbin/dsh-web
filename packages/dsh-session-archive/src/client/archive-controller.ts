@@ -6,7 +6,7 @@
  * @module @linxin666/dsh-session-archive/client/archive-controller
  */
 
-import type { ArchiveSessionRow, BatchResponse, DeletePlanView, ManagedStateRow, OpResult } from '../core/types.ts'
+import type { ArchivePatchResponse, ArchiveSessionRow, BatchResponse, DeletePlanView, ManagedStateRow, OpResult } from '../core/types.ts'
 import { clientProtectedReason, planDelete } from '../core/cascade.ts'
 import { createArchiveApi, type ArchiveApi } from './api.ts'
 import { createArchiveStore, type ArchiveStoreInstance, type BatchKind } from './archive-store.ts'
@@ -105,10 +105,65 @@ export class ArchiveController {
     actions.setStatus('loading', null)
     try {
       const inventory = await this.api.inventory(options)
+      // §5.4 rev arbitration: a whole response older than what a patch has
+      // already applied must not roll the archive columns back. Discarding it
+      // costs at most one stale title until the next pass; applying it would
+      // resurrect the pre-archive row this whole path exists to prevent.
+      const held = this.store.getSnapshot().inventory
+      if (held !== null && inventory.rev < held.rev) {
+        actions.setStatus('ready', null)
+        return
+      }
       actions.setInventory(inventory)
     } catch (error) {
       actions.setStatus('error', error instanceof Error ? error.message : String(error))
     }
+  }
+
+  /**
+   * The event-driven refresh (分期③ 真·增量刷新): ask for the archive delta
+   * first and only pay for a whole pass when the host says the caller cannot
+   * be patched. Every failure — no baseline, an unreachable route, a row this
+   * panel has never seen — falls back to `load({ fresh: true })`, which is the
+   * 分期② path and therefore today's behaviour: the fallback can never be
+   * worse than what the panel does now (design §6).
+   *
+   * Debounce and the batch guard stay in the caller (`seatArchiveReload`);
+   * this only decides patch-versus-full.
+   */
+  async refreshFromEvents(): Promise<void> {
+    const held = this.store.getSnapshot().inventory
+    let response: ArchivePatchResponse
+    try {
+      response = await this.api.patch(held?.rev)
+    } catch {
+      await this.load({ fresh: true })
+      return
+    }
+    if ('full' in response) {
+      await this.load({ fresh: true })
+      return
+    }
+    // Nothing on screen to patch onto: the panel's own load failed or has not
+    // landed, so the whole pass is the only thing that can fill it (a delta
+    // patches rows, it never creates them).
+    if (held === null) {
+      await this.load({ fresh: true })
+      return
+    }
+    // The answer is no newer than what we hold (a whole pass already landed,
+    // or a duplicate frame arrived): the held rows are already the truth, so
+    // there is nothing to fetch.
+    if (response.rev <= held.rev) return
+    if (response.patch.length === 0) return
+    const known = new Set(held.rows.map((row) => row.id))
+    // A row this panel has never seen cannot be patched field-wise — the pass
+    // that would create it is exactly the whole-inventory fallback (N4).
+    if (response.patch.some((entry) => !known.has(entry.id))) {
+      await this.load({ fresh: true })
+      return
+    }
+    this.store.actions.applyPatch(response.patch, response.rev)
   }
 
   /** The delete plan the confirm dialog shows, from the current snapshot. */
