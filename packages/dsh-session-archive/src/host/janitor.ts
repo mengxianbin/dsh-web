@@ -184,6 +184,21 @@ export const PREWARM_RETRY_MS = 1_000
 export const PREWARM_MAX_ATTEMPTS = 30
 
 /**
+ * Subscription-registration warns are once-per-distinct-message: the "no
+ * event surface" branch fires for every fixture-built service (dozens per
+ * suite), and repeating it would drown the one real registration failure it
+ * exists to surface — loud once, never silent.
+ */
+const warnedWorkspaceEventIssues = new Set<string>()
+
+/** Warn about a workspace-archive subscription problem exactly once per message. */
+function warnWorkspaceEventIssue(message: string): void {
+  if (warnedWorkspaceEventIssues.has(message)) return
+  warnedWorkspaceEventIssues.add(message)
+  console.warn(message)
+}
+
+/**
  * Per-target state for archive/restore decisions (方向① targeted read): what
  * one id needs from the inventory — existence, archived flag, the
  * harness-native spelling, and the sessions-root directory the seal gate
@@ -295,6 +310,21 @@ export class ArchiveService {
   private prewarmAttempts = 0
   /** The turn-end seal sync, alive exactly while this service is mounted. */
   private sealState: SealStateSync | undefined
+  /**
+   * Disposer for the harness `workspace/session-archived` /
+   * `workspace/session-unarchiving` subscriptions (分期② 止血,
+   * archive-inventory-refresh-1129). Armed by {@link start}, released by
+   * {@link stop}; stays undefined when the context exposes no event surface
+   * (a service-level fixture), which is a supported shape, not a failure.
+   */
+  private disposeWorkspaceEvents: (() => void) | undefined
+  /**
+   * Panel-facing listeners told that the inventory the response cache holds
+   * is now known-stale (archive-inventory-refresh-1129 分期②). Fed only by
+   * {@link invalidateForExternalChange}, cleared by {@link stop}: the browser
+   * half subscribes for exactly as long as the archive section is mounted.
+   */
+  private readonly archiveEventSubscribers = new Set<() => void>()
   private readonly sealCompute: SealStateOptions['compute']
   /** The four-tuple dimension sources behind both lamp legs and the gate (lamp-wiring-1126). */
   private readonly verdictSources: VerdictSources
@@ -351,6 +381,10 @@ export class ArchiveService {
       compute: this.sealCompute ?? ((id) => this.sessionVerdict(id)),
     })
     this.sealState.start()
+    // External-change visibility (分期② 止血, archive-inventory-refresh-1129):
+    // a native archive never takes the operation lock, so the trio above would
+    // otherwise only ever run for this plugin's own writes.
+    this.armWorkspaceEventSubscriptions()
     // First-open prewarm (#inventory-first-open-1120): the first panel open
     // after a restart otherwise pays the whole 11–35 s rebuild inline, because
     // the response cache starts cold at boot. One background build with no
@@ -363,10 +397,122 @@ export class ArchiveService {
     this.disposed = true
     this.sealState?.stop()
     this.sealState = undefined
+    // Release the harness archive/unarchive subscriptions first: no listener
+    // may outlive the service it invalidates for.
+    const disposeEvents = this.disposeWorkspaceEvents
+    this.disposeWorkspaceEvents = undefined
+    if (disposeEvents !== undefined) {
+      try {
+        disposeEvents()
+      } catch {
+        // The event fiber may already be gone during shutdown.
+      }
+    }
+    this.archiveEventSubscribers.clear()
     if (this.schedulerTimer !== undefined) clearTimeout(this.schedulerTimer)
     this.schedulerTimer = undefined
     if (this.prewarmTimer !== undefined) clearTimeout(this.prewarmTimer)
     this.prewarmTimer = undefined
+  }
+
+  /**
+   * The {@link withLock} release trio, replayed for archive/unarchive events
+   * this plugin did not issue itself (分期② 止血,
+   * archive-inventory-refresh-1129). The harness emits
+   * `workspace/session-archived` / `workspace/session-unarchiving` on **every**
+   * channel — native sidebar UI, mobile remote bridge, automation — and a
+   * native archive never takes this service's operation lock, so without this
+   * the cached whole response keeps answering pre-archive bytes until the TTL
+   * window expires. Same three notices in the same order as the lock release,
+   * so an in-flight rebuild refuses to retain pre-mutation rows
+   * ({@link stateGen}) and the untimed per-session file memo cannot pin a
+   * title-less entry.
+   *
+   * Never throws: `workspace/session-unarchiving` is dispatched **before** the
+   * registry's durable write and outside the harness's own try/catch, so a
+   * listener that throws would fail the user's unarchive. A failure warns and
+   * leaves the cache to its TTL — the same loud-but-non-blocking shape as the
+   * journal append (C4).
+   */
+  private invalidateForExternalChange(): void {
+    try {
+      this.responseCache.invalidate()
+      this.stateGen += 1
+      this.projcacheFiles.clear()
+    } catch (error) {
+      console.warn(`[dsh-session-archive] external archive invalidation failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    this.notifyArchiveChanged()
+  }
+
+  /**
+   * Tell every mounted panel that the cached inventory is known-stale, so its
+   * own reload can ask for a rebuild instead of waiting out the TTL. Each
+   * listener is detached if it throws: this runs on the harness unarchive path
+   * (pre-write, outside its try/catch) and must never reach the caller.
+   */
+  private notifyArchiveChanged(): void {
+    for (const listener of [...this.archiveEventSubscribers]) {
+      try {
+        listener()
+      } catch {
+        this.archiveEventSubscribers.delete(listener)
+      }
+    }
+  }
+
+  /**
+   * Subscribe one browser-half listener to external archive/unarchive changes
+   * (分期②, archive-inventory-refresh-1129). Returns its disposer; {@link stop}
+   * detaches whatever is still attached.
+   * @param listener - runs after the response cache has been invalidated.
+   * @returns an idempotent disposer.
+   */
+  subscribeArchiveEvents(listener: () => void): () => void {
+    this.archiveEventSubscribers.add(listener)
+    let attached = true
+    return () => {
+      if (!attached) return
+      attached = false
+      this.archiveEventSubscribers.delete(listener)
+    }
+  }
+
+  /**
+   * Arm the harness archive/unarchive subscriptions. Fail-open on
+   * registration: a service-level fixture context serves no cordis event
+   * surface (no `on`), and a host that cannot dispatch must still boot the
+   * archive service — the cache then keeps today's TTL-only behaviour instead
+   * of refusing to start, and the loud warn names the degraded contract.
+   */
+  private armWorkspaceEventSubscriptions(): void {
+    // Feature-detect first: a service-level fixture context serves no cordis
+    // event surface at all, and start() must not throw for it.
+    const face = this.ctx as unknown as { on?: unknown }
+    if (typeof face.on !== 'function') {
+      warnWorkspaceEventIssue('[dsh-session-archive] workspace archive event subscription unavailable (context exposes no event surface); native archives will only reach the panel after TTL expiry')
+      return
+    }
+    try {
+      const disposeArchived = this.ctx.on('workspace/session-archived', () => {
+        this.invalidateForExternalChange()
+      })
+      const disposeUnarchiving = this.ctx.on('workspace/session-unarchiving', () => {
+        this.invalidateForExternalChange()
+      })
+      this.disposeWorkspaceEvents = () => {
+        for (const dispose of [disposeArchived, disposeUnarchiving]) {
+          try {
+            dispose()
+          } catch {
+            // Its fiber may already be gone during shutdown.
+          }
+        }
+      }
+    } catch (error) {
+      this.disposeWorkspaceEvents = undefined
+      warnWorkspaceEventIssue(`[dsh-session-archive] workspace archive event subscription failed; native archives will only reach the panel after TTL expiry: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   /** Arm one prewarm attempt in `delayMs` (a no-op once disposed). */

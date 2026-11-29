@@ -19,6 +19,7 @@ import {
 import type { ArchiveSessionRow } from '../core/types.ts'
 import { filterRows, PAGE_SIZE, selectionSummary, sortRows, type SortDir, type SortKey } from '../core/selection.ts'
 import type { ArchiveController } from './archive-controller.ts'
+import { seatArchiveReload } from './archive-events.ts'
 import { formatBytes, formatTime, BatchDialog, DeleteConfirmDialog, PreviewDialog } from './dialogs.tsx'
 import { AutoSettingsPanel } from './AutoSettings.tsx'
 import { Select } from './Select.tsx'
@@ -60,6 +61,25 @@ export function SessionArchiveCard(props: SessionArchiveProps): ReactNode {
   useEffect(() => {
     void controller.load()
     setCurrentId(controller.getCurrentSessionId())
+  }, [controller])
+
+  // External archive/unarchive (分期②, archive-inventory-refresh-1129): while
+  // this section is mounted, a host change stream frame or the tab becoming
+  // visible triggers one debounced fresh read — the same read the Refresh
+  // button issues, so it costs no more than a click and never a timer poll.
+  useEffect(() => {
+    const seat = seatArchiveReload({
+      reload: () => {
+        void controller.load({ fresh: true })
+      },
+      isBusy: () => {
+        const batch = controller.store.getSnapshot().batch
+        return batch !== null && batch.running
+      },
+    })
+    return () => {
+      seat.dispose()
+    }
   }, [controller])
 
   const rows = ui.inventory?.rows ?? []
