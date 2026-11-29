@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { AddressInfo } from 'node:net'
 import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService, PlanMismatchError } from '../src/host/janitor.ts'
-import { createFakeHost, fakeContext, fixtureSources, writeProjcacheSessionFile } from './fixtures.ts'
+import { createFakeHost, fakeContext, fakeEventContext, fixtureSources, writeProjcacheSessionFile } from './fixtures.ts'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 
 function startServer(routes: WebRoute[]): Promise<{ server: Server; url: string }> {
@@ -292,6 +292,145 @@ describe('route paths are prefixed', () => {
     const routes = makeArchiveRoutes(service)
     for (const route of routes) {
       expect(route.path.startsWith('/api/dsh-session-archive/')).toBe(true)
+    }
+  })
+})
+
+/**
+ * The panel's change stream (分期②, archive-inventory-refresh-1129): a
+ * loopback-fenced Server-Sent Events endpoint that stays silent until an
+ * external archive or unarchive actually invalidates the response cache.
+ */
+describe('the inventory change stream', () => {
+  /** Long enough for a loopback write to land, short enough for the suite. */
+  function settle(): Promise<void> {
+    return new Promise((resolve) => { setTimeout(resolve, 60) })
+  }
+
+  interface EventStream {
+    /** Every byte received since the stream opened. */
+    read(): string
+    /** Abort the request and drop the connection. */
+    close(): void
+  }
+
+  async function openEvents(url: string): Promise<EventStream> {
+    const abort = new AbortController()
+    const response = await fetch(`${url}/api/dsh-session-archive/events`, {
+      headers: { accept: 'text/event-stream' },
+      signal: abort.signal,
+    })
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-type')).toContain('text/event-stream')
+    const body = response.body
+    if (body === null) {
+      abort.abort()
+      throw new Error('change stream exposed no body')
+    }
+    const reader = body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    void (async () => {
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+        }
+      } catch {
+        // The test aborted the stream; that is its end.
+      }
+    })()
+    return { read: () => buffer, close: () => { abort.abort() } }
+  }
+
+  function makeEventService(): { service: ArchiveService; emit: (name: string, payload: { sessionId: string }) => void } {
+    const host = createFakeHost({ feedItems: [{ sessionId: 'session-a', updatedAt: 1 }], persistedIds: ['session-a'] })
+    const context = fakeEventContext(host)
+    const service = new ArchiveService(context.ctx as never, { dshHome: host.home })
+    return { service, emit: context.emit }
+  }
+
+  it('says nothing on connect and announces every external archive', async () => {
+    const { service, emit } = makeEventService()
+    await service.start()
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+    const stream = await openEvents(url)
+    try {
+      // No initial frame: the section already loads on mount, so one here
+      // would only cost every open a second, redundant read.
+      await settle()
+      expect(stream.read()).toBe('')
+
+      // When the harness reports a native archive
+      emit('workspace/session-archived', { sessionId: 'session-a' })
+
+      // Then the open panel is told the bytes it holds are stale
+      await settle()
+      expect(stream.read()).toContain('inventory-invalidated')
+
+      // And an unarchive is announced the same way
+      emit('workspace/session-unarchiving', { sessionId: 'session-a' })
+      await settle()
+      expect(stream.read().match(/inventory-invalidated/g)).toHaveLength(2)
+    } finally {
+      stream.close()
+      service.stop()
+    }
+  })
+
+  it('refuses non-loopback callers and non-GET verbs', async () => {
+    const service = makeService()
+    await service.start()
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+    try {
+      const crossSite = await get(url, '/api/dsh-session-archive/events', { 'sec-fetch-site': 'cross-site' })
+      expect(crossSite.status).toBe(403)
+      const post = await fetch(url + '/api/dsh-session-archive/events', { method: 'POST' })
+      expect(post.status).toBe(405)
+    } finally {
+      service.stop()
+    }
+  })
+
+  it('drops a throwing subscriber instead of failing the unarchive path', async () => {
+    const { service, emit } = makeEventService()
+    await service.start()
+    try {
+      let broken = 0
+      let healthy = 0
+      let detached = 0
+      service.subscribeArchiveEvents(() => {
+        broken += 1
+        throw new Error('listener blew up')
+      })
+      service.subscribeArchiveEvents(() => { healthy += 1 })
+      const offDetached = service.subscribeArchiveEvents(() => { detached += 1 })
+
+      emit('workspace/session-archived', { sessionId: 'session-a' })
+      expect(broken).toBe(1)
+      expect(healthy).toBe(1)
+      expect(detached).toBe(1)
+
+      // The broken one is dropped rather than retried, and the healthy ones
+      // keep receiving: `session-unarchiving` is dispatched before the
+      // registry's write and outside the harness try/catch, so a listener
+      // failure must never reach the caller.
+      emit('workspace/session-unarchiving', { sessionId: 'session-a' })
+      expect(broken).toBe(1)
+      expect(healthy).toBe(2)
+      expect(detached).toBe(2)
+
+      // The disposer detaches a live subscriber, twice, without harm.
+      offDetached()
+      offDetached()
+      emit('workspace/session-archived', { sessionId: 'session-a' })
+      expect(detached).toBe(2)
+      expect(healthy).toBe(3)
+    } finally {
+      service.stop()
     }
   })
 })

@@ -19,7 +19,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { InventoryResponseCache } from '../src/host/inventory-response-cache.ts'
 import { ArchiveService, PREWARM_DELAY_MS, PREWARM_RETRY_MS } from '../src/host/janitor.ts'
-import { createFakeHost, fakeContext, writeProjcacheSessionFile } from './fixtures.ts'
+import { createFakeHost, fakeContext, fakeEventContext, writeProjcacheSessionFile } from './fixtures.ts'
 
 /** Let the single-flight background refresh land (its builds resolve immediately). */
 function flush(): Promise<void> {
@@ -677,5 +677,86 @@ describe('Given the service that owns the response cache', () => {
     } finally {
       service.stop()
     }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// External-change visibility (archive-inventory-refresh-1129, 分期② 止血)
+// ---------------------------------------------------------------------------
+
+describe('Given the harness archive events this plugin subscribes to', () => {
+  it('a native archive invalidates the window the native channel never invalidated', async () => {
+    // Given a service over a fake host with one unarchived session, its window
+    // built by a first read and retained by a second
+    const host = createFakeHost({
+      feedItems: [{ sessionId: 'session-a', updatedAt: 1 }],
+      persistedIds: ['session-a'],
+      dirs: ['session-a'],
+    })
+    const { ctx, emit, armed } = fakeEventContext(host)
+    const service = new ArchiveService(ctx as never, { dshHome: host.home })
+    await service.start()
+    try {
+      // Then the service armed exactly the two harness events — the fail-open
+      // branch did not fire, because this fixture exposes an event surface
+      expect(armed().sort()).toEqual(['workspace/session-archived', 'workspace/session-unarchiving'])
+
+      const first = await service.inventoryCached()
+      expect(first.hit).toBe(false)
+      const second = await service.inventoryCached()
+      expect(second.hit).toBe(true)
+      expect(second.stale).toBe(false)
+      expect(JSON.parse(second.payload).rows[0].archived).toBe(false)
+      const buildsBefore = service.inventoryBuilds
+
+      // When the native channel archives the session: the registry write the
+      // harness performs, then the event it dispatches after that write
+      await host.registry.archiveSession('session-a')
+      emit('workspace/session-archived', { sessionId: 'session-a' })
+
+      // Then the cached window is invalidated — the next GET no longer answers
+      // fresh from the retained (pre-archive) bytes, it kicks a rebuild
+      const afterEvent = await service.inventoryCached()
+      expect(afterEvent.stale).toBe(true)
+
+      // And once that rebuild lands the native archive is visible: this is the
+      // read the panel's automatic reload pays (贴读数: builds went up too)
+      const refreshed = await untilFresh(() => service.inventoryCached())
+      expect(refreshed.stale).toBe(false)
+      expect(JSON.parse(refreshed.payload).rows[0].archived).toBe(true)
+      expect(service.inventoryBuilds).toBeGreaterThan(buildsBefore)
+    } finally {
+      service.stop()
+    }
+  })
+
+  it('a native unarchive invalidates the window too, and stop releases both subscriptions', async () => {
+    // Given a service whose window already shows an archived session
+    const host = createFakeHost({
+      feedItems: [{ sessionId: 'session-a', updatedAt: 1 }],
+      persistedIds: ['session-a'],
+      archivedSessionIds: ['session-a'],
+      dirs: ['session-a'],
+    })
+    const { ctx, emit, armed } = fakeEventContext(host)
+    const service = new ArchiveService(ctx as never, { dshHome: host.home })
+    await service.start()
+    const built = await untilFresh(() => service.inventoryCached())
+    expect(JSON.parse(built.payload).rows[0].archived).toBe(true)
+
+    // When the native channel unarchives it
+    await host.registry.unarchiveSession('session-a')
+    emit('workspace/session-unarchiving', { sessionId: 'session-a' })
+
+    // Then the window is invalidated and the rebuild carries the flip
+    const afterEvent = await service.inventoryCached()
+    expect(afterEvent.stale).toBe(true)
+    const refreshed = await untilFresh(() => service.inventoryCached())
+    expect(JSON.parse(refreshed.payload).rows[0].archived).toBe(false)
+
+    // And stopping the service releases the subscriptions, so no listener can
+    // outlive the service it invalidates for
+    service.stop()
+    expect(armed()).toEqual([])
   })
 })

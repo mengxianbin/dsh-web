@@ -29,6 +29,8 @@ const DOCUMENTED_DEFAULTS = {
 /** The route paths one enabled plugin instance serves. */
 const ROUTE_PATHS = [
   '/api/dsh-session-archive/inventory',
+  // The panel's external-change stream (分期②, archive-inventory-refresh-1129)
+  '/api/dsh-session-archive/events',
   '/api/dsh-session-archive/preview',
   '/api/dsh-session-archive/archive',
   '/api/dsh-session-archive/unarchive',

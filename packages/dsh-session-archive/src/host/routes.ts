@@ -448,6 +448,56 @@ export function makeDeleteRoute(service: ArchiveService): WebRoute {
   }))
 }
 
+/**
+ * The panel's change signal (分期②, archive-inventory-refresh-1129): a
+ * loopback-fenced Server-Sent Events stream that emits one frame per external
+ * archive/unarchive, so a mounted section reloads instead of waiting out the
+ * 15-minute TTL. The browser half opens it only while the archive section is
+ * mounted and closes it on unmount.
+ *
+ * Two deliberate omissions. **No initial frame** — the section already loads on
+ * mount, so a frame here would only make every open pay a second, redundant
+ * reload. **No heartbeat** — the availability gate for this task forbids new
+ * periodic timers, a loopback connection has no proxy to idle it, and
+ * EventSource reconnects on close. A stream that dies silently therefore
+ * degrades to today's TTL behaviour (fail-open), with the document-visibility
+ * fallback in the browser half as the second trigger.
+ * @param service - the archive service whose cache the frames announce stale.
+ * @returns the exact-path SSE route.
+ */
+export function makeArchiveEventsRoute(service: ArchiveService): WebRoute {
+  return {
+    kind: 'exact',
+    path: `${ARCHIVE_API_PREFIX}/events`,
+    handler: (req, res) => {
+      if (!fenced(req, res)) return
+      if (req.method !== 'GET') {
+        res.writeHead(405)
+        res.end()
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+      })
+      // Flush the header block now: the first frame only exists when something
+      // actually changed, so without this the browser would not learn the
+      // stream is open until the first archive.
+      res.flushHeaders()
+      const push = (): void => {
+        res.write('data: {"kind":"inventory-invalidated"}\n\n')
+      }
+      const unsubscribe = service.subscribeArchiveEvents(push)
+      const close = (): void => {
+        unsubscribe()
+      }
+      req.once('close', close)
+      res.once('close', close)
+    },
+  }
+}
+
 export function makeAutoPreviewRoute(service: ArchiveService): WebRoute {
   return {
     kind: 'exact',
@@ -622,6 +672,7 @@ export function makeHalfStatesHealRoute(service: ArchiveService): WebRoute {
 export function makeArchiveRoutes(service: ArchiveService): WebRoute[] {
   return [
     makeInventoryRoute(service),
+    makeArchiveEventsRoute(service),
     makePreviewRoute(service),
     makeArchiveRoute(service),
     makeUnarchiveRoute(service),

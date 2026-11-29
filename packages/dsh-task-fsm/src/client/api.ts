@@ -67,6 +67,13 @@ export interface FsmSessionView {
    * closes it, and the routes enforce server-side either way.
    */
   freezeEnabled?: boolean
+  /**
+   * §6.4 three-state control as projected by GET /api/task-fsm/session
+   * (freeze-master-switch-1128 返工·行尾三态下拉): absent = 自动托管 (the
+   * schema's `freezeControl?` default). Drives the row-end dropdown's
+   * current-state icon and the「我改过谁」lamp.
+   */
+  freezeControl?: 'auto' | 'human-freeze' | 'human-thaw'
 }
 
 const cache = new Map<string, FsmSessionView | null>()
@@ -268,4 +275,28 @@ export function setFreezeControl(
   control: 'auto' | 'human-freeze' | 'human-thaw',
 ): Promise<FsmActionResult> {
   return postFsmAction('/api/task-fsm/freeze-control', { taskRef, control }, 'freeze-control')
+}
+
+/**
+ * 人冻动作腿 (返工·动作即置态): fire one FSM transition through the existing
+ * transition route. The row menu's 人冻 chains `freeze-control human-freeze`
+ * (bit first — the machine never auto-wakes mid-chain) and then this E7
+ * (the freeze 本体, active state only; the table refuses other states with a
+ * 409 that comes back loud here). The host refuses E7 while the master
+ * switch is off (403, same gate as wake/freeze-control).
+ * @param taskRef - the record to transition.
+ * @param event - the event id (E7 for the human freeze).
+ * @param payload - optional transition payload (`reason` lands in session.reason).
+ * @returns the action verdict (ok / loud error).
+ */
+export function transitionFsmSession(
+  taskRef: string,
+  event: string,
+  payload?: { reason?: string },
+): Promise<FsmActionResult> {
+  return postFsmAction(
+    '/api/task-fsm/transition',
+    { taskRef, event, ...(payload !== undefined ? { payload } : {}) },
+    'transition',
+  )
 }
