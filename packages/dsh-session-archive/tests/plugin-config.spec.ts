@@ -38,6 +38,8 @@ const ROUTE_PATHS = [
   '/api/dsh-session-archive/seal-check',
   '/api/dsh-session-archive/archive-override',
   '/api/dsh-session-archive/managed',
+  '/api/dsh-session-archive/half-states',
+  '/api/dsh-session-archive/half-states/heal',
 ]
 
 /** One volatile field as the 0.1.7 loader commits it into a running fiber. */

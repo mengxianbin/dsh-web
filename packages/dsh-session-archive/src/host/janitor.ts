@@ -55,6 +55,7 @@ import { dshHome as resolveDshHome } from '../dsh-home.ts'
 import { archiveSession, removeFromWorkspaceRows, unarchiveSessions, unarchiveSeamAvailable } from './workspace-store.ts'
 import { appendJournal, type JournalEvent } from './journal.ts'
 import { REAP_SCAN_INTERVAL_MS, runReapCycle } from './reaper.ts'
+import { classifyHalfStates, fsmStatePath, readFsmDoneRows, type HalfStateReport } from './reconcile.ts'
 
 /** Thrown when the caller's expected delete total disagrees with the host plan. */
 export class PlanMismatchError extends Error {
@@ -935,6 +936,22 @@ export class ArchiveService {
     }
     if (changed) await writeManaged(this.dshHome, doc)
     return this.managedState(ids)
+  }
+
+  /**
+   * Half-state reconciliation, read-only (archive-leg-auth401-1129 分期3):
+   * every FSM `done` record that names a session, classified against the
+   * SAME targeted state `POST /archive` decides from (`targetStates`), so
+   * "FSM done ∧ 会话未归档" can never disagree with what an archive would do.
+   * The FSM file is dsh-task-fsm's machine authority and is only ever read
+   * here — a missing or malformed file throws loudly (route → 500), never a
+   * silent "zero half-states".
+   */
+  async halfStates(): Promise<HalfStateReport> {
+    const fsmPath = fsmStatePath(this.dshHome)
+    const scan = await readFsmDoneRows(fsmPath)
+    const states = await this.targetStates(scan.rows.map((row) => row.sessionId))
+    return classifyHalfStates(scan, states, fsmPath, new Date().toISOString())
   }
 
   // ------------------------------------------------------------------
