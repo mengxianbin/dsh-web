@@ -314,6 +314,45 @@ export function fakeContext(host: FakeHost): unknown {
   }
 }
 
+/**
+ * {@link fakeContext} plus a cordis-shaped event surface: `on` registers a
+ * listener and returns its disposer, `emit` dispatches to whoever armed — so a
+ * spec can fire `workspace/session-archived` the way the harness registry does
+ * **after** its durable write, and `workspace/session-unarchiving` the way it
+ * does **before** (archive-inventory-refresh-1129).
+ *
+ * This is also the one fixture shape where the service's subscription
+ * actually arms: the plain {@link fakeContext} exposes no `on` at all and so
+ * exercises the fail-open branch of `armWorkspaceEventSubscriptions`.
+ */
+export function fakeEventContext(host: FakeHost): {
+  ctx: unknown
+  emit(name: string, payload: { sessionId: string }): void
+  /** Names currently armed, so a spec can pin what the service subscribed to. */
+  armed(): string[]
+} {
+  const listeners = new Map<string, Set<(payload: { sessionId: string }) => void>>()
+  const base = fakeContext(host) as Record<string, unknown>
+  const ctx: Record<string, unknown> = {
+    ...base,
+    on(name: string, handler: (payload: { sessionId: string }) => void): () => void {
+      const bucket = listeners.get(name) ?? new Set<(payload: { sessionId: string }) => void>()
+      bucket.add(handler)
+      listeners.set(name, bucket)
+      return () => {
+        bucket.delete(handler)
+      }
+    },
+  }
+  return {
+    ctx,
+    emit(name, payload) {
+      for (const handler of [...(listeners.get(name) ?? [])]) handler(payload)
+    },
+    armed: () => [...listeners.keys()].filter((name) => (listeners.get(name)?.size ?? 0) > 0),
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Four-tuple dimension sources (lamp-wiring-1126)
 // ---------------------------------------------------------------------------
