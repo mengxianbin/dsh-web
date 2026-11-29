@@ -217,6 +217,10 @@ export function sessionView(record: TaskRecord) {
     session: record.session,
     subreasons: deriveSubReasons(record),
     pendingAck: record.pendingAck === true,
+    // 返工·行尾三态下拉 (§6.4 UI 形态): the control state rides the view so the
+    // row-end dropdown can show the current态; undefined is dropped by
+    // JSON.stringify → absent on the wire = 自动托管 (schema default).
+    freezeControl: record.freezeControl,
   }
 }
 
@@ -490,6 +494,14 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
       const event = isEventId(body?.event) ? body.event : undefined
       if (body === undefined || taskRef === '' || event === undefined) {
         writeJson(res, 400, { ok: false, error: 'body needs { taskRef, event: E1|E3..E21, evidence?, payload? }' }); return
+      }
+      // 返工·三面升四面 (freeze-master-switch-1128): E7 = the human-freeze
+      // action leg the row menu chains — gate it on the master switch like
+      // wake/freeze-control, else sessionFreezeEnabled=false still leaves a
+      // manual freeze hole through the transition route (关态半开).
+      if (event === 'E7' && services.freezeEnabled === false) {
+        console.warn('[task-fsm] transition REFUSED status=403 gate=sessionFreezeEnabled=false event=E7')
+        writeJson(res, 403, { ok: false, error: 'freeze master switch off (sessionFreezeEnabled=false)' }); return
       }
       const evidence = (isObject(body.evidence) ?? {}) as TransitionEvidence
       const rawPayload = isObject(body.payload) ?? {}
