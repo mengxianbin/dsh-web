@@ -90,6 +90,7 @@ function row(overrides: Partial<ArchiveSessionRow> & { id: string }): ArchiveSes
 function makeInventory(): InventoryView {
   return {
     generatedAt: 0,
+    rev: 0,
     rows: [row({ id: 'session-a', title: 'Alpha' })],
     workspaces: [],
     archivedSessionIds: ['session-a'],
@@ -101,6 +102,10 @@ function makeInventory(): InventoryView {
 function stubApi(overrides: Partial<ArchiveApi> = {}): ArchiveApi {
   const api: ArchiveApi = {
     inventory: () => Promise.resolve(makeInventory()),
+    // Rejects by default so a frame exercises the 分期② fallback: the panel's
+    // refresh asks /patch first and must land on the whole rebuild when the
+    // host cannot answer (design §6, spec4).
+    patch: () => Promise.reject(new Error('not used')),
     preview: () => Promise.reject(new Error('not used')),
     archive: () => Promise.reject(new Error('not used')),
     unarchive: () => Promise.reject(new Error('not used')),
@@ -114,14 +119,23 @@ function stubApi(overrides: Partial<ArchiveApi> = {}): ArchiveApi {
   return api
 }
 
-/** Render the section and hand back the inventory reads it performed. */
-function mount(api: ArchiveApi = stubApi()): { calls: ({ fresh?: boolean } | undefined)[]; unmount: () => void } {
+/** Render the section and hand back the reads it performed. */
+function mount(api: ArchiveApi = stubApi()): {
+  calls: ({ fresh?: boolean } | undefined)[]
+  patches: (number | undefined)[]
+  unmount: () => void
+} {
   const calls: ({ fresh?: boolean } | undefined)[] = []
+  const patches: (number | undefined)[] = []
   const recording: ArchiveApi = {
     ...api,
     inventory: (options) => {
       calls.push(options)
       return api.inventory(options)
+    },
+    patch: (rev) => {
+      patches.push(rev)
+      return api.patch(rev)
     },
   }
   const controller = new ArchiveController({ api: recording, sessions: undefined })
@@ -130,7 +144,7 @@ function mount(api: ArchiveApi = stubApi()): { calls: ({ fresh?: boolean } | und
     settings: new ReadyConfigForm({}),
     close: () => {},
   }))
-  return { calls, unmount: view.unmount }
+  return { calls, patches, unmount: view.unmount }
 }
 
 /** Wait out one debounce window plus slack, without racing the assertion. */
@@ -166,6 +180,25 @@ describe('archive section reloads on external change', () => {
     await waitFor(() => expect(calls).toHaveLength(2), { timeout: 3_000 })
     expect(calls).toEqual([undefined, { fresh: true }])
     // And the rows on screen never blank out while it waits
+    expect(screen.getByText('Alpha')).toBeTruthy()
+  })
+
+  it('asks for the archive delta first and lands on the 分期② rebuild when it cannot answer (spec4)', async () => {
+    // Given a mounted section whose first (plain) load already landed, so the
+    // panel holds a revision it can quote
+    const { calls, patches } = mount()
+    await screen.findByText('Alpha')
+    expect(patches).toEqual([])
+
+    // When the host announces an external archive
+    StubEventSource.instances[0]?.emit()
+
+    // Then exactly one delta attempt goes out carrying that revision, and
+    // because this stub host cannot answer it, exactly one whole rebuild
+    // follows with the 分期② parameter — call count AND parameters.
+    await waitFor(() => expect(calls).toHaveLength(2), { timeout: 3_000 })
+    expect(patches).toEqual([0])
+    expect(calls).toEqual([undefined, { fresh: true }])
     expect(screen.getByText('Alpha')).toBeTruthy()
   })
 

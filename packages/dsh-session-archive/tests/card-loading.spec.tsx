@@ -62,6 +62,7 @@ function row(overrides: Partial<ArchiveSessionRow> & { id: string }): ArchiveSes
 function makeInventory(rows: ArchiveSessionRow[]): InventoryView {
   return {
     generatedAt: 0,
+    rev: 0,
     rows,
     workspaces: [],
     archivedSessionIds: [],
@@ -73,6 +74,7 @@ function makeInventory(rows: ArchiveSessionRow[]): InventoryView {
 function stubApi(overrides: Partial<ArchiveApi> = {}): ArchiveApi {
   const api: ArchiveApi = {
     inventory: () => Promise.resolve(makeInventory([])),
+    patch: () => Promise.reject(new Error('not used')),
     preview: () => Promise.reject(new Error('not used')),
     archive: () => Promise.reject(new Error('not used')),
     unarchive: () => Promise.reject(new Error('not used')),

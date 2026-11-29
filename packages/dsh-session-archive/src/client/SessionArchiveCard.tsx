@@ -63,14 +63,17 @@ export function SessionArchiveCard(props: SessionArchiveProps): ReactNode {
     setCurrentId(controller.getCurrentSessionId())
   }, [controller])
 
-  // External archive/unarchive (分期②, archive-inventory-refresh-1129): while
-  // this section is mounted, a host change stream frame or the tab becoming
-  // visible triggers one debounced fresh read — the same read the Refresh
-  // button issues, so it costs no more than a click and never a timer poll.
+  // External archive/unarchive (分期② 止血 + 分期③ 真·增量刷新,
+  // archive-inventory-refresh-1129): while this section is mounted, a host
+  // change stream frame or the tab becoming visible triggers one debounced
+  // refresh. Since 分期③ that refresh asks `/patch` for the archive delta and
+  // only pays for a whole rebuild when the host says this panel cannot be
+  // patched — the fallback is exactly the read the Refresh button issues, so
+  // it can never cost more than a click and never polls on a timer.
   useEffect(() => {
     const seat = seatArchiveReload({
       reload: () => {
-        void controller.load({ fresh: true })
+        void controller.refreshFromEvents()
       },
       isBusy: () => {
         const batch = controller.store.getSnapshot().batch

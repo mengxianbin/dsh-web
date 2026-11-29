@@ -14,7 +14,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { AddressInfo } from 'node:net'
 import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService } from '../src/host/janitor.ts'
+import { createArchiveStore } from '../src/client/archive-store.ts'
 import { createFakeHost, fakeEventContext } from './fixtures.ts'
+import type { InventoryView } from '../src/core/types.ts'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 
 function startServer(routes: WebRoute[]): Promise<{ server: Server; url: string }> {
@@ -57,6 +59,13 @@ async function read(url: string, fresh = false): Promise<Reading> {
   }
 }
 
+/** One panel delta request; `rev` omitted is the no-baseline first ask. */
+async function askPatch(url: string, rev?: number): Promise<{ rev: number; patch?: { id: string; archived: boolean }[]; full?: true }> {
+  const response = await fetch(`${url}/api/dsh-session-archive/patch${rev === undefined ? '' : `?rev=${rev}`}`)
+  expect(response.status).toBe(200)
+  return await response.json() as { rev: number; patch?: { id: string; archived: boolean }[]; full?: true }
+}
+
 describe('a native archive reaches the panel inside a sandbox workspace', () => {
   it('answers the panel\'s next read with archived=true after the harness event', async () => {
     // Given a sandbox dshHome whose one session is still active, and a panel
@@ -94,6 +103,64 @@ describe('a native archive reaches the panel inside a sandbox workspace', () => 
       expect(fresh.status).toBe(200)
       expect(fresh.cache).not.toBe('stale')
       expect(fresh.archived).toBe(true)
+    } finally {
+      service.stop()
+    }
+  })
+
+  it('answers a delta for that archive and flips that one row with no second pass (spec5)', async () => {
+    // Given a sandbox holding two sessions, and a panel that has read one
+    // snapshot of both — exactly one whole pass, counted below
+    const host = createFakeHost({
+      feedItems: [
+        { sessionId: 'session-a', updatedAt: 1 },
+        { sessionId: 'session-b', updatedAt: 2 },
+      ],
+      persistedIds: ['session-a', 'session-b'],
+    })
+    const { ctx, emit } = fakeEventContext(host)
+    const service = new ArchiveService(ctx as never, { dshHome: host.home })
+    await service.start()
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+    try {
+      const response = await fetch(`${url}/api/dsh-session-archive/inventory`)
+      expect(response.status).toBe(200)
+      const snapshot = await response.json() as InventoryView
+      expect(snapshot.rows).toHaveLength(2)
+      // The whole response carries the revision it was built as of (§5.4)
+      expect(typeof snapshot.rev).toBe('number')
+      expect(service.inventoryBuilds).toBe(1)
+
+      // The panel holds that revision as its baseline
+      const baseline = await askPatch(url)
+      expect(baseline.full).toBe(true)
+      expect(baseline.rev).toBe(snapshot.rev)
+      const store = createArchiveStore().create()
+      store.actions.setInventory(snapshot)
+
+      // When the harness archives ONE of them through its own registry channel
+      // — the plugin's /archive route is never called
+      await host.registry.archiveSession('session-a')
+      emit('workspace/session-archived', { sessionId: 'session-a' })
+
+      // Then the delta names exactly that one change
+      const delta = await askPatch(url, baseline.rev)
+      expect(delta.patch).toHaveLength(1)
+      expect(delta.patch?.[0]?.id).toBe('session-a')
+      expect(delta.patch?.[0]?.archived).toBe(true)
+
+      // And applying it flips that row alone; the other keeps its state and
+      // the view state the panel holds travels with the revision
+      store.actions.applyPatch(delta.patch ?? [], delta.rev)
+      const rows = store.getSnapshot().inventory?.rows ?? []
+      expect(rows.find((row) => row.id === 'session-a')?.archived).toBe(true)
+      expect(rows.find((row) => row.id === 'session-b')?.archived).toBe(false)
+      expect(store.getSnapshot().inventory?.rev).toBe(delta.rev)
+
+      // Crucially, the whole exchange ran no second inventory pass: the delta
+      // came from the revision, registry stamp and ledger alone (design §5.2)
+      expect(service.inventoryBuilds).toBe(1)
     } finally {
       service.stop()
     }
