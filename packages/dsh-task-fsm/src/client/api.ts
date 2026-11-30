@@ -266,15 +266,19 @@ export function wakeFsmSession(taskRef: string, trigger: 'prereq-terminal' | 'qu
  * `freezeControl` gate (`human-freeze` = machine must not auto-wake,
  * `human-thaw` = machine must not auto-freeze, `auto` = back to托管).
  * Idempotent by contract; only 404 fails, and it fails loud.
+ * 分期④ 审计留痕 (2026-11-30): body 带 `actor` = 调用面（who），服务端据此落
+ * `controlAudit` {who/when/from→to}；缺省值 = 行尾三态下拉这一面。
  * @param taskRef - the record whose gate to set.
  * @param control - the §6.4 three-state control value.
+ * @param actor - the calling face recorded in the audit trail (default row menu).
  * @returns the action verdict (ok / loud error).
  */
 export function setFreezeControl(
   taskRef: string,
   control: 'auto' | 'human-freeze' | 'human-thaw',
+  actor = 'row-menu',
 ): Promise<FsmActionResult> {
-  return postFsmAction('/api/task-fsm/freeze-control', { taskRef, control }, 'freeze-control')
+  return postFsmAction('/api/task-fsm/freeze-control', { taskRef, control, actor }, 'freeze-control')
 }
 
 /**

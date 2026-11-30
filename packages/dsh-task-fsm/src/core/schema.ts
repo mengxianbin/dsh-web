@@ -27,6 +27,20 @@ export type SessionMode = 'active' | 'frozen' | 'locked'
 export type FreezeControl = 'auto' | 'human-freeze' | 'human-thaw'
 
 /**
+ * 档位变更审计条目（freeze-master-switch-1128 分期④ 审计留痕，2026-11-30）:
+ * `POST /freeze-control` 成功分支在置位前追加一条 — who（调用面）/ when（服务端
+ * 时钟）/ from→to（服务端读旧值，非请求体）。⛔ 不进 history（HistoryEventSchema
+ * 白名单 fail-closed 语义不动），独立可选字段：老账缺位照常解析，坏形在位则
+ * fail-closed 拒整账。同值重写（幂等无变化）不追加。
+ */
+export interface ControlAuditEntry {
+  who: string
+  when: string
+  from: FreezeControl
+  to: FreezeControl
+}
+
+/**
  * Rebind pseudo-events (fsm-rebind-1126, 设计 §3.1 换绑原子事件): history-only
  * marks — NOT transition-table events. The six-state matrix stays
  * closed (⛔ 非 E22), and these never join `EVENTS` / `EVENT_LABELS`.
@@ -106,6 +120,8 @@ export interface TaskRecord {
    * `POST /api/task-fsm/freeze-control`（结构字段，不写 history）。
    */
   freezeControl?: FreezeControl
+  /** 档位变更审计（分期④ 审计留痕）：who/when/from→to，逐次追加（同值不记）。 */
+  controlAudit?: ControlAuditEntry[]
   session?: SessionNode
   attempts: { redisp: number; autofix: number }
   history: HistoryEntry[]
@@ -147,6 +163,14 @@ const HistorySchema = z.object({
   forceReason: z.string(),
 })
 
+/** 档位变更审计（分期④）：三值域 fail-closed（ControlAuditEntry 同形）。 */
+const ControlAuditSchema = z.object({
+  who: z.string(),
+  when: z.string(),
+  from: z.union([z.const('auto'), z.const('human-freeze'), z.const('human-thaw')]),
+  to: z.union([z.const('auto'), z.const('human-freeze'), z.const('human-thaw')]),
+})
+
 const SessionSchema = z.object({
   id: z.string(),
   mode: ModeSchema,
@@ -167,6 +191,10 @@ const RecordSchema = z.object({
   pendingAck: z.boolean(),
   // §6.4 三态（裁定 #16）：缺省缺位 = 自动托管；在位则必须是三值之一（fail-closed）。
   freezeControl: z.union([z.const('auto'), z.const('human-freeze'), z.const('human-thaw')]),
+  // 分期④ 审计留痕（2026-11-30）：档位变更 who/when/from→to。`.default([])` 与
+  // history 同款（老账解析补空数组）；在位坏形（from/to 三值域外）fail-closed 拒
+  // 整账；who/when 缺失由路由写入侧保证（机检⑤ 测试断言在场）。
+  controlAudit: z.array(ControlAuditSchema).default([]),
   session: SessionSchema,
   attempts: z.object({ redisp: z.number().default(0), autofix: z.number().default(0) }),
   history: z.array(HistorySchema).default([]),

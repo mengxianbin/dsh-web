@@ -16,6 +16,12 @@
  *  ⑤ cross-face: the written value is exactly what the mem-floor watcher
  *     gates on — human-thaw survives a sustained below-enter pass, auto
  *     freezes normally (the watcher reads the same field off the same store).
+ *  ⑥ 档位变更审计 (分期④ 审计留痕, 2026-11-30): a successful set appends
+ *     `controlAudit {who, when, from→to}` — who = calling face (`actor`,
+ *     default `web-ui` when absent, 400 when present-but-invalid), when =
+ *     server clock, from→to = server-read old→new value; same-value re-POST
+ *     appends nothing (idempotent zero-drift); history stays byte-identical
+ *     (the whitelist fail-closed semantics are untouched).
  *
  * test-standards-allow: dsh-task-fsm machine-behavior fixture — no user role
  * exists for a loopback route contract (bdd-title would be fiction, the
@@ -70,8 +76,14 @@ async function call(
   return { status: res.status, body: res.body === '' ? {} : JSON.parse(res.body) as Record<string, unknown> }
 }
 
-async function post(route: Route, payload: unknown, host = '127.0.0.1:3080'): Promise<{ status: number; body: Record<string, unknown> }> {
-  const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(payload), 'utf8')]), {
+async function post(
+  route: Route,
+  payload: unknown,
+  host = '127.0.0.1:3080',
+  extra?: Record<string, unknown>,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const merged = extra === undefined ? payload : { ...(payload as Record<string, unknown>), ...extra }
+  const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(merged), 'utf8')]), {
     method: 'POST',
     url: route.path,
     headers: { host, 'content-type': 'application/json' },
@@ -283,6 +295,80 @@ describe('POST /api/task-fsm/freeze-control (§6.4 三态人面写入口)', () =
       expect(fired.frozen).toEqual([TARGET_REF])
       expect(t.store.load().tasks[TARGET_REF]?.session?.mode).toBe('frozen')
       expect(t.store.load().tasks[TARGET_REF]?.freezeControl).toBe('auto')
+    } finally {
+      t.cleanup()
+    }
+  })
+})
+
+describe('freeze-control 档位变更审计 (分期④ 审计留痕, 机检⑤, 2026-11-30)', () => {
+  it('成功置位后 controlAudit 可读 who/when/from→to（缺省 actor = row-menu；human-thaw 与 human-freeze 皆记）', async () => {
+    const t = setup()
+    try {
+      await seed(t, TARGET_REF, 'freeze-control 夹具·审计')
+      const historyBefore = JSON.stringify(t.store.load().tasks[TARGET_REF]?.history ?? [])
+
+      const thaw = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-thaw' }, '127.0.0.1:3080', { actor: 'row-menu' })
+      expect(thaw.status).toBe(200)
+      const first = t.store.load().tasks[TARGET_REF]?.controlAudit
+      expect(first).toHaveLength(1)
+      expect(first?.[0]?.who).toBe('row-menu')
+      expect(Number.isNaN(Date.parse(first?.[0]?.when ?? ''))).toBe(false)
+      expect(first?.[0]?.from).toBe('auto')
+      expect(first?.[0]?.to).toBe('human-thaw')
+
+      const froze = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-freeze' }, '127.0.0.1:3080', { actor: 'script-probe' })
+      expect(froze.status).toBe(200)
+      const second = t.store.load().tasks[TARGET_REF]?.controlAudit
+      expect(second).toHaveLength(2)
+      expect(second?.[1]?.who).toBe('script-probe')
+      expect(second?.[1]?.from).toBe('human-thaw')
+      expect(second?.[1]?.to).toBe('human-freeze')
+
+      // 审计走独立字段：history 仍一字不写（白名单 fail-closed 语义不动）。
+      expect(JSON.stringify(t.store.load().tasks[TARGET_REF]?.history ?? [])).toBe(historyBefore)
+    } finally {
+      t.cleanup()
+    }
+  })
+
+  it('actor 缺省 = web-ui（旧调用方不带 who 也入账，不落空）', async () => {
+    const t = setup()
+    try {
+      await seed(t, TARGET_REF, 'freeze-control 夹具·缺省who')
+      const hit = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-thaw' })
+      expect(hit.status).toBe(200)
+      expect(t.store.load().tasks[TARGET_REF]?.controlAudit?.[0]?.who).toBe('web-ui')
+    } finally {
+      t.cleanup()
+    }
+  })
+
+  it('同值重写 = 幂等零漂移：不追加审计（第二发仍 200）', async () => {
+    const t = setup()
+    try {
+      await seed(t, TARGET_REF, 'freeze-control 夹具·幂等')
+      await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-thaw' })
+      const again = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-thaw' })
+      expect(again.status).toBe(200)
+      expect(t.store.load().tasks[TARGET_REF]?.controlAudit).toHaveLength(1)
+    } finally {
+      t.cleanup()
+    }
+  })
+
+  it('actor 在场但非法 = 400 且零写（fail-closed，不静默改写）', async () => {
+    const t = setup()
+    try {
+      await seed(t, TARGET_REF, 'freeze-control 夹具·非法actor')
+      const blank = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-thaw' }, '127.0.0.1:3080', { actor: '   ' })
+      expect(blank.status).toBe(400)
+      const nonString = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-thaw' }, '127.0.0.1:3080', { actor: 42 })
+      expect(nonString.status).toBe(400)
+      const record = t.store.load().tasks[TARGET_REF]
+      expect(record?.freezeControl).toBeUndefined()
+      // 零写 = 审计条目为空（schema `.default([])` 解析补空数组，缺位非断言点）。
+      expect(record?.controlAudit ?? []).toHaveLength(0)
     } finally {
       t.cleanup()
     }

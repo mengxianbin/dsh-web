@@ -211,6 +211,7 @@ describe('动作即置态 (a pick IS the state switch)', () => {
     expect(bodyOf('/api/task-fsm/freeze-control')).toEqual({
       taskRef: 'content/tech/ai/dsh/tasks.md#demo',
       control: 'human-thaw',
+      actor: 'row-menu', // 分期④ 审计留痕: who = 调用面
     })
     expect(bodyOf('/api/task-fsm/wake')).toEqual({
       taskRef: 'content/tech/ai/dsh/tasks.md#demo',

@@ -827,7 +827,11 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
    *   · `human-freeze` 人冻的 —— watcher 自动醒跳过（只有人能解）；
    *   · `human-thaw`   人保的 —— watcher 自动冻跳过（豁免期不入自动冻列）；
    *   · `auto`         回自动托管（缺省语义，显式写入留痕，豁免可撤）。
-   * 幂等（同值重写 = 无变化），404 = 查无 taskRef，control 非三值 = 400。
+   * 档位变更审计（分期④ 审计留痕, 2026-11-30）: 成功分支置位前追加
+   * `record.controlAudit` {who/when/from→to}（who = 调用面 actor, 缺省 web-ui;
+   * when = 服务端时钟; from→to = 服务端旧值→新值）。⛔ history 仍一字不动
+   * （白名单 fail-closed 语义不变），审计走独立可选字段，老账缺位照常解析。
+   * 幂等（同值重写 = 无变化，不追加审计），404 = 查无 taskRef，control 非三值 = 400。
    */
   const freezeControl: WebRoute = {
     kind: 'exact',
@@ -848,13 +852,27 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
       const taskRef = typeof body?.taskRef === 'string' ? body.taskRef : ''
       const rawControl: unknown = body?.control
       const control = isFreezeControl(rawControl) ? rawControl : undefined
-      if (body === undefined || taskRef === '' || control === undefined) {
-        writeJson(res, 400, { ok: false, error: 'body needs { taskRef, control: auto|human-freeze|human-thaw }' }); return
+      // 分期④ 审计留痕: who = 调用面 actor。缺省 `web-ui`（兼容未带 actor 的旧调用方）；
+      // 在场但非法（非串/空白/>64）= 400 拒（fail-closed，不静默改写）。
+      const rawActor: unknown = body?.actor
+      const actor = rawActor === undefined ? 'web-ui'
+        : typeof rawActor === 'string' && rawActor.trim() !== '' && rawActor.length <= 64 ? rawActor.trim()
+        : undefined
+      if (body === undefined || taskRef === '' || control === undefined || actor === undefined) {
+        writeJson(res, 400, { ok: false, error: 'body needs { taskRef, control: auto|human-freeze|human-thaw, actor? non-blank ≤64 }' }); return
       }
       try {
         const outcome = store.update<{ status: 200; record: TaskRecord } | { status: 404; error: string }>((file) => {
           const record = file.tasks[taskRef]
           if (record === undefined) return { status: 404 as const, error: 'unknown taskRef' }
+          // 分期④ 审计留痕（非裸覆盖, 机检⑤）: 置位前追加 who/when/from→to ——
+          // when = 服务端时钟、from = 服务端读旧值（请求体只带目标态，不可自证）。
+          // 同值重写 = 幂等无变化，不追加；history 仍一字不写（白名单语义不动）。
+          const from = record.freezeControl ?? 'auto'
+          if (from !== control) {
+            const audit = [...(record.controlAudit ?? []), { who: actor, when: new Date().toISOString(), from, to: control }]
+            record.controlAudit = audit.length > 100 ? audit.slice(-100) : audit
+          }
           record.freezeControl = control
           return { status: 200 as const, record }
         })
