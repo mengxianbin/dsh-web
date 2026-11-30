@@ -173,12 +173,49 @@ export interface WorkspaceView {
 /** Full inventory document served to the browser half. */
 export interface InventoryView {
   readonly generatedAt: number
+  /**
+   * The archive revision these rows were built as of (分期③,
+   * archive-inventory-refresh-1129). Captured **before** the pass, so it is
+   * never ahead of the rows it travels with — the client's §5.4 arbitration
+   * (`整包.rev` vs the revision of the last applied patch) depends on that
+   * direction: it may re-apply a delta it already holds, it may not skip one
+   * it never saw.
+   */
+  readonly rev: number
   readonly rows: readonly ArchiveSessionRow[]
   readonly workspaces: readonly WorkspaceView[]
   readonly archivedSessionIds: readonly string[]
   /** Host-side current-session id when the feed exposes one. */
   readonly auto: AutoStateView
 }
+
+/**
+ * One row's archive columns after a native archive/unarchive
+ * (分期③ 真·增量刷新, archive-inventory-refresh-1129). A **field-level** delta,
+ * not a whole row: the row's identity columns (title, cwd, activity, size) are
+ * unchanged by an archive transition, and `inventory.ts` builds rows only inside
+ * a full pass (`buildInventory`), so shipping a whole row would mean running
+ * that pass on every event — the very full scan §5.2 forbids. Every field here
+ * mirrors the archive columns of {@link ArchiveSessionRow}; the client replaces
+ * them in place and drops the ones it omits.
+ */
+export interface ArchivePatchEntry {
+  /** Row id as the inventory spells it (canonical form). */
+  readonly id: string
+  readonly archived: boolean
+  readonly archivedAt?: number
+  readonly archivedAtSource?: 'manual' | 'auto' | 'observed' | 'override' | 'managed'
+  readonly reason?: string
+  readonly seal?: string
+}
+
+/**
+ * Answer to `GET /patch?rev=`. Either one step forward (`patch`, the single
+ * archive-set change between the caller's rev and the host's) or a refusal to
+ * guess (`full`: the caller is behind by more than one step, so its rows cannot
+ * be patched field-wise and it must take a whole inventory instead).
+ */
+export type ArchivePatchResponse = { readonly rev: number; readonly patch: readonly ArchivePatchEntry[] } | { readonly rev: number; readonly full: true }
 
 /** Automatic policy run status persisted across restarts. */
 export interface AutoStateView {

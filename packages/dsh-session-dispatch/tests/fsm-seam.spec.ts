@@ -9,7 +9,7 @@
  * fail-closed before any prompt is queued.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -74,6 +74,8 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
   let store: FsmStore
   let route: ReturnType<typeof makeDispatchRoute>
   let access: string[] = []
+  let seamCookies: string[] = []
+  let previousDshHome: string | undefined
   const counters = { created: 0, prompted: 0, renamed: 0, bindings: 0 }
 
   const dispatch = async (payload: Record<string, unknown>): Promise<{ status: number; body: DispatchBody }> => {
@@ -86,13 +88,23 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
 
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), 'fsm-seam-'))
+    // 腿② hermetic credentials (dispatch-auth-401-1129): point DSH_HOME at the
+    // scratch dir so the seam mints its loopback cookie from a fixture secret —
+    // never the machine's real `~/.dsh/.credentials.yaml`.
+    previousDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = dir
+    writeFileSync(
+      join(dir, '.credentials.yaml'),
+      `client-connection/browser-session:\n  secret: ${Buffer.alloc(32, 7).toString('base64url')}\n`,
+    )
     store = new FsmStore(join(dir, 'task-fsm-state.json'))
-    const fsmRoutes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3 })
+    const fsmRoutes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true })
     // Scratch loopback server hosting the REAL fsm routes; every request is
     // recorded — the create/transition pair is the log face of 判据①.
     const scratch = createServer((req, res) => {
       const path = (req.url ?? '').split('?')[0]
       access.push(`${req.method} ${path}`)
+      seamCookies.push(String(req.headers.cookie ?? ''))
       const fsmRoute = fsmRoutes.find((r) => r.kind === 'exact' && r.path === path)
       if (fsmRoute === undefined) {
         res.writeHead(404, { 'content-type': 'application/json' })
@@ -138,11 +150,14 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
 
   afterAll(() => {
     server?.close()
+    if (previousDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousDshHome
     rmSync(dir, { recursive: true, force: true })
   })
 
   it('raw dispatch with a # taskRef lands in FSM state (create+transition paired, session id 回写)', async () => {
     access = []
+    seamCookies = []
     const r = await dispatch({ prompt: PROMPT, taskRef: TASK_REF, title: 'seam 夹具', sessionClass: 'bot-worker' })
     expect(r.status).toBe(200)
     expect(r.body.ok).toBe(true)
@@ -150,6 +165,13 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
     // 判据①: log 中 create+transition 成对（本夹具的请求观测面 = 生产 access log 同形）。
     expect(fsmHits('POST /api/task-fsm/create')).toBe(1)
     expect(fsmHits('POST /api/task-fsm/transition')).toBe(1)
+    // 腿② (dispatch-auth-401-1129): every loopback self-call carries a
+    // self-minted browser-auth cookie — the host's internal fetch must not
+    // be answered 401 by the route-auth `required` default.
+    expect(seamCookies.length).toBeGreaterThan(0)
+    for (const cookie of seamCookies) {
+      expect(cookie).toMatch(/^dsh-auth-[A-Za-z0-9_-]+=v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/)
+    }
     const record = store.load().tasks[TASK_REF]
     expect(record).toBeDefined()
     expect(record?.state).toBe('active')
@@ -164,6 +186,7 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
 
   it('synthetic anchors (no #) and bot-boss dispatches are exempt — zero FSM request', async () => {
     access = []
+    seamCookies = []
     const synthetic = await dispatch({ prompt: PROMPT, taskRef: 'taskbot-takeover-1125', sessionClass: 'bot-boss' })
     expect(synthetic.status).toBe(200)
     const plain = await dispatch({ prompt: PROMPT, taskRef: 'plain-conversation-ref', sessionClass: 'bot-worker' })
@@ -176,6 +199,7 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
 
   it('G1 (no worktree 预案 in the task book) refuses 400 fail-closed with zero side effects', async () => {
     access = []
+    seamCookies = []
     const beforeCreated = counters.created
     const beforePrompted = counters.prompted
     const g1 = await dispatch({ prompt: '没有预案的任务书正文', taskRef: 'content/tech/ai/dsh/tasks.md#g1-fixture' })
@@ -190,6 +214,7 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
 
   it('G3 (scope 未开) refuses the dispatch with guard + hint, prompt never queued, warn carries taskRef', async () => {
     access = []
+    seamCookies = []
     const warns: string[] = []
     const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
     const beforePrompted = counters.prompted
@@ -211,6 +236,7 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
   it('operator gets 409 at the gate when the taskRef already holds a live FSM session', async () => {
     // Given the record landed active with its session bound by the first dispatch
     access = []
+    seamCookies = []
     const beforeCreated = counters.created
     const firstId = store.load().tasks[TASK_REF]?.session?.id
     expect(firstId).toBeTruthy()
@@ -229,6 +255,7 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
   it("operator's re-dispatch backfills the burned record via session/attach (B 案兜底)", async () => {
     // Given the active record with its session id cleared (钩子烧成的空洞形态)
     access = []
+    seamCookies = []
     const seeded = store.load()
     seeded.tasks[TASK_REF]!.session = { id: '', mode: 'active', reason: '' }
     store.save(seeded)

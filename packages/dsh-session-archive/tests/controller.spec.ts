@@ -48,6 +48,7 @@ describe('chunkDeleteTargets', () => {
 function makeInventory(rows: ArchiveSessionRow[]): InventoryView {
   return {
     generatedAt: 0,
+    rev: 0,
     rows,
     workspaces: [],
     archivedSessionIds: [],
@@ -59,6 +60,7 @@ function stubApi(overrides: Partial<ArchiveApi> = {}): { api: ArchiveApi; calls:
   const calls: { path: string; ids: string[]; expected?: number }[] = []
   const api: ArchiveApi = {
     inventory: () => Promise.resolve(makeInventory([])),
+    patch: () => Promise.reject(new Error('not used')),
     preview: () => Promise.reject(new Error('not used')),
     archive: (ids) => {
       calls.push({ path: 'archive', ids: [...ids] })
@@ -216,5 +218,115 @@ describe('ArchiveController.runBatch', () => {
     controller.store.actions.setInventory(makeInventory(rows))
     await controller.runBatch('delete', ['session-a'])
     expect(controller.store.getSnapshot().batch?.results[0]?.status).toBe('failed')
+  })
+})
+
+describe('archive delta application (分期③)', () => {
+  it('folds a delta into the held rows without disturbing the view state (spec3)', async () => {
+    let inventoryCalls = 0
+    const { api } = stubApi({
+      inventory: () => {
+        inventoryCalls += 1
+        return Promise.resolve(makeInventory([
+          row({ id: 'session-a', title: 'Alpha' }),
+          row({ id: 'session-b', title: 'Beta' }),
+        ]))
+      },
+      patch: () => Promise.resolve({ rev: 7, patch: [{ id: 'session-a', archived: true, archivedAt: 1_700_000_000_000 }] }),
+    })
+    const controller = new ArchiveController({ api })
+    await controller.load()
+    const actions = controller.store.actions
+
+    // The view state the user arranged: a filter, a sort, a page, a ticked row
+    actions.setFilter({ query: 'alph', issuesOnly: false })
+    actions.setSort('title', 'asc')
+    actions.setPage(2)
+    actions.toggleRow('session-b', true)
+    const before = controller.store.getSnapshot()
+
+    // When the archive delta lands
+    await controller.refreshFromEvents()
+
+    const after = controller.store.getSnapshot()
+    // Then the archive columns flipped on the named row only...
+    const patched = after.inventory?.rows.find((entry) => entry.id === 'session-a')
+    expect(patched?.archived).toBe(true)
+    expect(patched?.archivedAt).toBe(1_700_000_000_000)
+    expect(after.inventory?.rev).toBe(7)
+    // ...while the user's view state is exactly what they left behind
+    expect(after.filter).toEqual(before.filter)
+    expect(after.sortKey).toBe(before.sortKey)
+    expect(after.sortDir).toBe(before.sortDir)
+    expect(after.page).toBe(before.page)
+    expect(after.selection).toEqual(before.selection)
+    // And no whole inventory pass was paid for (design §5.2, client side)
+    expect(inventoryCalls).toBe(1)
+  })
+
+  it('falls back to the whole pass when the named row is one this panel never held', async () => {
+    let inventoryCalls = 0
+    const { api } = stubApi({
+      inventory: () => {
+        inventoryCalls += 1
+        return Promise.resolve(makeInventory([row({ id: 'session-b', title: 'Beta' })]))
+      },
+      // A row this panel has never seen cannot be patched field-wise: the
+      // pass that would create it is exactly the whole-inventory fallback (N4).
+      patch: () => Promise.resolve({ rev: 5, patch: [{ id: 'session-new', archived: true }] }),
+    })
+    const controller = new ArchiveController({ api })
+    await controller.load()
+    await controller.refreshFromEvents()
+    expect(inventoryCalls).toBe(2)
+  })
+
+  it('takes the whole pass when the panel holds no rows to patch onto', async () => {
+    let inventoryCalls = 0
+    const { api } = stubApi({
+      inventory: () => {
+        inventoryCalls += 1
+        return Promise.resolve(makeInventory([row({ id: 'session-a' })]))
+      },
+      patch: () => Promise.resolve({ rev: 4, patch: [{ id: 'session-a', archived: true }] }),
+    })
+    const controller = new ArchiveController({ api })
+    // No load has landed: a delta patches rows, it never creates them, so the
+    // whole pass is the only thing that can fill an empty panel.
+    await controller.refreshFromEvents()
+    expect(inventoryCalls).toBe(1)
+    expect(controller.store.getSnapshot().inventory?.rows).toHaveLength(1)
+  })
+
+  it('adopts a whole response only when it is not older than the delta already applied (spec2 客户端侧)', async () => {
+    let fullRev = 1
+    const { api } = stubApi({
+      inventory: () => Promise.resolve({ ...makeInventory([row({ id: 'session-a' })]), rev: fullRev }),
+      patch: () => Promise.resolve({ rev: 7, patch: [{ id: 'session-a', archived: true }] }),
+    })
+    const controller = new ArchiveController({ api })
+    await controller.load()
+    expect(controller.store.getSnapshot().inventory?.rev).toBe(1)
+
+    // The delta lands first and is newer than anything held
+    await controller.refreshFromEvents()
+    expect(controller.store.getSnapshot().inventory?.rev).toBe(7)
+    expect(controller.store.getSnapshot().inventory?.rows[0]?.archived).toBe(true)
+
+    // A whole response built BEFORE that delta (rev 2 < 7) must not roll the
+    // archive columns back — discard it, and do not leave the section stuck
+    // on "loading" for having refused it.
+    fullRev = 2
+    await controller.load()
+    const discarded = controller.store.getSnapshot()
+    expect(discarded.status).toBe('ready')
+    expect(discarded.inventory?.rev).toBe(7)
+    expect(discarded.inventory?.rows[0]?.archived).toBe(true)
+
+    // A response NEWER than the applied delta becomes the new baseline.
+    fullRev = 9
+    await controller.load()
+    expect(controller.store.getSnapshot().inventory?.rev).toBe(9)
+    expect(controller.store.getSnapshot().inventory?.rows[0]?.archived).toBe(false)
   })
 })

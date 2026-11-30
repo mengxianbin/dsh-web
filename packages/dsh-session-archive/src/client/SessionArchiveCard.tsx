@@ -16,9 +16,10 @@ import {
   AUTO_DELETE_DAYS_MIN,
   validateDays,
 } from '../core/config.ts'
-import type { ArchiveSessionRow, ManagedStateRow } from '../core/types.ts'
+import type { ArchiveSessionRow } from '../core/types.ts'
 import { filterRows, PAGE_SIZE, selectionSummary, sortRows, type SortDir, type SortKey } from '../core/selection.ts'
 import type { ArchiveController } from './archive-controller.ts'
+import { seatArchiveReload } from './archive-events.ts'
 import { formatBytes, formatTime, BatchDialog, DeleteConfirmDialog, PreviewDialog } from './dialogs.tsx'
 import { AutoSettingsPanel } from './AutoSettings.tsx'
 import { Select } from './Select.tsx'
@@ -62,6 +63,28 @@ export function SessionArchiveCard(props: SessionArchiveProps): ReactNode {
     setCurrentId(controller.getCurrentSessionId())
   }, [controller])
 
+  // External archive/unarchive (分期② 止血 + 分期③ 真·增量刷新,
+  // archive-inventory-refresh-1129): while this section is mounted, a host
+  // change stream frame or the tab becoming visible triggers one debounced
+  // refresh. Since 分期③ that refresh asks `/patch` for the archive delta and
+  // only pays for a whole rebuild when the host says this panel cannot be
+  // patched — the fallback is exactly the read the Refresh button issues, so
+  // it can never cost more than a click and never polls on a timer.
+  useEffect(() => {
+    const seat = seatArchiveReload({
+      reload: () => {
+        void controller.refreshFromEvents()
+      },
+      isBusy: () => {
+        const batch = controller.store.getSnapshot().batch
+        return batch !== null && batch.running
+      },
+    })
+    return () => {
+      seat.dispose()
+    }
+  }, [controller])
+
   const rows = ui.inventory?.rows ?? []
   const workspaces = ui.inventory?.workspaces ?? []
   const filtered = useMemo(
@@ -76,54 +99,6 @@ export function SessionArchiveCard(props: SessionArchiveProps): ReactNode {
   const page = Math.min(ui.page, totalPages - 1)
   const shown = filtered.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE)
   const busy = ui.batch !== null && ui.batch.running
-
-  // 托管档 (2026-11-28, B-⑦): effective mode for the rows on THIS page —
-  // one batched query per page window (no per-row spam, no polling). An
-  // unreadable mode store keeps the buttons in their unknown/disabled face
-  // (fail-closed: a default never renders as a fact).
-  const pageKey = shown.map((row) => row.id).join(',')
-  const [managed, setManaged] = useState<Record<string, ManagedStateRow>>({})
-  const [managedError, setManagedError] = useState<string | null>(null)
-  useEffect(() => {
-    const ids = pageKey === '' ? [] : pageKey.split(',')
-    if (ids.length === 0) {
-      setManaged({})
-      setManagedError(null)
-      return
-    }
-    let cancelled = false
-    controller.loadManaged(ids)
-      .then((stateRows) => {
-        if (cancelled) return
-        const next: Record<string, ManagedStateRow> = {}
-        for (const stateRow of stateRows) next[stateRow.id] = stateRow
-        setManaged(next)
-        setManagedError(null)
-      })
-      .catch((error: unknown) => {
-        if (cancelled) return
-        setManaged({})
-        setManagedError(error instanceof Error ? error.message : String(error))
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [controller, pageKey])
-
-  const flipManaged = (row: ArchiveSessionRow): void => {
-    const current = managed[row.id]
-    if (current === undefined) return
-    const next = current.mode === 'managed' ? 'non-managed' : 'managed'
-    void controller.setManaged(row.id, next)
-      .then((updated) => {
-        if (updated === undefined) return
-        setManaged((previous) => ({ ...previous, [updated.id]: updated }))
-        setManagedError(null)
-      })
-      .catch((error: unknown) => {
-        setManagedError(error instanceof Error ? error.message : String(error))
-      })
-  }
 
   const workspaceTitle = (id: string): string => workspaces.find((workspace) => workspace.id === id)?.title ?? id
 
@@ -154,12 +129,6 @@ export function SessionArchiveCard(props: SessionArchiveProps): ReactNode {
         <div className={styles.errorBanner}>
           <span>{t('arch.error', { error: ui.error ?? '' })}</span>
           <button type="button" className={styles.button} onClick={() => { void controller.load() }}>{t('arch.retry')}</button>
-        </div>
-      )}
-
-      {managedError !== null && (
-        <div className={styles.errorBanner} data-dsh-part="managed-error">
-          <span>{t('arch.managed.error', { error: managedError })}</span>
         </div>
       )}
 
@@ -289,24 +258,10 @@ export function SessionArchiveCard(props: SessionArchiveProps): ReactNode {
                     {t('arch.op.unarchive')}
                   </button>
                 )}
-                {/* 托管档 toggle (B-⑦): effective mode as the label, click
-                    flips the override both ways; unknown until the page's
-                    managed query answers (fail-closed face). */}
-                {!row.archived && (
-                  <button
-                    type="button"
-                    className={styles.linkButton}
-                    disabled={busy || managed[row.id] === undefined}
-                    title={managed[row.id] === undefined
-                      ? (managedError === null ? t('arch.managed.loading') : t('arch.managed.unknown'))
-                      : t('arch.managed.flip', { mode: managed[row.id].mode === 'managed' ? t('arch.managed.on') : t('arch.managed.off') })}
-                    onClick={() => { flipManaged(row) }}
-                  >
-                    {managed[row.id] === undefined
-                      ? (managedError === null ? t('arch.managed.loading') : t('arch.managed.unknown'))
-                      : `${managed[row.id].mode === 'managed' ? t('arch.managed.on') : t('arch.managed.off')}${managed[row.id].source === 'default' ? t('arch.managed.default') : ''}`}
-                  </button>
-                )}
+                {/* The B-⑦ override button that lived here moved to the Session
+                    row — archive-managed-rowbtn-1129 seated it beside the
+                    archive verb, and this card keeps at most one copy of it:
+                    two placements were a drift source nobody could find. */}
                 <button type="button" className={`${styles.linkButton} ${styles.linkDanger}`} disabled={busy} onClick={() => { requestDelete([row.id]) }}>
                   {t('arch.op.delete')}
                 </button>

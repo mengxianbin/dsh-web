@@ -146,7 +146,7 @@ export const apply = mountOnce('@linxin666/dsh-usage', (ctx: Context, config?: U
   /** Register the service's routes; the returned disposer unregisters them. */
   const mountRoutes = (next: UsageService): (() => void) => {
     const disposers = [makeUsageOverviewRoute(ctx, next), makeUsageDayRoute(ctx, next), makeUsageRefreshRoute(ctx, next)]
-      .map((route) => ctx.webServer.register(route))
+      .map((route) => ctx.webServer.register({ ...route, auth: 'anonymous' }))
     return () => {
       for (const dispose of disposers) {
         try {

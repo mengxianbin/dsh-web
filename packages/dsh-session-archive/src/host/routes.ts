@@ -448,6 +448,107 @@ export function makeDeleteRoute(service: ArchiveService): WebRoute {
   }))
 }
 
+/**
+ * The panel's change signal (分期②, archive-inventory-refresh-1129): a
+ * loopback-fenced Server-Sent Events stream that emits one frame per external
+ * archive/unarchive, so a mounted section reloads instead of waiting out the
+ * 15-minute TTL. The browser half opens it only while the archive section is
+ * mounted and closes it on unmount.
+ *
+ * Two deliberate omissions. **No initial frame** — the section already loads on
+ * mount, so a frame here would only make every open pay a second, redundant
+ * reload. **No heartbeat** — the availability gate for this task forbids new
+ * periodic timers, a loopback connection has no proxy to idle it, and
+ * EventSource reconnects on close. A stream that dies silently therefore
+ * degrades to today's TTL behaviour (fail-open), with the document-visibility
+ * fallback in the browser half as the second trigger.
+ * @param service - the archive service whose cache the frames announce stale.
+ * @returns the exact-path SSE route.
+ */
+export function makeArchiveEventsRoute(service: ArchiveService): WebRoute {
+  return {
+    kind: 'exact',
+    path: `${ARCHIVE_API_PREFIX}/events`,
+    handler: (req, res) => {
+      if (!fenced(req, res)) return
+      if (req.method !== 'GET') {
+        res.writeHead(405)
+        res.end()
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+      })
+      // Flush the header block now: the first frame only exists when something
+      // actually changed, so without this the browser would not learn the
+      // stream is open until the first archive.
+      res.flushHeaders()
+      const push = (): void => {
+        res.write('data: {"kind":"inventory-invalidated"}\n\n')
+      }
+      const unsubscribe = service.subscribeArchiveEvents(push)
+      const close = (): void => {
+        unsubscribe()
+      }
+      req.once('close', close)
+      res.once('close', close)
+    },
+  }
+}
+
+/**
+ * `GET /patch?rev=` — the delta leg of 分期③ 真·增量刷新
+ * (archive-inventory-refresh-1129, design §4.2). A panel that already knows
+ * the revision it rendered asks here first instead of rebuilding the whole
+ * inventory on every archive event: a current caller is told `patch: []`, a
+ * caller one step behind gets the single archive-set change it missed, and
+ * anything else gets `full` and falls back to `inventory?fresh=1`.
+ *
+ * GET-only and never cached — the answer depends on the caller's `rev` and on
+ * changes that land between requests, so browser or proxy reuse would hand out
+ * a delta the caller may already have applied or one it has outgrown.
+ * @param service - the archive service holding the revision and the delta.
+ * @returns the exact-path patch route.
+ */
+export function makeArchivePatchRoute(service: ArchiveService): WebRoute {
+  return {
+    kind: 'exact',
+    path: `${ARCHIVE_API_PREFIX}/patch`,
+    handler: (req, res) => {
+      if (!fenced(req, res)) return
+      if (req.method !== 'GET') {
+        writeJson(res, 405, { ok: false, error: 'method not allowed' })
+        return
+      }
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const raw = url.searchParams.get('rev')
+      let rev: number | undefined
+      if (raw !== null) {
+        // A revision is a non-negative integer. Anything else is a caller we
+        // cannot place in the sequence, and a 400 says so loudly instead of a
+        // silent `full` that would mask a client bug behind an invisible
+        // full reload.
+        if (!/^\d+$/.test(raw)) {
+          writeJson(res, 400, { ok: false, error: 'rev must be a non-negative integer' })
+          return
+        }
+        rev = Number(raw)
+        if (!Number.isSafeInteger(rev)) {
+          writeJson(res, 400, { ok: false, error: 'rev must be a non-negative integer' })
+          return
+        }
+      }
+      try {
+        writeJson(res, 200, service.serveArchivePatch(rev), { 'cache-control': 'no-store' })
+      } catch (error) {
+        writeJson(res, 500, { ok: false, error: errorDetail(error) })
+      }
+    },
+  }
+}
+
 export function makeAutoPreviewRoute(service: ArchiveService): WebRoute {
   return {
     kind: 'exact',
@@ -498,9 +599,132 @@ export function makeAutoRunRoute(service: ArchiveService): WebRoute {
   }
 }
 
+/**
+ * `GET /half-states` (archive-leg-auth401-1129 分期3, read-only 对账): the
+ * "FSM = done AND session not archived" list as a pure report — totals plus
+ * the exception rows (`half-state` = actionable gap, `session-gone` = loud
+ * accounting so nothing disappears silently). It reads the task-fsm state
+ * file (dsh-task-fsm's machine authority, never written by this plugin) and
+ * classifies through the same targeted state `/archive` decides from, so the
+ * list can never disagree with what an archive would do. Same loopback
+ * fence; never mutates anything.
+ */
+export function makeHalfStatesRoute(service: ArchiveService): WebRoute {
+  return {
+    kind: 'exact',
+    path: `${ARCHIVE_API_PREFIX}/half-states`,
+    handler: async (req, res) => {
+      if (!fenced(req, res)) return
+      if (req.method !== 'GET') {
+        writeJson(res, 405, { ok: false, error: 'method not allowed: use GET' })
+        return
+      }
+      try {
+        const report = await service.halfStates()
+        writeJson(res, 200, { ok: true, ...report }, { 'cache-control': 'no-store' })
+      } catch (error) {
+        // Missing/malformed FSM state is a loud 500 — a broken input must
+        // never read as "zero half-states" (可用性门 ④).
+        writeJson(res, 500, { ok: false, error: errorDetail(error) })
+      }
+    },
+  }
+}
+
+/**
+ * `POST /half-states/heal` (archive-leg-auth401-1129 分期3, 自愈腿): 补归档
+ * for half-states ONLY. Safety contract —
+ *   - `actor` required, same judgement and wording as `POST /archive`;
+ *   - default is a dry run: without `apply:true` it returns the plan and
+ *     archives nothing;
+ *   - `apply:true` requires explicit `ids` and/or `taskRefs` — no blind
+ *     batch heal (批量动作须人点名 + 本任务书留人点);
+ *   - the selection is intersected with the CURRENT half-state rows, so an
+ *     already-archived or vanished session can never be selected (clean
+ *     state → `nothing-to-heal`, zero false positives);
+ *   - it never carries `force`: the archive runs through `service.archive`
+ *     with source `managed`, i.e. the very same identity + managed + seal
+ *     gates the FSM archive leg faces (seal red stays `seal-required`,
+ *     non-managed stays `not-managed`, 批内不连坐).
+ */
+export function makeHalfStatesHealRoute(service: ArchiveService): WebRoute {
+  return {
+    kind: 'exact',
+    path: `${ARCHIVE_API_PREFIX}/half-states/heal`,
+    handler: async (req, res) => {
+      if (!fenced(req, res)) return
+      if (req.method !== 'POST') {
+        writeJson(res, 405, { ok: false, error: 'method not allowed: use POST' })
+        return
+      }
+      let record: Record<string, unknown>
+      try {
+        record = bodyRecord(await readBody(req))
+      } catch (error) {
+        writeJson(res, 400, { ok: false, error: errorDetail(error) })
+        return
+      }
+      // Who ordered this heal must be stated up front — the same 400 wording
+      // as POST /archive (triclass ruling, 2026-10-29).
+      const actor = typeof record.actor === 'string' && record.actor.trim() !== ''
+        ? record.actor.trim().slice(0, 200)
+        : undefined
+      if (actor === undefined) {
+        writeJson(res, 400, { ok: false, error: 'actor is required: pass the deciding session id or a channel name (e.g. manual)' })
+        return
+      }
+      const ids = idList(record.ids)
+      const taskRefs = Array.isArray(record.taskRefs)
+        ? record.taskRefs.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0 && entry.length <= 500)
+        : []
+      const selectorGiven = ids.length > 0 || taskRefs.length > 0
+      const apply = record.apply === true
+      try {
+        const report = await service.halfStates()
+        const healable = report.rows.filter((row) => row.classification === 'half-state')
+        const selected = selectorGiven
+          ? healable.filter((row) => (ids.length === 0 || ids.includes(row.sessionId)) && (taskRefs.length === 0 || taskRefs.includes(row.taskRef)))
+          : healable
+        // Requested selectors this route refuses to heal (already archived /
+        // session gone / not a current half-state) — surfaced, never silent.
+        const excluded = selectorGiven
+          ? {
+              ids: ids.filter((id) => !selected.some((row) => row.sessionId === id)),
+              taskRefs: taskRefs.filter((ref) => !selected.some((row) => row.taskRef === ref)),
+            }
+          : { ids: [] as string[], taskRefs: [] as string[] }
+        if (!apply) {
+          writeJson(res, 200, { ok: true, applied: false, reason: 'dry-run', totals: report.totals, plan: selected, excluded }, { 'cache-control': 'no-store' })
+          return
+        }
+        if (!selectorGiven) {
+          writeJson(res, 400, { ok: false, error: 'apply requires explicit ids or taskRefs: no blind batch heal' })
+          return
+        }
+        if (selected.length === 0) {
+          writeJson(res, 200, { ok: true, applied: false, reason: 'nothing-to-heal', totals: report.totals, plan: [], excluded }, { 'cache-control': 'no-store' })
+          return
+        }
+        // Same three gates as the FSM leg: source `managed`, actor stated,
+        // seal gate on, ⛔ never force (force 归人 — not this route's business).
+        const response = await service.archive(selected.map((row) => row.sessionId), 'managed', undefined, actor, {})
+        writeJson(res, 200, { ok: true, applied: true, totals: report.totals, plan: selected, excluded, results: response.results }, { 'cache-control': 'no-store' })
+      } catch (error) {
+        if (error instanceof BusyError) {
+          writeJson(res, 409, { ok: false, error: 'busy: another archive operation is running' })
+          return
+        }
+        writeJson(res, 500, { ok: false, error: errorDetail(error) })
+      }
+    },
+  }
+}
+
 export function makeArchiveRoutes(service: ArchiveService): WebRoute[] {
   return [
     makeInventoryRoute(service),
+    makeArchiveEventsRoute(service),
+    makeArchivePatchRoute(service),
     makePreviewRoute(service),
     makeArchiveRoute(service),
     makeUnarchiveRoute(service),
@@ -510,5 +734,7 @@ export function makeArchiveRoutes(service: ArchiveService): WebRoute[] {
     makeSealCheckRoute(service),
     makeArchiveOverrideRoute(service),
     makeManagedRoute(service),
+    makeHalfStatesRoute(service),
+    makeHalfStatesHealRoute(service),
   ]
 }

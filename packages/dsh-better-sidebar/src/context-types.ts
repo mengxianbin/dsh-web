@@ -118,8 +118,13 @@ export interface SidebarSessionStore {
  * Host request admission plus the client transport recovery face.
  */
 export interface SidebarConnectionService {
-  /** Public Host/Origin and authentication policy (DSH 0.2.0-rc.2+). */
-  requestRejection(request: { headers: Record<string, string | string[] | undefined> }): 401 | 403 | undefined
+  /**
+   * Host/Origin source policy plus credential admission. The auth-provider
+   * refactor (`71753fdf91`, DSH 0.2.3-alpha.1+) deleted the old
+   * `requestRejection` wrapper; `admit` answers with the verifying Peer or
+   * the refusal status, and exists on every host in the supported peer range.
+   */
+  admit(request: { headers: Record<string, string | string[] | undefined> }): { readonly peer: unknown } | { readonly rejection: 401 | 403 | 503 }
   state: {
     getSnapshot(): 'connected' | 'disconnected' | 'connecting' | undefined
     subscribe(listener: () => void): () => void

@@ -6,7 +6,8 @@ import { join } from 'node:path'
 import { AddressInfo } from 'node:net'
 import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService, PlanMismatchError } from '../src/host/janitor.ts'
-import { createFakeHost, fakeContext, fixtureSources, writeProjcacheSessionFile } from './fixtures.ts'
+import { createFakeHost, fakeContext, fakeEventContext, fixtureSources, writeProjcacheSessionFile } from './fixtures.ts'
+import { canonicalSessionId } from '../src/host/session-files.ts'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 
 function startServer(routes: WebRoute[]): Promise<{ server: Server; url: string }> {
@@ -45,6 +46,21 @@ async function get(url: string, path: string, headers: Record<string, string> = 
 function makeService(): ArchiveService {
   const host = createFakeHost({ feedItems: [{ sessionId: 'session-a', updatedAt: 1 }], persistedIds: ['session-a'] })
   return new ArchiveService(fakeContext(host) as never, { dshHome: host.home })
+}
+
+/**
+ * A service whose registry already knows session-a's archive stamp, so a delta
+ * has a host time to carry (分期③, archive-inventory-refresh-1129). Module
+ * scope: it captures nothing from any test.
+ */
+function makeDeltaService(): { service: ArchiveService; emit: (name: string, payload: { sessionId: string }) => void } {
+  const host = createFakeHost({
+    feedItems: [{ sessionId: 'session-a', updatedAt: 1 }],
+    persistedIds: ['session-a'],
+    archivedAtById: { 'session-a': 1_700_000_000_000 },
+  })
+  const context = fakeEventContext(host)
+  return { service: new ArchiveService(context.ctx as never, { dshHome: host.home }), emit: context.emit }
 }
 
 describe('route fencing and contracts', () => {
@@ -292,6 +308,278 @@ describe('route paths are prefixed', () => {
     const routes = makeArchiveRoutes(service)
     for (const route of routes) {
       expect(route.path.startsWith('/api/dsh-session-archive/')).toBe(true)
+    }
+  })
+})
+
+/**
+ * The panel's change stream (分期②, archive-inventory-refresh-1129): a
+ * loopback-fenced Server-Sent Events endpoint that stays silent until an
+ * external archive or unarchive actually invalidates the response cache.
+ */
+describe('the inventory change stream', () => {
+  /** Long enough for a loopback write to land, short enough for the suite. */
+  function settle(): Promise<void> {
+    return new Promise((resolve) => { setTimeout(resolve, 60) })
+  }
+
+  interface EventStream {
+    /** Every byte received since the stream opened. */
+    read(): string
+    /** Abort the request and drop the connection. */
+    close(): void
+  }
+
+  async function openEvents(url: string): Promise<EventStream> {
+    const abort = new AbortController()
+    const response = await fetch(`${url}/api/dsh-session-archive/events`, {
+      headers: { accept: 'text/event-stream' },
+      signal: abort.signal,
+    })
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-type')).toContain('text/event-stream')
+    const body = response.body
+    if (body === null) {
+      abort.abort()
+      throw new Error('change stream exposed no body')
+    }
+    const reader = body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    void (async () => {
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+        }
+      } catch {
+        // The test aborted the stream; that is its end.
+      }
+    })()
+    return { read: () => buffer, close: () => { abort.abort() } }
+  }
+
+  function makeEventService(): { service: ArchiveService; emit: (name: string, payload: { sessionId: string }) => void } {
+    const host = createFakeHost({ feedItems: [{ sessionId: 'session-a', updatedAt: 1 }], persistedIds: ['session-a'] })
+    const context = fakeEventContext(host)
+    const service = new ArchiveService(context.ctx as never, { dshHome: host.home })
+    return { service, emit: context.emit }
+  }
+
+  it('says nothing on connect and announces every external archive', async () => {
+    const { service, emit } = makeEventService()
+    await service.start()
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+    const stream = await openEvents(url)
+    try {
+      // No initial frame: the section already loads on mount, so one here
+      // would only cost every open a second, redundant read.
+      await settle()
+      expect(stream.read()).toBe('')
+
+      // When the harness reports a native archive
+      emit('workspace/session-archived', { sessionId: 'session-a' })
+
+      // Then the open panel is told the bytes it holds are stale
+      await settle()
+      expect(stream.read()).toContain('inventory-invalidated')
+
+      // And an unarchive is announced the same way
+      emit('workspace/session-unarchiving', { sessionId: 'session-a' })
+      await settle()
+      expect(stream.read().match(/inventory-invalidated/g)).toHaveLength(2)
+    } finally {
+      stream.close()
+      service.stop()
+    }
+  })
+
+  it('refuses non-loopback callers and non-GET verbs', async () => {
+    const service = makeService()
+    await service.start()
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+    try {
+      const crossSite = await get(url, '/api/dsh-session-archive/events', { 'sec-fetch-site': 'cross-site' })
+      expect(crossSite.status).toBe(403)
+      const post = await fetch(url + '/api/dsh-session-archive/events', { method: 'POST' })
+      expect(post.status).toBe(405)
+    } finally {
+      service.stop()
+    }
+  })
+
+  it('drops a throwing subscriber instead of failing the unarchive path', async () => {
+    const { service, emit } = makeEventService()
+    await service.start()
+    try {
+      let broken = 0
+      let healthy = 0
+      let detached = 0
+      service.subscribeArchiveEvents(() => {
+        broken += 1
+        throw new Error('listener blew up')
+      })
+      service.subscribeArchiveEvents(() => { healthy += 1 })
+      const offDetached = service.subscribeArchiveEvents(() => { detached += 1 })
+
+      emit('workspace/session-archived', { sessionId: 'session-a' })
+      expect(broken).toBe(1)
+      expect(healthy).toBe(1)
+      expect(detached).toBe(1)
+
+      // The broken one is dropped rather than retried, and the healthy ones
+      // keep receiving: `session-unarchiving` is dispatched before the
+      // registry's write and outside the harness try/catch, so a listener
+      // failure must never reach the caller.
+      emit('workspace/session-unarchiving', { sessionId: 'session-a' })
+      expect(broken).toBe(1)
+      expect(healthy).toBe(2)
+      expect(detached).toBe(2)
+
+      // The disposer detaches a live subscriber, twice, without harm.
+      offDetached()
+      offDetached()
+      emit('workspace/session-archived', { sessionId: 'session-a' })
+      expect(detached).toBe(2)
+      expect(healthy).toBe(3)
+    } finally {
+      service.stop()
+    }
+  })
+})
+
+describe('the archive delta route (分期③ 真·增量刷新)', () => {
+  it('answers a caller one step behind with that one change, and everyone else with full', async () => {
+    const { service, emit } = makeDeltaService()
+    await service.start()
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+    try {
+      // The row id a delta must name is the inventory's own spelling, so a
+      // panel can find the row it already holds without a lookup table.
+      const inventory = await get(url, '/api/dsh-session-archive/inventory')
+      const rows = (inventory.body as { rows: { id: string; archived: boolean }[] }).rows
+      expect(rows).toHaveLength(1)
+      expect(rows[0].archived).toBe(false)
+      const rowId = rows[0].id
+      expect(rowId).toBe(canonicalSessionId('session-a'))
+
+      // A caller with no revision cannot claim to be current.
+      const baseline = await get(url, '/api/dsh-session-archive/patch')
+      expect(baseline.status).toBe(200)
+      const first = baseline.body as { rev: number; full?: true }
+      expect(first.full).toBe(true)
+
+      // With nothing changed, a caller at the current revision is told so.
+      const idle = await get(url, `/api/dsh-session-archive/patch?rev=${first.rev}`)
+      expect(idle.body).toEqual({ rev: first.rev, patch: [] })
+
+      // When the harness reports a native archive
+      emit('workspace/session-archived', { sessionId: 'session-a' })
+
+      // Then the caller one step behind receives exactly that one change,
+      // naming the same row the inventory does and carrying the registry's
+      // archive stamp (the host time buildInventory would read).
+      const delta = await get(url, `/api/dsh-session-archive/patch?rev=${first.rev}`)
+      const changed = delta.body as { rev: number; patch: { id: string; archived: boolean; archivedAt?: number }[] }
+      expect(changed.rev).toBe(first.rev + 1)
+      expect(changed.patch).toHaveLength(1)
+      expect(changed.patch[0]).toMatchObject({ id: rowId, archived: true, archivedAt: 1_700_000_000_000 })
+
+      // And a caller that missed a second change is told to take a full
+      // inventory instead: two field-level deltas cannot be merged by a side
+      // that never saw the first one's row.
+      emit('workspace/session-unarchiving', { sessionId: 'session-a' })
+      const behind = await get(url, `/api/dsh-session-archive/patch?rev=${first.rev}`)
+      expect(behind.body).toEqual({ rev: first.rev + 2, full: true })
+    } finally {
+      service.stop()
+    }
+  })
+
+  it('rejects a revision or a caller it cannot place', async () => {
+    const service = makeService()
+    await service.start()
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+    try {
+      // A non-integer revision is a client bug worth naming, not a silent
+      // full reload that hides it.
+      const junk = await get(url, '/api/dsh-session-archive/patch?rev=abc')
+      expect(junk.status).toBe(400)
+      const posted = await fetch(url + '/api/dsh-session-archive/patch?rev=1', { method: 'POST' })
+      expect(posted.status).toBe(405)
+      const crossSite = await get(url, '/api/dsh-session-archive/patch?rev=1', { 'sec-fetch-site': 'cross-site' })
+      expect(crossSite.status).toBe(403)
+    } finally {
+      service.stop()
+    }
+  })
+
+  it('answers the delta from live state even while the caller holds a pre-change full response', async () => {
+    // spec2 主机侧半段（§5.4）：整包与 patch 是两个独立计数器，patch 不得被
+    // 「即将被丢弃的整包行」污染。客户端那半段的 rev 裁决随 S2 落地。
+    const { service, emit } = makeDeltaService()
+    await service.start()
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+    try {
+      const baseline = await get(url, '/api/dsh-session-archive/patch')
+      const rev = (baseline.body as { rev: number }).rev
+
+      // A full response lands before the change: its rows say "not archived".
+      const before = await get(url, '/api/dsh-session-archive/inventory')
+      expect((before.body as { rows: { archived: boolean }[] }).rows[0].archived).toBe(false)
+
+      // When a native archive lands after that response was built
+      emit('workspace/session-archived', { sessionId: 'session-a' })
+
+      // Then the caller still holding those bytes sees them served stale
+      // (they are the pre-change snapshot), not silently rewritten
+      const duringResponse = await fetch(url + '/api/dsh-session-archive/inventory')
+      expect(duringResponse.status).toBe(200)
+      expect(duringResponse.headers.get('x-dsh-inventory-cache')).toBe('stale')
+      const duringRows = ((await duringResponse.json()) as { rows: { archived: boolean }[] }).rows
+      expect(duringRows[0].archived).toBe(false)
+
+      // And patch answers from the live revision anyway: the stale full
+      // response neither masks the change nor drags the revision back.
+      const delta = await get(url, `/api/dsh-session-archive/patch?rev=${rev}`)
+      const changed = delta.body as { rev: number; patch: { archived: boolean }[] }
+      expect(changed.rev).toBe(rev + 1)
+      expect(changed.patch).toHaveLength(1)
+      expect(changed.patch[0].archived).toBe(true)
+    } finally {
+      service.stop()
+    }
+  })
+
+  it('answers the delta without running an inventory pass', async () => {
+    const { service, emit } = makeDeltaService()
+    await service.start()
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+    try {
+      // Nobody has read the inventory, so no pass has run.
+      expect(service.inventoryBuilds).toBe(0)
+
+      // When a change lands and a caller asks for it
+      emit('workspace/session-archived', { sessionId: 'session-a' })
+      const first = await get(url, '/api/dsh-session-archive/patch')
+      const rev = (first.body as { rev: number }).rev
+      const delta = await get(url, `/api/dsh-session-archive/patch?rev=${rev - 1}`)
+      expect((delta.body as { patch: unknown[] }).patch).toHaveLength(1)
+      await get(url, `/api/dsh-session-archive/patch?rev=${rev}`)
+
+      // Then the whole exchange built nothing: the delta comes from the
+      // in-memory revision, registry stamp and ledger, never from the
+      // directory + feed sweep a full row pass costs (design §5.2).
+      expect(service.inventoryBuilds).toBe(0)
+    } finally {
+      service.stop()
     }
   })
 })

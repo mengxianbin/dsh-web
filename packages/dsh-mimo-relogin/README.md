@@ -24,7 +24,7 @@ The kit writes two managed credentials (provider-managed store, which outranks t
 | --- | --- | --- |
 | `enabled` | `true` | Disable the kit entirely. |
 | `chromePath` | `C:\Program Files\Google\Chrome\Application\chrome.exe` | Chrome executable for the cold-start path. |
-| `chromeProfile` | `D:\tech\m-note\.local\chrome-profile` | Dedicated debug profile (chrome-debug's by convention; keep it separate from the daily browser). |
+| `chromeProfile` | CDP config contract: explicit config > `$CHROME_PROFILE` > `~/.cdp` | Dedicated debug profile — same resolution contract as chrome-debug / chrome-headed / `cdp.ChromeProfile()` (single source = m-note `fetch-runbook.md` "profile location (single authority pointer)"; no built-in path default since 2026-11-29, the old default died with the cdp-profile-evict-1122 move out of the repo). |
 | `cdpPort` | `9224` | Debug port (chrome-debug's convention). |
 | `platformUrl` | `https://platform.xiaomimimo.com/` | Platform origin the kit logs in to and probes. |
 | `autoRenew` | `true` | Run the resident auto-renew loop (pauses on `verdict: interactive`). |
@@ -53,7 +53,7 @@ dsh plugin --profile <name> add link:<repo>/packages/dsh-mimo-relogin
 ## Known limitations and Deferred Work
 
 - The renewal chain depends on the platform's internal `genLoginUrl`/`serviceLogin`/`/sts` shapes; a platform-side change surfaces as `verdict: failed` with a hop list on the page rather than a silent breakage. The passToken-expiry signal is "the account host answers with a login page" (a JS SPA shell since ~2026-10-30): the chain judges any HTML answer from the account host as `interactive` — if the platform ever serves HTML there outside a login context, the verdict is conservatively 409 (a human glance clears it; harmless).
-- The debug profile path default points at this machine's chrome-debug convention; override `chromeProfile` per machine.
+- The debug profile path resolves per the CDP config contract (explicit config > `$CHROME_PROFILE` > `~/.cdp`); override `chromeProfile` per machine or set `CHROME_PROFILE`.
 - Cookie values are stored in the managed credentials file in plaintext (as every credential in that store is); the account jar carries a 30-day SSO root and should be rotated by re-login whenever the chain reports `interactive`.
 - The watch uses an in-process latch against concurrency; it does not mutually exclude across multiple dsh web instances (an unsupported topology). Closing the debug window mid-watch surfaces as 503 after five consecutive unreadable CDP reads.
 - The auto-renew schedule is per-process: a restart resets the 24h cadence, and an `interactive` pause lasts until a successful manual store or the next restart.

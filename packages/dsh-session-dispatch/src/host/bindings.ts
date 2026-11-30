@@ -96,7 +96,16 @@ export function aliveSessionIdsFromWorkspaceStore(parsed: unknown): Set<string> 
   return alive
 }
 
-/** Atomic JSON write: unique temp file, fsync, rename. Mirrors the archive ledger. */
+/** Backoff schedule for the rename step (atomic-write-retry-1129): Windows
+ * refuses the atomic replace while a reader or an AV scan holds the
+ * destination (`EPERM`), and that hold is transient — so the rename retries
+ * on increasing intervals. The schedule is finite: once spent, the original
+ * error is rethrown (loud, never swallowed; an unbounded retry would wedge
+ * the dispatch chain awaiting this write). */
+const RENAME_RETRY_DELAYS_MS = [50, 150, 400] as const
+
+/** Atomic JSON write: unique temp file, fsync, rename (bounded backoff on the
+ * rename step only). Mirrors the archive ledger. */
 export async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
   const temp = `${path}.${process.pid}.${Date.now()}.tmp`
@@ -108,11 +117,36 @@ export async function writeJsonAtomic(path: string, value: unknown): Promise<voi
     } finally {
       await handle.close()
     }
-    await rename(temp, path)
+    await renameWithBackoff(temp, path)
   } catch (error) {
     await unlink(temp).catch(() => {})
     throw error
   }
+}
+
+/** `rename(temp → path)` with {@link RENAME_RETRY_DELAYS_MS}: one initial
+ * attempt plus one retry per delay, then throw the last error wrapped with
+ * the spent attempt count so the caller's trace shows the budget was used. */
+async function renameWithBackoff(temp: string, path: string): Promise<void> {
+  const attempts = RENAME_RETRY_DELAYS_MS.length + 1
+  let lastError: unknown
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      await rename(temp, path)
+      if (attempt > 1) {
+        console.warn(`[bindings] rename recovered on attempt ${attempt}/${attempts}: ${path}`)
+      }
+      return
+    } catch (error) {
+      lastError = error
+      if (attempt === attempts) break
+      const delay = RENAME_RETRY_DELAYS_MS[attempt - 1]
+      console.warn(`[bindings] rename refused on attempt ${attempt}/${attempts}, retrying in ${delay}ms: ${path} — ${error instanceof Error ? error.message : String(error)}`)
+      await new Promise((resolve) => { setTimeout(resolve, delay) })
+    }
+  }
+  const detail = lastError instanceof Error ? lastError.message : String(lastError)
+  throw new Error(`rename failed after ${attempts} attempts: ${detail}`, { cause: lastError })
 }
 
 /** Options for the file-backed store. */

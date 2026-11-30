@@ -4,6 +4,10 @@
 >
 > 📝 The Chinese [CHANGELOG](./CHANGELOG.md) is the authoritative, item-by-item record; this file carries the English summaries and has historically lagged behind it. Where the two disagree, the Chinese one is current.
 
+### Unreleased
+
+- **Connection admission moved to `ctx.connection.admit(req)` (DSH 0.2.3-alpha.1+)**: the auth-provider refactor (`71753fdf91`) deleted the `connection.requestRejection` wrapper, so on 0.2.3-alpha.2 every `/sidebar/*` request threw `TypeError: requestRejection is not a function` at the fence (148 hits in the current host window, requests answering 400 — the fence was effectively dead). The fence now reads the `admit()` verdict object: a `peer` admits, a `rejection` (401/403/503) refuses, and any other shape — including a missing or non-object verdict — refuses too (fail-closed; the refusal surface does not widen). `admit` has been on the host service surface since 0.1.7, so the `^0.2.1-rc.3` peer floor needs no bump. `tests/trusted-hosts.spec.ts` now asserts the new verdict shape throughout, keeping the "missing admit throws a TypeError with no old-host fallback" and "a non-object verdict never admits" cases. Record: `docs/plans/2026-11-29-dsh-0.2.3-alpha.2-adaptation.md`.
+
 ### v0.28.1
 
 - **Concurrent single-flight for cold cwd reads (OOM fix)**: after a full restart every session is detached, and the shared cwd resolution behind all twelve `/sidebar/*` routes ran one host observation per call (a full log read plus decode; a 39 MB session × 44 concurrent requests ≈ 1.7 GB → OOM). `cwdOf()` now shares one resolution between concurrent requests for the same session + client cwd hint; there is no TTL (the host already caches completed cold reads by persistence revision), and the hint stays in the key so different hints never leak across each other. Two new `tests/smoke.spec.ts` cases pin "12 concurrent → 1 cold read" and "different hints do not merge".

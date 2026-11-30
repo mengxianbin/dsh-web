@@ -29,6 +29,10 @@ const DOCUMENTED_DEFAULTS = {
 /** The route paths one enabled plugin instance serves. */
 const ROUTE_PATHS = [
   '/api/dsh-session-archive/inventory',
+  // The panel's external-change stream (分期②, archive-inventory-refresh-1129)
+  '/api/dsh-session-archive/events',
+  // The delta leg the stream's reload asks first (分期③, archive-inventory-refresh-1129)
+  '/api/dsh-session-archive/patch',
   '/api/dsh-session-archive/preview',
   '/api/dsh-session-archive/archive',
   '/api/dsh-session-archive/unarchive',
@@ -38,6 +42,8 @@ const ROUTE_PATHS = [
   '/api/dsh-session-archive/seal-check',
   '/api/dsh-session-archive/archive-override',
   '/api/dsh-session-archive/managed',
+  '/api/dsh-session-archive/half-states',
+  '/api/dsh-session-archive/half-states/heal',
 ]
 
 /** One volatile field as the 0.1.7 loader commits it into a running fiber. */

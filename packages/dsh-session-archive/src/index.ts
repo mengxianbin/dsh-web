@@ -20,6 +20,26 @@ declare module '@deepseek-ai/cordis' {
      * @mode emit
      */
     'loader/volatile-update'(paths: readonly (readonly string[])[]): void
+    /**
+     * A Session entered the workspace archive set. Emitted by the harness
+     * registry **after** the durable write, on every channel — native sidebar,
+     * mobile remote bridge, automation (archive-inventory-refresh-1129). The
+     * harness ships no type surface for it into this tree (`dsh-workspace`
+     * declares only `session-activity` / `session-stop`), so the wire shape is
+     * declared here: `{ sessionId }`, matching the worktree-reclaimer listener.
+     * @param payload - the archived session.
+     * @mode emit
+     */
+    'workspace/session-archived'(payload: { sessionId: string }): void
+    /**
+     * A Session is about to leave the workspace archive set. Emitted by the
+     * harness registry **before** the durable write and outside its own
+     * try/catch, so listeners must never throw (see
+     * `ArchiveService.invalidateForExternalChange`).
+     * @param payload - the session being unarchived.
+     * @mode emit
+     */
+    'workspace/session-unarchiving'(payload: { sessionId: string }): void
   }
 }
 
@@ -66,7 +86,7 @@ export const apply = mountOnce('@linxin666/dsh-session-archive', (ctx: Context, 
       const next = new ArchiveService(ctx)
       service = next
       void next.start()
-      const disposers = makeArchiveRoutes(next).map((route) => ctx.webServer.register(route))
+      const disposers = makeArchiveRoutes(next).map((route) => ctx.webServer.register({ ...route, auth: 'anonymous' }))
       disposeRoutes = () => {
         for (const dispose of disposers) {
           try {

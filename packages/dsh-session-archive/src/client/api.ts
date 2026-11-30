@@ -4,6 +4,7 @@
  */
 
 import type {
+  ArchivePatchResponse,
   ArchiveSessionRow,
   AutoPreviewView,
   BatchResponse,
@@ -60,6 +61,14 @@ export interface InventoryOptions {
 
 export interface ArchiveApi {
   inventory(options?: InventoryOptions): Promise<InventoryView>
+  /**
+   * Ask for the archive-set delta since `rev` (分期③ 真·增量刷新). O(diff) by
+   * design (§5.3), so it takes the ordinary 30 s budget — a call that needs
+   * longer has degenerated into a full scan and must fall back rather than
+   * wait out the whole-pass timeout. `rev` omitted means "no baseline", which
+   * the host answers `full: true`.
+   */
+  patch(rev?: number): Promise<ArchivePatchResponse>
   preview(id: string): Promise<SessionPreviewView>
   archive(ids: string[], currentSessionId?: string): Promise<BatchResponse>
   unarchive(ids: string[]): Promise<BatchResponse>
@@ -85,6 +94,11 @@ export function createArchiveApi(): ArchiveApi {
       options?.fresh === true ? `${prefix}/inventory?fresh=1` : `${prefix}/inventory`,
       undefined,
       options?.fresh === true ? FRESH_TIMEOUT_MS : DEFAULT_TIMEOUT_MS,
+    ),
+    patch: (rev) => request(
+      rev === undefined ? `${prefix}/patch` : `${prefix}/patch?rev=${rev}`,
+      undefined,
+      DEFAULT_TIMEOUT_MS,
     ),
     preview: (id) => request(`${prefix}/preview?id=${encodeURIComponent(id)}`, undefined, DEFAULT_TIMEOUT_MS),
     archive: (ids, currentSessionId) => request(`${prefix}/archive`, post(ids, currentSessionId === undefined ? {} : { currentSessionId }), BATCH_TIMEOUT_MS),

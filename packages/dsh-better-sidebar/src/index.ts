@@ -1348,8 +1348,16 @@ async function importLegacyPrefs(
 export function apply(ctx: Context, config?: SidebarConfig): void {
   const resolved = resolveSidebarConfig(config)
   // Connection owns both deployment trust and authentication; never infer or
-  // bypass its policy from invocation flags or a copied trust list.
-  const fence = (req: SidebarHttpRequest): boolean => ctx.connection.requestRejection(req) === undefined
+  // bypass its policy from invocation flags or a copied trust list. Since the
+  // auth-provider refactor (DSH 0.2.3-alpha.1+, `71753fdf91`) admission is
+  // read through `admit()`: it answers with the verifying Peer or a refusal
+  // status. A verdict carrying neither is not an admission and never opens
+  // the fence (fail-closed, same refusal semantics as the old wrapper).
+  const fence = (req: SidebarHttpRequest): boolean => {
+    const admission: unknown = ctx.connection.admit(req)
+    return typeof admission === 'object' && admission !== null
+      && 'peer' in admission && !('rejection' in admission)
+  }
   // The model-facing open-request registry: queues `sidebar_open` requests
   // per session and pushes them to connected sidebar views over the
   // `/sidebar/ws/agent-opens` socket.
