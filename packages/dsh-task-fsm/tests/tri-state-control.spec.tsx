@@ -97,12 +97,13 @@ afterEach(() => {
 })
 
 describe('current-state rendering (按钮只显当前态)', () => {
-  it('auto: 托管 button shows the dim word, lamp stays absent (托管不放图标)', async () => {
+  it('auto: 托管 button shows the ⚙️ icon (三态皆图标, 用户 2026-11-30), lamp stays absent (托管不放图标)', async () => {
     routeFetch({ control: 'auto' })
     const { container } = render(<FsmTriStateControl sessionId="session-1" />)
     await flush()
     const button = screen.getByRole('button', { name: /冻结三态控制: 自动托管/ })
-    expect(button.textContent).toContain('自动托管')
+    expect(button.textContent).toContain('⚙️')
+    expect(button.textContent).not.toContain('自动托管') // aria-label carries the word, the face is an icon
     expect(button.textContent).not.toContain('☀️')
     expect(button.textContent).not.toContain('🔒')
 

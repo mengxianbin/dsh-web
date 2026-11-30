@@ -211,9 +211,9 @@ export function FsmTriStateControl({ sessionId, blank }: FsmTriStateControlProps
       onClick={() => { if (open) setAnchor(null); else openMenu() }}
       onKeyDown={(event: ReactKeyboardEvent) => { if (event.key === 'ArrowDown' && !open) openMenu() }}
     >
-      {current === 'auto'
-        ? <span className={css.triStateDim}>{t('fsm.tri.auto')}</span>
-        : <span className={css.triStateIcon} aria-hidden="true">{iconOf(current)}</span>}
+      {/* 三态皆图标 (用户 2026-11-30 直令：人解/人冻已是图标，托管不得用文字——
+          与菜单同用 iconOf；行尾灯的「托管不放图标」是另一面，规则不变)。 */}
+      <span className={css.triStateIcon} aria-hidden="true">{iconOf(current)}</span>
       <span className={css.triCar} aria-hidden="true">▾</span>
     </button>
   )
