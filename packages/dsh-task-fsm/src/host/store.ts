@@ -5,10 +5,20 @@
  * must never be what the host table-checks against. Fail-closed on parse:
  * a corrupt file refuses new transitions loudly (可用性评估 ④) instead of
  * being silently rebuilt empty over the machine authority.
+ *
+ * The read path memoizes on byte identity (resolve-property-recursion-1202
+ * 设计 §6): identical bytes ⇒ identical `parseFsmFile` result ⇒ the ~440 ms
+ * schemastery walk is re-work. What is cached is the **normalized** document
+ * (schema defaults filled, key order per schema) — `parseFsmFile` is not a pure
+ * validator, and a hit hands every caller its own `structuredClone` so the
+ * cache can never be mutated through a returned reference. Fail-closed is
+ * untouched: a failed validation is never cached, so a corrupt ledger keeps
+ * throwing on every read, and `save()`'s temp+rename always changes the
+ * fingerprint.
  * @module @linxin666/dsh-task-fsm/host/store
  */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { emptyFsmFile, parseFsmFile, type FsmFile } from '../core/schema.ts'
 
@@ -17,11 +27,65 @@ export function defaultFsmPath(dshHome: string): string {
   return join(dshHome, 'task-fsm-state.json')
 }
 
+/**
+ * Byte identity of the ledger. Equal keys ⇒ equal bytes ⇒ `parseFsmFile`
+ * would return exactly what it returned last time. `ino` + `birthtimeNs`
+ * cover `save()`'s temp+rename (always a fresh file); `mtimeNs` + `size`
+ * cover an in-place rewrite by another process.
+ */
+interface FileFingerprint {
+  dev: bigint
+  ino: bigint
+  size: bigint
+  mtimeNs: bigint
+  birthtimeNs: bigint
+}
+
+function sameFile(a: FileFingerprint, b: FileFingerprint): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size
+    && a.mtimeNs === b.mtimeNs && a.birthtimeNs === b.birthtimeNs
+}
+
 export class FsmStore {
   readonly path: string
 
+  /**
+   * Machine-checkable memoization counters (机检钩子, 先例 = `profileCacheStats`
+   * from `#usage-profile-cache-1201`). `miss` = full `parseFsmFile` runs,
+   * `hit` = reads served from byte-identical bytes. Counters are observability
+   * only: they never change what `load()` returns or throws.
+   */
+  readonly stats = { hit: 0, miss: 0 }
+
+  /** Normalized document for the last fully validated read; never handed out. */
+  private cachedFile: FsmFile | null = null
+  private cachedKey: FileFingerprint | null = null
+
   constructor(path: string) {
     this.path = path
+  }
+
+  /** Best-effort stat; `null` means "no usable key", never "no file". */
+  private fingerprint(): FileFingerprint | null {
+    try {
+      const st = statSync(this.path, { bigint: true })
+      return {
+        dev: st.dev,
+        ino: st.ino,
+        size: st.size,
+        mtimeNs: st.mtimeNs,
+        birthtimeNs: st.birthtimeNs,
+      }
+    } catch {
+      // A racing unlink/rename is not a decision: fall through to the read
+      // path, which reproduces the pre-cache behaviour (throws or empty doc).
+      return null
+    }
+  }
+
+  private dropCache(): void {
+    this.cachedFile = null
+    this.cachedKey = null
   }
 
   /**
@@ -30,7 +94,26 @@ export class FsmStore {
    * the machine authority).
    */
   load(): FsmFile {
-    if (!existsSync(this.path)) return emptyFsmFile()
+    if (!existsSync(this.path)) {
+      this.dropCache()
+      return emptyFsmFile()
+    }
+    const key = this.fingerprint()
+    if (key !== null && this.cachedKey !== null && this.cachedFile !== null && sameFile(key, this.cachedKey)) {
+      try {
+        // Byte-identical ledger: re-running `parseFsmFile` cannot produce a
+        // different answer, so the ~440 ms schemastery walk is skipped. The
+        // copy is load-bearing — callers mutate what they are handed, and the
+        // cached object must survive that untouched.
+        const fresh = structuredClone(this.cachedFile)
+        this.stats.hit += 1
+        return fresh
+      } catch {
+        // Unreachable for plain JSON data. If it ever happens, drop the cache
+        // and take the strict path rather than guess.
+        this.dropCache()
+      }
+    }
     const raw = readFileSync(this.path, 'utf8')
     let parsed: unknown
     try {
@@ -38,7 +121,20 @@ export class FsmStore {
     } catch (error) {
       throw new Error(`task-fsm-state.json: invalid JSON (${error instanceof Error ? error.message : String(error)})`, { cause: error })
     }
-    return parseFsmFile(parsed)
+    const file = parseFsmFile(parsed)
+    // Only a fully validated document may be memoized, and only as an
+    // independent copy. A throw above leaves the cache empty, so a corrupt
+    // ledger keeps failing loudly on every read.
+    if (key !== null) {
+      try {
+        this.cachedFile = structuredClone(file)
+        this.cachedKey = key
+      } catch {
+        this.dropCache()
+      }
+    }
+    this.stats.miss += 1
+    return file
   }
 
   /** Atomic full-document write (unique temp file + rename). */
@@ -48,6 +144,10 @@ export class FsmStore {
     const temp = `${this.path}.${process.pid}.${Date.now()}.tmp`
     writeFileSync(temp, JSON.stringify(file, null, 1), 'utf8')
     renameSync(temp, this.path)
+    // The rename replaced the file (new inode + birthtime), so the next
+    // `load()` sees a different fingerprint and re-validates. Drop the stale
+    // bytes anyway: keeping them would only ever be dead weight.
+    this.dropCache()
   }
 
   /**
