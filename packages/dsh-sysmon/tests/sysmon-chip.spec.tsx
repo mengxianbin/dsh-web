@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-/** Sysmon header chip: values, warn coloring, the 404 hide contract, the A-case net reading. */
+/** Sysmon header chip: values, warn coloring, the 404 hide contract, the A-case net reading, the client-side freshness face. */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { SysmonChip, SysmonClock, SysmonFallbackChip, chipTitle, formatDayTime, formatGB, netLine } from '../src/client/SysmonChip.tsx'
@@ -177,6 +177,81 @@ describe('SysmonChip', () => {
     // Leave resumes the live title from the latest payload.
     fireEvent.mouseLeave(chip)
     expect(chip.getAttribute('title')).toContain('9.3')
+  })
+})
+
+describe('freshness (client-side age judgment)', () => {
+  it('grays the read-outs and appends the age suffix past 3s without an arrival, and clears on the next sample', async () => {
+    // Stale fixture (freshness-pill-1201): the host answers once, then
+    // stalls. The judgment is this browser's own clock — a stalled host must
+    // not keep posing as live (2026-12-01 storm: Available measured
+    // 280MB/1.7% while the panel showed 「20% 可用」).
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-01T12:00:00.000Z'))
+    let stalled = false
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      if (stalled) throw new Error('host stalled')
+      return { status: 200, ok: true, json: async () => payload() }
+    }))
+    render(<SysmonChip t={makeTranslate()} />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    let chip = screen.getByLabelText(zh['chip.aria'])
+    // Fresh on arrival: normal face — no gray class, no age suffix.
+    expect(chip.getAttribute('data-stale')).toBeNull()
+    expect(screen.queryByText(/\d+s前/)).toBeNull()
+    // Host stalls: >3s without an arrival → gray face + 「Ns前」 suffix,
+    // while the last snapshot stays on screen (the face goes gray, it never
+    // disappears).
+    stalled = true
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000) })
+    chip = screen.getByLabelText(zh['chip.aria'])
+    expect(chip.getAttribute('data-stale')).toBe('true')
+    expect(chip.className).toContain('chipStale')
+    expect(screen.getByText('4s前')).toBeTruthy()
+    expect(screen.getByText('61%')).toBeTruthy()
+    // Reversal: the next fresh sample clears both signals.
+    stalled = false
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+    chip = screen.getByLabelText(zh['chip.aria'])
+    expect(chip.getAttribute('data-stale')).toBeNull()
+    expect(chip.className).not.toContain('chipStale')
+    expect(screen.queryByText(/\d+s前/)).toBeNull()
+  })
+
+  it('stays in the normal face while samples keep arriving (fresh fixture)', async () => {
+    // The reversal's other half: four seconds of continuous arrivals must
+    // never trip the judgment, however long the run is.
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-01T12:00:00.000Z'))
+    vi.stubGlobal('fetch', vi.fn(async () => ({ status: 200, ok: true, json: async () => payload() })))
+    render(<SysmonChip t={makeTranslate()} />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    // Unrolled (not a loop): oxlint no-await-in-loop — each second its own
+    // act window so the arrival and the re-render settle between ticks.
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+    const chip = screen.getByLabelText(zh['chip.aria'])
+    expect(chip.getAttribute('data-stale')).toBeNull()
+    expect(chip.className).not.toContain('chipStale')
+    expect(screen.queryByText(/\d+s前/)).toBeNull()
+    expect(screen.getByText('61%')).toBeTruthy()
+  })
+
+  it('fails open before the first arrival: an unjudgeable age never invents a gray face', async () => {
+    // Fail-open (freshness-pill-1201): no arrival time means no judgment —
+    // the current display (the placeholders) is kept untouched.
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-01T12:00:00.000Z'))
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('host down') }))
+    render(<SysmonChip t={makeTranslate()} />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    const chip = screen.getByLabelText(zh['chip.aria'])
+    expect(chip.getAttribute('data-stale')).toBeNull()
+    expect(chip.className).not.toContain('chipStale')
+    expect(screen.queryByText(/\d+s前/)).toBeNull()
+    expect(screen.getAllByText('—')).toHaveLength(4)
   })
 })
 

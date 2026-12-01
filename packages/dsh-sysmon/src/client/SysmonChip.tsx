@@ -30,6 +30,15 @@
  * outranks the old die-with-the-chip cost); a transport failure keeps the
  * last snapshot and retries on the next tick; before the first response
  * every value reads `—`.
+ *
+ * Freshness (freshness-pill-1201): the browser records when the last sample
+ * ARRIVED (`lastAt`, client clock — never the host's `payload.at`), and a
+ * 1s ticker re-evaluates the age even while every fetch is failing, because
+ * a stalled host is itself the signal. Past {@link STALE_MS} the chip grays
+ * out and an age suffix (`5s前`) names the lag, so a frozen reading can
+ * never pose as live (2026-12-01 paging storm: Available read 280MB/1.7%
+ * while the panel still showed 「20% 可用」). Fail-open: no arrival time or
+ * an unreadable clock keeps the current display untouched.
  * @module dsh-sysmon/client/SysmonChip
  */
 
@@ -50,16 +59,29 @@ const POLL_MS = 1_000
 /** Request ceiling: a stalled host must not pile up chip fetches. */
 const FETCH_TIMEOUT_MS = 3_000
 
+/**
+ * Freshness threshold (freshness-pill-1201): no fresh sample for longer than
+ * this and the chip goes gray with an age suffix. The judgment is strictly
+ * CLIENT-side — age of the last arrival on this browser's clock — because a
+ * stalled host is itself the signal; trusting the host's own timestamp would
+ * let a frozen reading pose as live.
+ */
+const STALE_MS = 3_000
+
 /** The no-reading placeholder every metric falls back to. */
 const dash = '—'
 
 /** Full props of every sysmon seat occupant (chip copies and the clock). */
 export type SysmonChipProps = PropsLocale<'sysmon'>
 
+/** Zero-pad a clock field to two digits (module scope: oxlint consistent-function-scoping — both formatters share it verbatim). */
+function pad(value: number): string {
+  return String(value).padStart(2, '0')
+}
+
 /** Format a local `HH:MM:SS` clock string for the refresh stamp. */
 function formatClock(at: number): string {
   const date = new Date(at)
-  const pad = (value: number): string => String(value).padStart(2, '0')
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
@@ -73,7 +95,6 @@ function formatClock(at: number): string {
  */
 export function formatDayTime(at: number): string {
   const date = new Date(at)
-  const pad = (value: number): string => String(value).padStart(2, '0')
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
@@ -210,6 +231,12 @@ interface SysmonBodyProps extends SysmonChipProps {
 function SysmonBody({ t, seat, clock }: SysmonBodyProps) {
   const [payload, setPayload] = useState<SysmonPayload | null>(null)
   const [hostOff, setHostOff] = useState(false)
+  // Freshness (freshness-pill-1201): when the last sample ARRIVED (client
+  // clock) plus a once-per-second "now" so the age re-evaluates even while
+  // every fetch is failing — a stalled host produces no payload, so without
+  // the ticker nothing would ever re-render the gray face.
+  const [lastAt, setLastAt] = useState<number | null>(null)
+  const [now, setNow] = useState(() => Date.now())
 
   // Freeze the native title while hovered (2026-10-28 flicker fix): the
   // payload re-renders the chip every second, and rewriting `title` under the
@@ -244,18 +271,23 @@ function SysmonBody({ t, seat, clock }: SysmonBodyProps) {
         const doc = await response.json() as SysmonPayload
         if (!alive || mine !== seq) return
         setPayload(doc)
+        // Arrival time on THIS browser's clock — never payload.at (host): the
+        // freshness judgment must fail exactly when the host stops answering.
+        setLastAt(Date.now())
         setHostOff(false)
       } catch {
-        // Keep the last snapshot; the next tick retries.
+        // Keep the last snapshot; the next tick retries. lastAt stays put, so
+        // the age keeps growing and the chip grays out on its own.
       }
     }
-    void load()
-    const timer = window.setInterval(() => {
-      if (window.document.visibilityState === 'visible') void load()
-    }, POLL_MS)
-    const onVisibility = (): void => {
-      if (window.document.visibilityState === 'visible') void load()
+    const tick = (): void => {
+      if (window.document.visibilityState !== 'visible') return
+      setNow(Date.now())
+      void load()
     }
+    void load()
+    const timer = window.setInterval(tick, POLL_MS)
+    const onVisibility = (): void => { tick() }
     window.document.addEventListener('visibilitychange', onVisibility)
     return () => {
       alive = false
@@ -279,6 +311,14 @@ function SysmonBody({ t, seat, clock }: SysmonBodyProps) {
   const mem = latest?.mem
   const disk = latest?.diskBusy
   const net = payload?.net ?? null
+  // Freshness judgment (freshness-pill-1201), fail-open: only a PROVEN stale
+  // read (arrival time present, clock finite, age past STALE_MS) goes gray —
+  // no arrival time yet or an unreadable clock keeps the current display.
+  const ageMs = lastAt === null ? null : now - lastAt
+  const staleSec = ageMs !== null && Number.isFinite(ageMs) && ageMs > STALE_MS
+    ? Math.round(ageMs / 1_000)
+    : null
+  const stale = staleSec !== null
   // The net key is absent from data-warn by design: its red state left the
   // display with the failure count (2026-10-28 ruling). The host payload may
   // still carry net.warn — the chip just does not paint it.
@@ -288,10 +328,11 @@ function SysmonBody({ t, seat, clock }: SysmonBodyProps) {
 
   return (
     <span
-      className={seat === 'dock' ? `${css.chip} ${css.chipDock}` : css.chip}
+      className={`${css.chip}${seat === 'dock' ? ` ${css.chipDock}` : ''}${stale ? ` ${css.chipStale}` : ''}`}
       data-dsh-plugin="sysmon"
       data-dsh-part="chip"
       data-warn={warnAttr}
+      data-stale={stale ? 'true' : undefined}
       title={title}
       aria-label={t('chip.aria')}
       onMouseEnter={() => { hoveredRef.current = true }}
@@ -321,6 +362,16 @@ function SysmonBody({ t, seat, clock }: SysmonBodyProps) {
             count (2026-10-28 ruling); only the probe round trip renders. */}
         <span className={css.v}>{net === null ? dash : formatNetValue(net)}</span>
       </span>
+      {/* Freshness suffix (freshness-pill-1201): names the lag only when the
+          face is already gray — the number is the proof, the gray is the
+          verdict. Absent while fresh, so a healthy chip renders byte-identical
+          to before. */}
+      {stale ? (
+        <>
+          <span className={css.sep} aria-hidden="true" />
+          <span className={css.staleAge}>{t('chip.staleAge').replace('{n}', String(staleSec))}</span>
+        </>
+      ) : null}
       {clock ? (
         <>
           <span className={css.sep} aria-hidden="true" />
