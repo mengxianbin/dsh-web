@@ -928,3 +928,62 @@ describe('usage/overview settings sweep cache (#1123)', () => {
   })
 })
 
+describe('describe-sweep fingerprint on a cordis proxy ctx (#usage-profile-cache-1201)', () => {
+  /** A cordis proxy refuses a property read it never injected — it throws, it is not undefined. */
+  const throwingRoot = (): PropertyDescriptor => ({
+    configurable: true,
+    get() {
+      throw new Error('cannot get property "root" without inject')
+    },
+  })
+
+  it('a ctx whose `root` read throws still fingerprints the Loader, so two overviews sweep once', () => {
+    // Given the production ctx shape: `root` refuses the read, `loader` is a property
+    const settings = { describe: vi.fn(() => [sweepPiAiRow()]) }
+    const { loader } = makeSweepLoader()
+    const { ctx } = makeCtx({ llm: LLM_DEEPSEEK, settings }, { loader })
+    Object.defineProperty(ctx, 'root', throwingRoot())
+    const service = new UsageService(ctx, OPTIONS)
+
+    // When the overview is assembled twice with no config change between
+    const first = service.overview()
+    const second = service.overview()
+
+    // Then the refused `root` rung costs neither the token nor the cache:
+    // one sweep for both assemblies, and both still serve the profile rows
+    expect(settings.describe).toHaveBeenCalledTimes(1)
+    expect(first.providers.find((p) => p.provider === 'deepseek')?.balanceSupported).toBe(true)
+    expect(second.providers.find((p) => p.provider === 'deepseek')?.balanceSupported).toBe(true)
+  })
+
+  it('a ctx with only get("loader") fingerprints the Loader through the last rung', () => {
+    // Given no `root` and no `loader` property, but a resolvable service
+    const settings = { describe: vi.fn(() => [sweepPiAiRow()]) }
+    const { loader } = makeSweepLoader()
+    const { ctx } = makeCtx({ llm: LLM_DEEPSEEK, settings, loader })
+    Object.defineProperty(ctx, 'root', throwingRoot())
+    const service = new UsageService(ctx, OPTIONS)
+
+    service.overview()
+    service.overview()
+
+    // Then the cache still keys on the Loader the service resolves
+    expect(settings.describe).toHaveBeenCalledTimes(1)
+  })
+
+  it('a throwing `root` with no Loader face stays fail-open to the uncached sweep', () => {
+    // Given the production ctx shape and no Loader the fingerprint can read
+    const settings = { describe: vi.fn(() => [sweepPiAiRow()]) }
+    const { ctx } = makeCtx({ llm: LLM_DEEPSEEK, settings })
+    Object.defineProperty(ctx, 'root', throwingRoot())
+    const service = new UsageService(ctx, OPTIONS)
+
+    service.overview()
+    service.overview()
+
+    // Then every route read sweeps as it did before the cache — a version this
+    // function cannot compute never changes what the caller sees
+    expect(settings.describe).toHaveBeenCalledTimes(4)
+  })
+})
+

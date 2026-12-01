@@ -190,6 +190,44 @@ interface LoaderEntryView {
   fiber?: { uid?: number | null; state?: number; config?: unknown; effectiveConfig?: unknown }
 }
 
+/** The Loader face the version token reads: entry rows in profile order. */
+interface LoaderFace {
+  entries(): Iterable<LoaderEntryView>
+}
+
+/**
+ * The Loader this context can read, one rung at a time: the root context's,
+ * then the local property, then `get('loader')`.
+ *
+ * Every rung is read on its own because a cordis proxy context **throws** on a
+ * property it never injected — `cannot get property "root" without inject` —
+ * and `?.` does not help: the throw happens while reading the property, not
+ * on a null base. One refused rung used to cost the whole token: the catch
+ * below returned `undefined`, the sweep cache never got a key, and every route
+ * read swept `settings.describe()` → `configEditor.configuration()` →
+ * `loadProfileDirectory()` off disk again (现场读数 2026-12-01：运行中宿主断点
+ * 取值 12/12 `describeVersion` → `undefined`、4/4 抛 `cannot get property
+ * "root" without inject`；改用 `ctx.loader` 后 8/8 算出同一 token `f8576a4c`)。
+ * @param ctx - host context exposing the Loader.
+ * @returns the Loader face, or undefined when no rung yields one with `entries()`.
+ */
+function loaderFace(ctx: Context): LoaderFace | undefined {
+  const rung = (pick: () => unknown): LoaderFace | undefined => {
+    try {
+      const face = pick()
+      if (face !== undefined && face !== null && typeof (face as { entries?: unknown }).entries === 'function') {
+        return face as LoaderFace
+      }
+      return undefined
+    } catch {
+      return undefined
+    }
+  }
+  return rung(() => (ctx as unknown as { root?: { loader?: unknown } }).root?.loader)
+    ?? rung(() => (ctx as unknown as { loader?: unknown }).loader)
+    ?? rung(() => service<LoaderFace>(ctx, 'loader'))
+}
+
 /**
  * A cheap token for the config state a `describe()` sweep projects its
  * `ns`/`value` rows from: the Loader entry set in order, each entry's id,
@@ -207,12 +245,8 @@ interface LoaderEntryView {
  */
 function describeVersion(ctx: Context): string | undefined {
   try {
-    const loader = (ctx as unknown as {
-      root?: { loader?: { entries(): Iterable<LoaderEntryView> } }
-      loader?: { entries(): Iterable<LoaderEntryView> }
-    }).root?.loader
-      ?? (ctx as unknown as { loader?: { entries(): Iterable<LoaderEntryView> } }).loader
-    if (loader === undefined || typeof loader.entries !== 'function') return undefined
+    const loader = loaderFace(ctx)
+    if (loader === undefined) return undefined
     const parts: string[] = []
     for (const entry of loader.entries()) {
       const fiber = entry.fiber
