@@ -12,8 +12,9 @@ DSH Web 影子先行的会话自动复活插件：监听每个 `turn/end` 错误
 logger exporter tap 捕获）。排除类停轮——人为中止、会话 resume/fork 标记、
 目标 block/complete——一律不自动续，只写一行 `stop-parked` 留证。激活时插件
 还会跑一次 boot sweep（2026-11-08 裁定，设计 §4.2）：主动扫描孤儿轮——存储
-日志尾部 `turn/start` 未闭合的会话，外加已由 error 轮收口的会话（设计 §4.2
-规则二，经 raw 日志确认）——判定「中断归因 = 重启」（只有进程死亡会留下未闭合 turn），逐个确认后走同一条错峰 nudge 叫醒，且零额度。v2 门推迟的复活
+日志尾部 `turn/start` 未闭合的会话，外加已由 error 轮收口（设计 §4.2 规则二）
+或由崩溃 `interrupted` closer 收口的会话（restart-killed 腿，
+restart-killed-no-revive-1130，两者均经 raw 日志确认）——判定「中断归因 = 重启」（只有进程死亡会留下未闭合 turn），逐个确认后走同一条错峰 nudge 叫醒，且零额度。v2 门推迟的复活
 决策写入独立 change-only 账本、下次激活幂等重放，宿主重启不再吞掉它（规则
 一）。每次检测与每次判定都是一行结构化 JSON 日志。默认 `shadow` 模式完全不碰会话；
 `mode: 'live'` 才会经宿主会话控制器排队一句继续 nudge。仅宿主侧——本包不声明
@@ -54,9 +55,12 @@ logger exporter tap 捕获）。排除类停轮——人为中止、会话 resum
   `<dsh-home>/session-revive-pending.json`（有界、原子），激活时幂等重放——
   不新增 decision 计数、不碰额度；读取 fail-closed（账本损坏 → 跳过全部
   重放并落一行响亮 `pending-replay-skipped`，宁漏不误复活）。sweep 预筛
-  同时纳入 `lastTurnOutcome` 投影为 `error` 的已收口行（规则二）：raw
-  日志必须读到末轮 `turn/end` 为 error 且 policy 仍判可复活才放行 decide，
-  closed 非 error 轮绝不入扫。两者都走既有零额 sweep 通道——四闸不变。
+  同时纳入 `lastTurnOutcome` 投影为 `error`（规则二）或 `interrupted`
+  （restart-killed 腿，restart-killed-no-revive-1130）的已收口行：raw
+  日志必须读到末轮 `turn/end` 为 error 且 policy 仍判可复活，或为崩溃
+  `interrupted` closer（loop 从不 live 发射——人为停止落 `aborted`、绝不
+  入扫），才放行 decide；其余 closed 轮一律不入扫。各面都走既有零额 sweep
+  通道——四闸不变。
 - 同因波开启期间（15 分钟内同码错误达到 2 次）挂起会话，5 分钟静默后释放，
   逐个错峰复活、各自扣自己罐的额度。
 - 提供 `GET /api/session-revive/status`（仅回环）：方式、计数、挂起/停用/
