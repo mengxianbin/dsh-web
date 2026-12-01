@@ -140,3 +140,21 @@
     display: none;
   }
 }
+
+/* Stale face (freshness-pill-1201): the last sample is older than 3s, so the
+   read-outs gray down to the caption level — a frozen reading must look
+   frozen (2026-12-01 storm: Available measured 280MB/1.7% while the panel
+   showed 「20% 可用」). Appended last so equal-specificity ties against
+   .chipDock .v / .chipDock .vWarn resolve here; the age suffix keeps the
+   secondary level — it is the new information, not the stale number. */
+.chipStale .k,
+.chipStale .v,
+.chipStale .vWarn {
+  color: var(--dsw-alias-label-caption);
+}
+
+.staleAge {
+  color: var(--dsw-alias-label-secondary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
