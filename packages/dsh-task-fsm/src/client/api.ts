@@ -22,6 +22,14 @@
  * refusal must be loud — a `console.warn` on every failure path plus the
  * error text returned for the card's alert line. Quiet absence is for
  * lookups; it never extends to a human's click that did not happen.
+ *
+ * Write-face truthfulness (fsm-action-falsefail-1201): an outcome the client
+ * never observed — the request threw, or a 2xx body was lost mid-read — is
+ * NOT a server refusal. Such a failure is classified by root cause (never a
+ * bare status code) and verified with one read-back of
+ * `GET /api/task-fsm/state`: a write that landed reports success, a write
+ * that did not reports the cause, and an unreadable read-back stays
+ * conservative (`失败（原因未知，可能已生效）`).
  * @module @linxin666/dsh-task-fsm/client/api
  */
 
@@ -207,12 +215,145 @@ export function refreshFsmViewOutcome(sessionId: string): Promise<FsmRefreshOutc
 
 /** Verdict of one human write action (wake / freeze-control): loud by contract. */
 export interface FsmActionResult {
-  /** True only on a 2xx answer whose body said `ok: true`. */
+  /** True on a 2xx answer whose body said `ok: true`, or when the read-back proved the write landed after an unobservable failure. */
   readonly ok: boolean
   /** HTTP status when the server answered; absent on network failure. */
   readonly status?: number
   /** Server's `error` (or `detail`) text — surfaced verbatim in the card. */
   readonly error?: string
+  /** Root cause behind an unobservable outcome (`TimeoutError: …` / `SyntaxError: …`), kept structural so a caller can tell a lost response apart from the server's own refusal. */
+  readonly cause?: string
+}
+
+/**
+ * Write-face budget: one shot, no retry. The incident request took 4880ms on
+ * the server under same-screen concurrency of 3.5–6.9s, so the former 5s
+ * budget left ~120ms for transit + gunzip + JSON — the body read then timed
+ * out and the lost body was misreported as a bare `HTTP 200`
+ * (fsm-action-falsefail-1201). Retry stays out on purpose: backoff retry is
+ * the read face's policy (#fsm-tri-fetch-retry-1130) and re-sending a POST
+ * risks double writes — the write face buys headroom with budget and
+ * verifies the result by reading state back instead.
+ */
+const ACTION_TIMEOUT_MS = 10_000
+
+/** Read-back budget after an unobservable outcome: one GET, no retry (the read face owns cadence/retry — #fsm-tri-fetch-retry-1130). */
+const READBACK_TIMEOUT_MS = 5_000
+
+/** Minimal record shape the read-back predicate judges (GET /api/task-fsm/state). */
+interface ActionReadbackRecord {
+  readonly freezeControl?: string
+  readonly session?: { readonly mode?: string }
+}
+
+/** Where an unobservable failure stands after the read-back check. */
+type ReadbackVerdict = 'landed' | 'absent' | 'unknown'
+
+/** Read-back seam: locate the record by taskRef and judge the write's effect. */
+interface ActionReadback {
+  readonly taskRef: string
+  readonly verify: (record: ActionReadbackRecord) => boolean
+}
+
+/** Duck-typed error view — `DOMException` is not reliably `instanceof Error` across engines. */
+interface ErrorLike {
+  readonly name: string
+  readonly message: string
+}
+
+function asErrorLike(cause: unknown): ErrorLike | undefined {
+  if (typeof cause === 'object' && cause !== null) {
+    const candidate = cause as { name?: unknown; message?: unknown }
+    if (typeof candidate.name === 'string' && typeof candidate.message === 'string') {
+      return { name: candidate.name, message: candidate.message }
+    }
+  }
+  return undefined
+}
+
+/** Root-cause phrase for a request that never produced a response. */
+function requestCause(cause: unknown): string {
+  const error = asErrorLike(cause)
+  if (error === undefined) return `网络错误（${String(cause)}）`
+  if (error.name === 'TimeoutError') return '请求超时中止'
+  if (error.name === 'AbortError') return '请求中止'
+  return `网络错误（${error.message}）`
+}
+
+/** Root-cause phrase for a body read that failed after the headers landed. */
+function bodyCause(cause: unknown): string {
+  const error = asErrorLike(cause)
+  if (error === undefined) return `响应读取失败（${String(cause)}）`
+  if (error.name === 'TimeoutError') return '响应读取超时中止'
+  if (error.name === 'AbortError') return '响应读取中止'
+  if (error.name === 'SyntaxError') return '响应体解析失败'
+  return `响应读取失败（${error.message}）`
+}
+
+function describeCause(cause: unknown): string {
+  const error = asErrorLike(cause)
+  return error === undefined ? String(cause) : `${error.name}: ${error.message}`
+}
+
+/**
+ * One read-back GET: did the write land despite the lost answer?
+ * Fail-open to `unknown` (never claims "landed" from an unreadable read).
+ * @param readback - the record locator plus its effect predicate.
+ * @returns `landed` (effect visible) / `absent` (record read, effect not visible) / `unknown` (read failed).
+ */
+async function verifyReadback(readback: ActionReadback): Promise<ReadbackVerdict> {
+  try {
+    const response = await fetch('/api/task-fsm/state', {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(READBACK_TIMEOUT_MS),
+    })
+    if (!response.ok) return 'unknown'
+    const body = await response.json() as { ok?: boolean; file?: { tasks?: Record<string, ActionReadbackRecord> } }
+    const tasks = body.ok === true && body.file !== undefined ? body.file.tasks : undefined
+    if (tasks === undefined || typeof tasks !== 'object') return 'unknown'
+    const record = tasks[readback.taskRef]
+    if (record === undefined || typeof record !== 'object') return 'absent'
+    return readback.verify(record) ? 'landed' : 'absent'
+  } catch {
+    return 'unknown'
+  }
+}
+
+/**
+ * Report an outcome we never observed (the request threw, or a 2xx body was
+ * lost mid-read): the server may have applied the write anyway, so a supplied
+ * read-back decides the verdict — `landed` reports success (the caller's
+ * refresh runs as on any success), `absent` reports the classified cause as
+ * 回读未见生效, and `unknown` stays conservative (`失败（原因未知，可能已生效）`).
+ * Without a read-back the cause is reported verbatim with a may-have-landed
+ * hint. Never a bare status code.
+ * @param label - log prefix (`wake` / `freeze-control` / `transition`).
+ * @param reason - classified root-cause phrase.
+ * @param cause - the raw error, carried into `cause` when present.
+ * @param readback - optional read-back seam (absent for non-E7 transitions).
+ * @param status - the observed HTTP status, when one landed.
+ * @returns the structured verdict.
+ */
+async function unobservable(
+  label: string,
+  reason: string,
+  cause: unknown,
+  readback: ActionReadback | undefined,
+  status?: number,
+): Promise<FsmActionResult> {
+  const root = cause !== undefined ? { cause: describeCause(cause) } : {}
+  const code = status !== undefined ? { status } : {}
+  const fail = (error: string): FsmActionResult => {
+    console.warn(`[task-fsm] ${label} FAILED: ${error}`)
+    return { ok: false, ...code, error, ...root }
+  }
+  if (readback !== undefined) {
+    const verdict = await verifyReadback(readback)
+    if (verdict === 'landed') return { ok: true, ...code }
+    if (verdict === 'absent') return fail(`${reason}；回读 state 未见生效`)
+    return fail(`失败（原因未知，可能已生效）：${reason}`)
+  }
+  return fail(`${reason}；结果未观测到（可能已生效，请刷新核对）`)
 }
 
 /**
@@ -220,32 +361,65 @@ export interface FsmActionResult {
  * 分期2: 失败必须响亮): a `console.warn` plus the server's own text returned
  * to the caller, which renders it in the frozen card's alert line. Nothing
  * here ever resolves to quiet absence.
+ *
+ * Verdict classes (fsm-action-falsefail-1201): a readable server refusal is
+ * observed and trusted verbatim (zero read-back); everything whose outcome
+ * the client never observed — request throw, lost/invalid body, a 2xx
+ * without the `ok` flag — goes through {@link unobservable} with a
+ * root-cause phrase, so a 200 whose body was never read can no longer be
+ * shown as a failure called `HTTP 200`.
  * @param path - `/api/task-fsm/wake` or `/api/task-fsm/freeze-control`.
  * @param body - JSON body for the route.
  * @param label - log prefix (`wake` / `freeze-control`).
+ * @param readback - optional read-back seam for unobservable outcomes.
  * @returns the structured verdict.
  */
-async function postFsmAction(path: string, body: unknown, label: string): Promise<FsmActionResult> {
+async function postFsmAction(
+  path: string,
+  body: unknown,
+  label: string,
+  readback?: ActionReadback,
+): Promise<FsmActionResult> {
+  let response: Response
   try {
-    const response = await fetch(path, {
+    response = await fetch(path, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(5_000),
+      signal: AbortSignal.timeout(ACTION_TIMEOUT_MS),
     })
-    const payload = await response.json().catch(() => undefined) as { ok?: boolean; error?: string; detail?: string } | undefined
-    if (!response.ok || payload?.ok !== true) {
-      const error = payload?.detail ?? payload?.error ?? `HTTP ${response.status}`
-      console.warn(`[task-fsm] ${label} REFUSED status=${response.status}: ${error}`)
-      return { ok: false, status: response.status, error }
-    }
-    return { ok: true, status: response.status }
   } catch (cause) {
-    // Network failure / timeout / non-JSON body: still loud, never silent.
-    const error = cause instanceof Error ? cause.message : String(cause)
-    console.warn(`[task-fsm] ${label} FAILED: ${error}`)
-    return { ok: false, error }
+    // Never saw the response: the write may still have landed — verify it.
+    return unobservable(label, requestCause(cause), cause, readback)
   }
+
+  let payload: { ok?: boolean; error?: string; detail?: string } | undefined
+  try {
+    payload = await response.json() as { ok?: boolean; error?: string; detail?: string } | undefined
+  } catch (cause) {
+    // Headers landed, body lost (timeout mid-read / stream break / non-JSON):
+    // an observed status with an unobserved verdict — the incident's shape.
+    const reason = response.ok
+      ? `${bodyCause(cause)}：服务端已应答但响应体未读到`
+      : `${bodyCause(cause)}：HTTP ${response.status} 响应体未读到`
+    return unobservable(label, reason, cause, readback, response.status)
+  }
+
+  if (response.ok && payload?.ok === true) return { ok: true, status: response.status }
+  const text = payload?.detail ?? payload?.error
+  if (text !== undefined && text !== '') {
+    // The server's own refusal, read in full: observed, trusted, zero read-back.
+    console.warn(`[task-fsm] ${label} REFUSED status=${response.status}: ${text}`)
+    return { ok: false, status: response.status, error: text }
+  }
+  if (response.ok) {
+    // 2xx without the `ok` flag (a middlebox page, a proxy error): our
+    // answer never arrived — verify like a lost body, never blame the 200.
+    return unobservable(label, '响应体异常：应答未带 ok 标记', undefined, readback, response.status)
+  }
+  // Non-2xx with no server text: the status IS the failure reason.
+  console.warn(`[task-fsm] ${label} REFUSED status=${response.status}: HTTP ${response.status}`)
+  return { ok: false, status: response.status, error: `HTTP ${response.status}` }
 }
 
 /**
@@ -253,12 +427,17 @@ async function postFsmAction(path: string, body: unknown, label: string): Promis
  * session through the wake route — the state transition itself (E6 for
  * `prereq-terminal`, E4 for `quota-free`; the host 409s a trigger that does
  * not fit the record's state, and that refusal comes back loud here).
+ * fsm-action-falsefail-1201: an unobservable POST outcome is verified by one
+ * state read-back (`session.mode === 'active'` = the wake landed → success).
  * @param taskRef - the record to wake.
  * @param trigger - which of the two §3.3 wake triggers to fire.
  * @returns the action verdict (ok / loud error).
  */
 export function wakeFsmSession(taskRef: string, trigger: 'prereq-terminal' | 'quota-free'): Promise<FsmActionResult> {
-  return postFsmAction('/api/task-fsm/wake', { taskRef, trigger }, 'wake')
+  return postFsmAction('/api/task-fsm/wake', { taskRef, trigger }, 'wake', {
+    taskRef,
+    verify: (record) => record.session?.mode === 'active',
+  })
 }
 
 /**
@@ -268,6 +447,8 @@ export function wakeFsmSession(taskRef: string, trigger: 'prereq-terminal' | 'qu
  * Idempotent by contract; only 404 fails, and it fails loud.
  * 分期④ 审计留痕 (2026-11-30): body 带 `actor` = 调用面（who），服务端据此落
  * `controlAudit` {who/when/from→to}；缺省值 = 行尾三态下拉这一面。
+ * fsm-action-falsefail-1201: an unobservable POST outcome is verified by one
+ * state read-back (`freezeControl === control` = the write landed → success).
  * @param taskRef - the record whose gate to set.
  * @param control - the §6.4 three-state control value.
  * @param actor - the calling face recorded in the audit trail (default row menu).
@@ -278,7 +459,10 @@ export function setFreezeControl(
   control: 'auto' | 'human-freeze' | 'human-thaw',
   actor = 'row-menu',
 ): Promise<FsmActionResult> {
-  return postFsmAction('/api/task-fsm/freeze-control', { taskRef, control, actor }, 'freeze-control')
+  return postFsmAction('/api/task-fsm/freeze-control', { taskRef, control, actor }, 'freeze-control', {
+    taskRef,
+    verify: (record) => record.freezeControl === control,
+  })
 }
 
 /**
@@ -288,6 +472,11 @@ export function setFreezeControl(
  * (the freeze 本体, active state only; the table refuses other states with a
  * 409 that comes back loud here). The host refuses E7 while the master
  * switch is off (403, same gate as wake/freeze-control).
+ *
+ * fsm-action-falsefail-1201: the human-freeze leg (E7) gets the same
+ * read-back verification as wake/freeze-control (`session.mode === 'frozen'`);
+ * other events carry no predicate and report an unobservable outcome as a
+ * classified cause with a may-have-landed hint.
  * @param taskRef - the record to transition.
  * @param event - the event id (E7 for the human freeze).
  * @param payload - optional transition payload (`reason` lands in session.reason).
@@ -302,5 +491,6 @@ export function transitionFsmSession(
     '/api/task-fsm/transition',
     { taskRef, event, ...(payload !== undefined ? { payload } : {}) },
     'transition',
+    event === 'E7' ? { taskRef, verify: (record) => record.session?.mode === 'frozen' } : undefined,
   )
 }
