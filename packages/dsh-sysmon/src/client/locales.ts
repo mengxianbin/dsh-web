@@ -20,6 +20,7 @@ export const zh = {
   'chip.netIdle': '网络 暂无读数',
   'chip.netPath': '测量口径：到 {target} 的 ICMP 往返（ping）——纯网络层时延，不含 DNS/TCP/TLS 握手与代理开销',
   'chip.stamp': '数据刷新于 {t}',
+  'chip.staleAge': '{n}s前',
 }
 
 /** The sysmon namespace key union. */
@@ -40,4 +41,5 @@ export const en: Record<SysmonKey, string> = {
   'chip.netIdle': 'Net no reading yet',
   'chip.netPath': 'Measurement: ICMP echo round trip to {target} (ping) — network-layer latency only, no DNS/TCP/TLS handshake or proxy overhead',
   'chip.stamp': 'Refreshed at {t}',
+  'chip.staleAge': '{n}s ago',
 }

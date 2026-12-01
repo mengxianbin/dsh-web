@@ -19,4 +19,5 @@ export const ru: Record<string, string> = {
   'chip.netIdle': 'Сеть: показаний пока нет',
   'chip.netPath': 'Измерение: ICMP-круговой замер до {target} (ping) — только сетевой уровень, без DNS/TCP/TLS-рукопожатия и накладных расходов прокси',
   'chip.stamp': 'Обновлено в {t}',
+  'chip.staleAge': '{n} с назад',
 }
