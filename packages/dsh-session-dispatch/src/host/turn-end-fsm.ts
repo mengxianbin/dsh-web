@@ -23,7 +23,8 @@
  * Failure shape is fail-open and loud: every step is guarded, a failure
  * warns with the session id + taskRef + cause and returns. Nothing here can
  * deny, block or stall a turn — the Host's own event loop must never wait on
- * the FSM (the loopback calls carry a 5s budget each).
+ * the FSM (the state read is a local file read since fsm-state-readfail-1201;
+ * the create/E1 loopback calls still carry a 5s budget each).
  *
  * Teardown is idempotent: `stop()` disposes the listener and parks every
  * in-flight entry behind the stopped guard; a second `stop()` is a no-op.
@@ -152,9 +153,9 @@ export function createTurnEndFsmSync(ctx: Context, options: TurnEndFsmOptions): 
     if (origin === '') return { kind: 'unreadable', detail: 'origin unavailable (listener not bound yet)' }
 
     const state = await options.fsm.get(origin, 'state')
-    if (state.status !== 200) return { kind: 'unreadable', detail: `GET state ${detailOf(state)}` }
+    if (state.status !== 200) return { kind: 'unreadable', detail: `state read ${detailOf(state)}` }
     const file = (state.json as FsmStateBody).file
-    if (file === undefined || typeof file !== 'object') {
+    if (file === undefined || file === null || typeof file !== 'object') {
       return { kind: 'unreadable', detail: 'GET state body carries no file' }
     }
     if (stopped) return { kind: 'exempt', reason: 'sync stopped' }

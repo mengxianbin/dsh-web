@@ -247,7 +247,9 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
     expect(again.body).toMatchObject({ ok: false, taskRef: TASK_REF, sessionId: firstId })
     expect(String(again.body.error)).toContain('taskRef already has a live session')
     expect(fsmHits('POST /api/task-fsm/create')).toBe(0)
-    expect(fsmHits('GET /api/task-fsm/state')).toBe(1) // 闸① state read only
+    // 闸① state 读自 fsm-state-readfail-1201 起改读本地机器权威文件 → HTTP 面零 state GET
+    // （读到的内容仍以 store 落账为准，409 的 sessionId 断言即其新鲜度证据）。
+    expect(fsmHits('GET /api/task-fsm/state')).toBe(0)
     expect(counters.created).toBe(beforeCreated)
     expect(store.load().tasks[TASK_REF]?.session?.id).toBe(firstId) // 记录零改
   })
@@ -266,7 +268,9 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
     // 分流 → 会话建出后经 session/attach 补挂（e1-burn-fix-1127 §2-③a 回补）
     expect(again.status).toBe(200)
     expect(fsmHits('POST /api/task-fsm/create')).toBe(1) // 409 幂等分流
-    expect(fsmHits('GET /api/task-fsm/state')).toBe(2) // 闸①读 + 分流读
+    // 闸①读 + 分流读都改走本地文件（fsm-state-readfail-1201）→ HTTP 面零 state GET；
+    // 两次读的新鲜度由下方 attach 回补断言承载（分流必须读到「active 空洞」才会走 B 案）。
+    expect(fsmHits('GET /api/task-fsm/state')).toBe(0)
     expect(fsmHits('POST /api/task-fsm/transition')).toBe(beforeTransition) // E1 跳过
     expect(fsmHits('POST /api/task-fsm/session/attach')).toBe(1) // B 案兜底挂载
     expect(store.load().tasks[TASK_REF]?.session?.id).toBe(again.body.sessionId) // 回补：id 落账
