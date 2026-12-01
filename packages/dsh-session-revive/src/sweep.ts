@@ -42,10 +42,21 @@
  * confirm still owns the verdict: the tail's last `turn/end` must be an
  * `error` AND the failure must still classify as revivable (the policy's one
  * effective classification, bound as `reviveClass`) before `decide` may run.
- * A closed non-error turn (completed/aborted/blocked/interrupted), a missing
- * outcome projection or an unbound classifier stays `confirmedClosed` —
- * 宁漏不误复活. The expansion rides the existing zero-quota `decide` channel;
- * no parameter moves (参数零改).
+ *
+ * The restart-killed leg (restart-killed-no-revive-1130) widens the same
+ * screen + confirm by ONE closer: `kind: 'interrupted'`. That marker is the
+ * crash closer `interruptedTurnClosers` commits over a turn the process left
+ * open (design §4.2 条3), and the loop never emits it live — a human stop
+ * lands as `aborted` — so a closed + `interrupted` tail is structurally a
+ * machine-death orphan that a graceful restart already closed on disk, while
+ * a human-interrupted session stays `aborted` and stays closed. The confirm
+ * admits the `interrupted` tail to the SAME zero-quota `decide` face as an
+ * open orphan (breaker / wall / watermark / stagger unchanged, then the
+ * frozen / ask-card / cooldown v2 gates downstream — no gate is exempted).
+ * Every other closed turn (completed/aborted/blocked/max-tokens/forked), a
+ * missing outcome projection or an unbound error classifier stays
+ * `confirmedClosed` — 宁漏不误复活. The expansion rides the existing
+ * channel; no parameter moves (参数零改).
  *
  * Every failure lands as a loud `boot-sweep-failed` line and stops that
  * path (fail closed — an unconfirmed session is never nudged).
@@ -129,11 +140,12 @@ interface TurnBoundaryValue {
  * @param row - summary row from `sessionController.list`.
  * @returns `live` when a live Agent owns the row (running or attached — not
  *   an orphan), `candidate` when the checkpoint says a turn is open OR its
- *   `lastTurnOutcome` projection reads `error` (design §4.2 rule two: an
- *   error-closed session re-enters the scan face; the raw confirm still owns
- *   the verdict), `closed` when the checkpoint proves a non-error turn ended
- *   or no outcome projection exists (宁漏: no signal, no sweep), `unknown`
- *   when no usable checkpoint exists (the raw read decides).
+ *   `lastTurnOutcome` projection reads `error` (design §4.2 rule two) OR
+ *   `interrupted` (restart-killed leg: the crash closer a graceful restart
+ *   already committed — the raw confirm still owns the verdict), `closed`
+ *   when the checkpoint proves another non-error turn ended or no outcome
+ *   projection exists (宁漏: no signal, no sweep), `unknown` when no usable
+ *   checkpoint exists (the raw read decides).
  */
 export function classifySweepRow(row: SweepRow): SweepClass {
   if (row.running || row.agentAvailable) return 'live'
@@ -142,11 +154,12 @@ export function classifySweepRow(row: SweepRow): SweepClass {
   const open = boundary?.openTurnStartSeq
   if (typeof open === 'number') return 'candidate'
   if (open === null) {
-    // Rule two screen: only an `error` outcome re-opens a closed row; every
-    // other closer (completed/aborted/blocked/interrupted/max-tokens) and a
-    // missing projection keep it closed.
+    // Screen: an `error` outcome (rule two) or the crash `interrupted`
+    // closer (restart-killed leg) re-opens a closed row; every other closer
+    // (completed/aborted/blocked/max-tokens/forked — a human stop lands as
+    // `aborted`) and a missing projection keep it closed.
     const outcome = values?.lastTurnOutcome as { kind?: string } | null | undefined
-    if (outcome?.kind === 'error') return 'candidate'
+    if (outcome?.kind === 'error' || outcome?.kind === 'interrupted') return 'candidate'
     return 'closed'
   }
   return 'unknown'
@@ -176,6 +189,17 @@ export interface SweepScan {
    * face, whatever the checkpoint screen projected.
    */
   lastError?: { readonly code: string; readonly message: string }
+  /**
+   * Set (exactly `true`) when the log's LAST `turn/end` carried the crash
+   * `interrupted` closer — the restart-killed leg's raw confirm. The marker
+   * is committed only over a turn the process left open (design §4.2 条3,
+   * `interruptedTurnClosers` at resume), and the loop never emits it live —
+   * a human stop lands as `aborted` — so a tail carrying it is structurally
+   * a machine-death orphan however graceful the restart that closed it.
+   * Absent for every other closer (including a later one overwriting an
+   * interrupted one: the LAST turn/end always wins) and for an open tail.
+   */
+  interruptedTail?: true
 }
 
 /**
@@ -185,8 +209,10 @@ export interface SweepScan {
  *   session already resumed after an interruption).
  * @returns whether the log ends inside a turn, the last observed context
  *   size for the 1M watermark gate, the route the log proves (see
- *   {@link SweepScan.route}), and the tail's error identity when the last
- *   `turn/end` was an `error` (see {@link SweepScan.lastError}).
+ *   {@link SweepScan.route}), the tail's error identity when the last
+ *   `turn/end` was an `error` (see {@link SweepScan.lastError}), and whether
+ *   the tail closer was the crash `interrupted` marker (see
+ *   {@link SweepScan.interruptedTail}).
  */
 export function scanOpenTurn(events: readonly SessionEvent[]): SweepScan {
   let open = false
@@ -194,6 +220,7 @@ export function scanOpenTurn(events: readonly SessionEvent[]): SweepScan {
   let pending: { provider: string; model?: string } | undefined
   let lastUsed: { provider: string; model?: string } | undefined
   let lastError: { code: string; message: string } | undefined
+  let interruptedTail = false
   for (const event of events) {
     if (event.type === 'turn/start') open = true
     else if (event.type === 'turn/end') {
@@ -201,12 +228,14 @@ export function scanOpenTurn(events: readonly SessionEvent[]): SweepScan {
       // Structural read (the wire type promises a reason; fixtures may omit
       // it): only an explicit error closer stamps the tail identity rule
       // two's closed-error confirm reads — any other closer clears it, so
-      // the LAST turn/end always wins.
+      // the LAST turn/end always wins. The restart-killed flag follows the
+      // same last-wins rule: a later non-interrupted closer clears it.
       const reason = (event.data as { reason?: { kind?: string; error?: { code: string; message: string } } }).reason
       lastError =
         reason?.kind === 'error' && reason.error !== undefined
           ? { code: reason.error.code, message: reason.error.message }
           : undefined
+      interruptedTail = reason?.kind === 'interrupted'
     } else if (event.type === 'assistant/message') {
       const usage = event.data.usage
       if (usage !== undefined) contextTokens = usage.inputTokens + (usage.cacheReadTokens ?? 0)
@@ -230,6 +259,7 @@ export function scanOpenTurn(events: readonly SessionEvent[]): SweepScan {
     ...(contextTokens === undefined ? {} : { contextTokens }),
     ...(route === undefined ? {} : { route }),
     ...(lastError === undefined ? {} : { lastError }),
+    ...(interruptedTail ? { interruptedTail: true as const } : {}),
   }
 }
 
@@ -387,15 +417,22 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
           continue
         }
         if (!scan.open) {
-          // Design §4.2 rule two: a closed tail re-enters the decide face
-          // only when its last `turn/end` was an `error` the policy still
-          // classifies as revivable (raw log beats the projection screen);
-          // any other closer — and any wall/other-class or evicted code, or
-          // an unbound classifier — stays confirmed-closed (宁漏不误复活).
+          // Design §4.2 rule two + the restart-killed leg
+          // (restart-killed-no-revive-1130): a closed tail re-enters the
+          // decide face when its last `turn/end` was an `error` the policy
+          // still classifies as revivable (raw log beats the projection
+          // screen), OR when that closer is the crash `interrupted` marker —
+          // machine death closed on disk (the loop never emits it live, so a
+          // human stop `aborted` never lands here). Any other closer — and
+          // any wall/other-class or evicted code, or an unbound classifier —
+          // stays confirmed-closed (宁漏不误复活). The admitted tail rides
+          // the SAME zero-quota decide chain: breaker/wall/watermark/stagger
+          // in `onBootSweep`, then the frozen/ask-card/cooldown v2 gates —
+          // no gate is exempted.
           const tail = scan.lastError
-          const revivable =
+          const errorRevivable =
             tail !== undefined && deps.reviveClass !== undefined && deps.reviveClass(tail.code, tail.message)
-          if (!revivable) {
+          if (!errorRevivable && scan.interruptedTail !== true) {
             confirmedClosed += 1
             continue
           }

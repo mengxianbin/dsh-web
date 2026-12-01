@@ -15,6 +15,10 @@ const TB_OPEN = { values: { turnBoundary: { openTurnStartSeq: 7 } } }
 const TB_CLOSED = { values: { turnBoundary: { openTurnStartSeq: null } } }
 /** Rule two's screen: a checkpoint-proven closed row whose outcome projection reads `error`. */
 const TB_CLOSED_ERROR = { values: { turnBoundary: { openTurnStartSeq: null }, lastTurnOutcome: { kind: 'error', at: 5 } } }
+/** Restart-killed leg's screen: checkpoint-proven closed with the crash `interrupted` outcome projection. */
+const TB_CLOSED_INTERRUPTED = {
+  values: { turnBoundary: { openTurnStartSeq: null }, lastTurnOutcome: { kind: 'interrupted', at: 5 } },
+}
 
 interface Sinks {
   decided: Array<{ sessionId: string; at: number; contextTokens: number | undefined }>
@@ -158,8 +162,20 @@ describe('raw tail balance (scanOpenTurn)', () => {
       ev('turn/start'),
     ])
     expect(scan).toEqual({ open: true, contextTokens: 120 })
-    // A committed `interrupted` closer is still a `turn/end`: closed.
-    expect(scanOpenTurn([ev('turn/start'), ev('turn/end', { reason: { kind: 'interrupted' } })])).toEqual({ open: false })
+    // A committed `interrupted` closer is still a `turn/end`: closed — and
+    // flagged as the restart-killed tail the confirm admits (1130 leg).
+    expect(scanOpenTurn([ev('turn/start'), ev('turn/end', { reason: { kind: 'interrupted' } })])).toEqual({
+      open: false,
+      interruptedTail: true,
+    })
+    // The LAST turn/end wins: a later completed closer clears the flag.
+    expect(
+      scanOpenTurn([
+        ev('turn/end', { reason: { kind: 'interrupted' } }),
+        ev('turn/start'),
+        ev('turn/end', { reason: { kind: 'completed' } }),
+      ]),
+    ).toEqual({ open: false })
   })
 
   it('folds the route the stored log proves, selection pending over request header', () => {
@@ -334,7 +350,7 @@ describe('boot sweep orchestration', () => {
 })
 
 describe('rule two screen + raw confirm (design §4.2, revive-restart-gap-1126)', () => {
-  it('re-opens a closed row only when the outcome projection reads error', () => {
+  it('re-opens a closed row only for an error outcome or the restart-killed interrupted closer', () => {
     expect(classifySweepRow(row('E', { projections: TB_CLOSED_ERROR }))).toBe('candidate')
     const completed = { values: { turnBoundary: { openTurnStartSeq: null }, lastTurnOutcome: { kind: 'completed', at: 5 } } }
     const blocked = { values: { turnBoundary: { openTurnStartSeq: null }, lastTurnOutcome: { kind: 'blocked', at: 5 } } }
@@ -343,8 +359,10 @@ describe('rule two screen + raw confirm (design §4.2, revive-restart-gap-1126)'
     const noOutcome = { values: { turnBoundary: { openTurnStartSeq: null }, lastTurnOutcome: null } }
     expect(classifySweepRow(row('D', { projections: completed }))).toBe('closed')
     expect(classifySweepRow(row('B', { projections: blocked }))).toBe('closed')
+    // A human stop lands as `aborted`: never re-opened (人为打断不唤醒).
     expect(classifySweepRow(row('A', { projections: aborted }))).toBe('closed')
-    expect(classifySweepRow(row('I', { projections: interrupted }))).toBe('closed')
+    // The crash closer re-opens so the raw confirm can admit it (1130 leg).
+    expect(classifySweepRow(row('I', { projections: interrupted }))).toBe('candidate')
     expect(classifySweepRow(row('N', { projections: noOutcome }))).toBe('closed')
     // A live owner always wins over the outcome projection.
     expect(classifySweepRow(row('L', { running: true, projections: TB_CLOSED_ERROR }))).toBe('live')
@@ -445,5 +463,79 @@ describe('rule two screen + raw confirm (design §4.2, revive-restart-gap-1126)'
     expect(sinks.reads).toEqual([])
     expect(sinks.decided).toHaveLength(0)
     expect(summary(sinks)?.detail).toMatchObject({ rows: 1, closed: 1, candidates: 0, reads: 0, revived: 0 })
+  })
+})
+
+describe('restart-killed leg screen + raw confirm (restart-killed-no-revive-1130)', () => {
+  it('正态: decides an interrupted-closed row through the same zero-quota chain', async () => {
+    const { deps, sinks } = makeDeps(async () => [row('rk', { projections: TB_CLOSED_INTERRUPTED })])
+    deps.readEvents = async (sessionId) => {
+      sinks.reads.push(sessionId)
+      return [
+        ev('turn/start'),
+        ev('turn/end', { reason: { kind: 'interrupted' } }),
+        ev('request/header', { header: { config: { provider: 'p', model: 'm' } } }),
+      ]
+    }
+    await runBootSweep(deps)
+    expect(sinks.reads).toEqual(['rk'])
+    expect(sinks.decided).toEqual([{ sessionId: 'rk', at: 1000, contextTokens: undefined }])
+    expect(sinks.applied).toHaveLength(1)
+    expect(sinks.applied[0]?.some((record) => record.kind === 'decision' && record.action === 'revive')).toBe(true)
+    expect(summary(sinks)?.detail).toMatchObject({
+      rows: 1,
+      candidates: 1,
+      reads: 1,
+      revived: 1,
+      confirmedClosed: 0,
+      parked: 0,
+    })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
+  it('反态: a human stop (`aborted` tail) stays confirmed-closed even when the screen over-calls', async () => {
+    // The projection lags and reads `interrupted`, but the raw tail is the
+    // human-stop closer: the raw log owns the verdict — never decided.
+    const { deps, sinks } = makeDeps(async () => [row('esc', { projections: TB_CLOSED_INTERRUPTED })], {
+      reviveClass: () => true,
+    })
+    deps.readEvents = async () => [
+      ev('turn/start'),
+      ev('turn/end', { reason: { kind: 'aborted', reason: { kind: 'user' } } }),
+    ]
+    await runBootSweep(deps)
+    expect(sinks.decided).toHaveLength(0)
+    expect(sinks.applied).toHaveLength(0)
+    expect(summary(sinks)?.detail).toMatchObject({ reads: 1, revived: 0, confirmedClosed: 1 })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
+  it('反态: a screen row for an aborted outcome is never even read (人为打断不唤醒)', async () => {
+    const aborted = { values: { turnBoundary: { openTurnStartSeq: null }, lastTurnOutcome: { kind: 'aborted', at: 5 } } }
+    const { deps, sinks } = makeDeps(async () => [row('esc2', { projections: aborted })], { reviveClass: () => true })
+    deps.readEvents = async (sessionId) => {
+      sinks.reads.push(sessionId)
+      return [ev('turn/start')]
+    }
+    await runBootSweep(deps)
+    expect(sinks.reads).toEqual([])
+    expect(sinks.decided).toHaveLength(0)
+    expect(summary(sinks)?.detail).toMatchObject({ closed: 1, candidates: 0, reads: 0, revived: 0 })
+  })
+
+  it('闸不豁免: a gate skip on an interrupted row still parks, never force-revives', async () => {
+    const { deps, sinks } = makeDeps(async () => [row('rk2', { projections: TB_CLOSED_INTERRUPTED })])
+    deps.readEvents = async () => [ev('turn/start'), ev('turn/end', { reason: { kind: 'interrupted' } })]
+    deps.decide = (sessionId, at, contextTokens) => {
+      sinks.decided.push({ sessionId, at, contextTokens })
+      // Whatever the ruled chain decides (breaker/wall/quota here; frozen and
+      // ask-card defer one layer later as v2-gate records) — the sweep parks
+      // on a non-revive decision and never force-revives.
+      return [{ kind: 'decision', at, sessionId, chainId: sessionId, action: 'skip', reason: 'breaker-trip' }]
+    }
+    await runBootSweep(deps)
+    expect(sinks.decided).toHaveLength(1)
+    expect(summary(sinks)?.detail).toMatchObject({ revived: 0, parked: 1, confirmedClosed: 0 })
+    expect(failures(sinks)).toHaveLength(0)
   })
 })

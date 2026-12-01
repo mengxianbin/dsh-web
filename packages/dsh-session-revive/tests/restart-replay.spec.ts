@@ -10,6 +10,13 @@
  *
  * 反态 — a closed NON-error turn is never swept: the screen says closed, so
  * the row is never even read (no IO, no decide).
+ *
+ * restart-killed-no-revive-1130 fixtures (两态夹具, appended below):
+ * 正态 — a restart-killed session (checkpoint closed + `interrupted` outcome,
+ * raw tail = the crash `interrupted` closer) is re-admitted through the SAME
+ * zero-quota chain and re-released with EXACTLY ONE attempt (decision → nudge
+ * attempt in场); 反态 — a human-interrupted session (`aborted`/`user` closer)
+ * stays swept-closed: never read, never decided (人为打断不唤醒).
  */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -65,6 +72,14 @@ const TB_CLOSED_ERROR = {
 /** 反态's screen: checkpoint-proven closed with a `completed` outcome projection. */
 const TB_CLOSED_COMPLETED = {
   values: { turnBoundary: { openTurnStartSeq: null }, lastTurnOutcome: { kind: 'completed', at: T0 } },
+}
+/** 正态(1130)'s screen: checkpoint-proven closed with the crash `interrupted` outcome projection. */
+const TB_CLOSED_INTERRUPTED = {
+  values: { turnBoundary: { openTurnStartSeq: null }, lastTurnOutcome: { kind: 'interrupted', at: T0 } },
+}
+/** 反态(1130)'s screen: checkpoint-proven closed with a human-stop `aborted` outcome projection. */
+const TB_CLOSED_ABORTED = {
+  values: { turnBoundary: { openTurnStartSeq: null }, lastTurnOutcome: { kind: 'aborted', at: T0 } },
 }
 
 function isDecisionRevive(record: PolicyRecord): boolean {
@@ -212,6 +227,173 @@ describe('反态: a closed non-error turn is never swept', () => {
       reads: 0,
       revived: 0,
       confirmedClosed: 0,
+    })
+    expect(logs.filter((record) => record.event === 'boot-sweep-failed')).toHaveLength(0)
+  })
+})
+
+describe('正态(1130): a restart-killed (closed + interrupted) session is swept and re-released', () => {
+  it('re-admits the interrupted-closed row and fires EXACTLY ONE attempt (decision→nudge chain intact)', async () => {
+    const policy = new RevivalPolicy({ staggerMs: 10_000 })
+    const { m } = machine()
+    const post: PolicyRecord[] = []
+    const postV2: V2Record[] = []
+    const logs: LogRecord[] = []
+    const applyRecords = (records: PolicyRecord[]): void => {
+      post.push(...records)
+      for (const record of records) {
+        if (isDecisionRevive(record) && record.kind === 'decision') {
+          postV2.push(
+            ...m.onReviveDecision({
+              sessionId: record.sessionId,
+              at: T0,
+              plannedAt: record.plannedAt ?? T0,
+              ...(record.code === undefined ? {} : { code: record.code }),
+            }),
+          )
+        }
+      }
+    }
+    const deps: BootSweepDeps = {
+      listRows: async () => [row('R', { projections: TB_CLOSED_INTERRUPTED })],
+      readEvents: async () => [
+        ev('turn/start'),
+        ev('turn/end', { reason: { kind: 'interrupted' } }),
+        ev('request/header', { header: { config: { provider: 'p', model: 'm' } } }),
+      ],
+      isAttached: () => false,
+      seedRoute: (sessionId, route) => m.seedRoute(sessionId, route),
+      // The shell binds the SAME effective classification — the interrupted
+      // leg does not consult it (it is not a failure), but the binding stays.
+      reviveClass: (code, message) => policy.revivable(refineFailureCode(code, message)),
+      decide: (sessionId, at, contextTokens) => {
+        if (contextTokens !== undefined) policy.recordUsage(sessionId, contextTokens)
+        return policy.onBootSweep({ sessionId, at })
+      },
+      apply: applyRecords,
+      log: (record) => logs.push(record),
+      now: () => T0,
+      signal: new AbortController().signal,
+      retryMs: 1,
+    }
+    await runBootSweep(deps)
+    // The sweep re-admitted the interrupted-closed row through the zero-quota channel.
+    expect(logs.find((record) => record.event === 'boot-sweep')?.detail).toMatchObject({
+      rows: 1,
+      candidates: 1,
+      reads: 1,
+      revived: 1,
+      confirmedClosed: 0,
+      parked: 0,
+    })
+    expect(logs.filter((record) => record.event === 'boot-sweep-failed')).toHaveLength(0)
+    expect(post.some(isDecisionRevive)).toBe(true)
+
+    // The fresh machine defers on the unprobed route; a green probe releases
+    // — EXACTLY ONE attempt (the nudge firing the new turn rides).
+    expect(postV2[0]).toMatchObject({ kind: 'v2-gate', verdict: 'defer', why: 'probe-pending' })
+    postV2.push(...m.onProbeResult('p', { ok: true }))
+    const attempts = postV2.filter((record) => record.kind === 'v2-attempt')
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0]).toMatchObject({ sessionId: 'R', code: 'boot-sweep' })
+  })
+
+  it('闸不豁免: the interrupted row still defers behind a pending ask card (same chain)', async () => {
+    // The v2 gate's ask-card predicate is wired in ask-pending.spec; here the
+    // sweep-side gate surface: a skip decision parks, never force-revives.
+    const policy = new RevivalPolicy({ staggerMs: 10_000 })
+    const post: PolicyRecord[] = []
+    const logs: LogRecord[] = []
+    const deps: BootSweepDeps = {
+      listRows: async () => [row('R2', { projections: TB_CLOSED_INTERRUPTED })],
+      readEvents: async () => [ev('turn/start'), ev('turn/end', { reason: { kind: 'interrupted' } })],
+      isAttached: () => false,
+      decide: (sessionId, at) => {
+        // Simulate the ruled gate holding the row (frozen/ask-card/频控 all
+        // arrive as non-revive outcomes — the sweep never bypasses them).
+        void policy
+        return [{ kind: 'decision', at, sessionId, chainId: sessionId, action: 'skip', reason: 'breaker-trip' }]
+      },
+      apply: (records) => post.push(...records),
+      log: (record) => logs.push(record),
+      now: () => T0,
+      signal: new AbortController().signal,
+      retryMs: 1,
+    }
+    await runBootSweep(deps)
+    expect(post.some(isDecisionRevive)).toBe(false)
+    expect(logs.find((record) => record.event === 'boot-sweep')?.detail).toMatchObject({
+      revived: 0,
+      parked: 1,
+      confirmedClosed: 0,
+    })
+    expect(logs.filter((record) => record.event === 'boot-sweep-failed')).toHaveLength(0)
+  })
+})
+
+describe('反态(1130): a human-interrupted (aborted) session is never swept', () => {
+  it('is never read and never decided — 人为打断不唤醒', async () => {
+    const reads: string[] = []
+    const decided: string[] = []
+    const logs: LogRecord[] = []
+    const deps: BootSweepDeps = {
+      listRows: async () => [row('esc', { projections: TB_CLOSED_ABORTED })],
+      readEvents: async (sessionId) => {
+        reads.push(sessionId)
+        return []
+      },
+      isAttached: () => false,
+      reviveClass: () => true,
+      decide: (sessionId) => {
+        decided.push(sessionId)
+        return []
+      },
+      apply: () => {},
+      log: (record) => logs.push(record),
+      now: () => T0,
+      signal: new AbortController().signal,
+      retryMs: 1,
+    }
+    await runBootSweep(deps)
+    expect(reads).toEqual([])
+    expect(decided).toEqual([])
+    expect(logs.find((record) => record.event === 'boot-sweep')?.detail).toMatchObject({
+      rows: 1,
+      closed: 1,
+      candidates: 0,
+      reads: 0,
+      revived: 0,
+    })
+    expect(logs.filter((record) => record.event === 'boot-sweep-failed')).toHaveLength(0)
+  })
+
+  it('raw confirm owns the verdict: an aborted tail behind an over-calling screen stays confirmed-closed', async () => {
+    const logs: LogRecord[] = []
+    const decided: string[] = []
+    const deps: BootSweepDeps = {
+      listRows: async () => [row('esc-raw', { projections: TB_CLOSED_INTERRUPTED })],
+      readEvents: async () => [
+        ev('turn/start'),
+        ev('turn/end', { reason: { kind: 'aborted', reason: { kind: 'user' } } }),
+      ],
+      isAttached: () => false,
+      reviveClass: () => true,
+      decide: (sessionId) => {
+        decided.push(sessionId)
+        return []
+      },
+      apply: () => {},
+      log: (record) => logs.push(record),
+      now: () => T0,
+      signal: new AbortController().signal,
+      retryMs: 1,
+    }
+    await runBootSweep(deps)
+    expect(decided).toEqual([])
+    expect(logs.find((record) => record.event === 'boot-sweep')?.detail).toMatchObject({
+      reads: 1,
+      revived: 0,
+      confirmedClosed: 1,
     })
     expect(logs.filter((record) => record.event === 'boot-sweep-failed')).toHaveLength(0)
   })

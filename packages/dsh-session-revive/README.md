@@ -18,9 +18,11 @@ resume/fork markers, goal block/complete — are never continued; they only
 write a `stop-parked` evidence line. At activation the plugin also runs a
 boot sweep (2026-11-08 ruling, design §4.2): it actively scans for orphan
 turns — sessions whose stored log ends in an unclosed `turn/start`, plus a
-session already closed by an error turn (design §4.2 rule two, confirmed
-against the raw log) — judges 中断归因 = 重启 (only process death leaves a
-turn open), and wakes each confirmed orphan through the same staggered
+session already closed by an error turn (design §4.2 rule two) or by the
+crash `interrupted` closer (restart-killed leg,
+restart-killed-no-revive-1130; both confirmed against the raw log) — judges
+中断归因 = 重启 (only process death leaves a turn open), and wakes each
+confirmed orphan through the same staggered
 nudge with zero quota consumption. A revive decision the v2 gate defers is
 persisted to its own change-only ledger and replayed idempotently at the
 next activation, so a Host restart no longer swallows it (rule one). Every
@@ -78,11 +80,13 @@ Host-only — the package declares no `dsh.client` face.
   decision count, no quota — while the read is fail-closed (a corrupt
   ledger skips ALL replay and logs one loud `pending-replay-skipped` line;
   宁漏不误复活). The sweep screen also admits a checkpoint-closed row whose
-  `lastTurnOutcome` projection reads `error` (rule two): the raw log must
-  then show the last `turn/end` as an error the policy still classifies as
-  revivable before `decide` runs, and a closed non-error turn is never
-  swept. Both faces ride the existing zero-quota sweep channel — the four
-  gates are unchanged.
+  `lastTurnOutcome` projection reads `error` (rule two) or `interrupted`
+  (restart-killed leg): the raw log must then show the last `turn/end` as an
+  error the policy still classifies as revivable, or as the crash
+  `interrupted` closer (the loop never emits it live — a human stop lands as
+  `aborted` and stays closed), before `decide` runs, and any other closed
+  turn is never swept. All faces ride the existing zero-quota sweep channel
+  — the four gates are unchanged.
 - Holds sessions while a same-cause wave is open (2 or more identical error
   codes within 15 minutes) and releases them after 5 quiet minutes, with each
   revive spaced by the configured stagger and charged to its own chain.
