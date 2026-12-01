@@ -199,6 +199,11 @@ async function fsmFetch(origin: string, path: string, init: RequestInit): Promis
  * the dispatch request's own Host header (fence already proved it loopback),
  * so the seam talks to the very server hosting it. `status 0` = fetch failed;
  * callers treat it as a refusal (fail-closed, 不静默放行).
+ *
+ * `state` is the exception (seat C, fsm-state-readfail-1201): it no longer
+ * crosses the loopback at all — see {@link readFsmStateLocal}. Every write
+ * (`create` / `transition` / `session/attach`) still goes over HTTP, because
+ * those run the FSM's guards server-side.
  * @returns the seam client bound into `DispatchServices.fsm`.
  */
 export function makeLoopbackFsmSeam(): DispatchFsmSeam {
@@ -208,8 +213,87 @@ export function makeLoopbackFsmSeam(): DispatchFsmSeam {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     }),
-    get: (origin, path) => fsmFetch(origin, path, { method: 'GET' }),
+    get: (origin, path) => (path === 'state'
+      ? readFsmStateLocal()
+      : fsmFetch(origin, path, { method: 'GET' })),
   }
+}
+
+/** Machine-authority path the FSM store writes (`dsh-task-fsm` §2.6 单文件契约). */
+export function fsmStatePath(dshHome: string = resolveDshHome()): string {
+  return join(dshHome, 'task-fsm-state.json')
+}
+
+/**
+ * Seat A budget: how many local read attempts one request may spend, and the
+ * gap between them. Both stay inside the request (no resident timer, no poll)
+ * — 3 × 50 ms worst case before the gate falls back to its fail-closed verdict.
+ */
+export const FSM_STATE_READ_ATTEMPTS = 3
+export const FSM_STATE_READ_BACKOFF_MS = 50
+
+/** Injectable byte reader (specs drive transient-failure doubles); default = sync file read. */
+export type FsmStateFileReader = (path: string) => string
+
+function isMissingFile(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT'
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Read `$DSH_HOME/task-fsm-state.json` directly (seat C, fsm-state-readfail-1201).
+ *
+ * Why the loopback `GET /state` was retired for this caller: the host answers
+ * that endpoint in seconds (measured p50 ≈ 2.3 s, spikes past 5 s), while the
+ * seam aborts at `AbortSignal.timeout(5_000)` — so a stalled read came back as
+ * `status 200` with a body that never finished (→ `body carries no file`) or as
+ * `status 0` (nothing arrived before the deadline), and the gate refused the
+ * dispatch fail-closed on a file that was perfectly healthy. The store itself
+ * has no cache: `FsmStore.load()` re-reads this very file on every call, so the
+ * bytes are identical — only the hop (and its 5 s race) is gone.
+ *
+ * Semantics mirror `FsmStore.load()` exactly: an absent file is a first run
+ * (`{version:1, scopes:{}, tasks:{}}`, not a failure); a present-but-unreadable
+ * or malformed document is retried {@link FSM_STATE_READ_ATTEMPTS} times and
+ * then reported as `status 0` — callers keep their fail-closed verdict.
+ * @param options - path / attempt budget / reader, all overridable for specs.
+ * @returns a `GET /state`-shaped response (`200` + `file`, or `0` + `error`).
+ */
+export async function readFsmStateLocal(
+  options: {
+    readonly path?: string
+    readonly attempts?: number
+    readonly backoffMs?: number
+    readonly read?: FsmStateFileReader
+  } = {},
+): Promise<FsmSeamResponse> {
+  const path = options.path ?? fsmStatePath()
+  const attempts = Math.max(1, options.attempts ?? FSM_STATE_READ_ATTEMPTS)
+  const backoffMs = Math.max(0, options.backoffMs ?? FSM_STATE_READ_BACKOFF_MS)
+  const read = options.read ?? ((target: string) => readFileSync(target, 'utf8'))
+  // One attempt per level (recursion, not a loop) so the backoff `await` stays
+  // lint-clean — the budget is still `attempts` tries, all inside this request.
+  const runAttempt = async (attempt: number): Promise<FsmSeamResponse> => {
+    try {
+      const parsed: unknown = JSON.parse(read(path))
+      if (!isObject(parsed)) throw new Error('document must be an object')
+      if (parsed.tasks !== undefined && !isObject(parsed.tasks)) throw new Error('tasks must be an object')
+      return { status: 200, json: { ok: true, file: parsed } }
+    } catch (error) {
+      const cause = error instanceof Error ? error.message : String(error)
+      // Absent file = first run, exactly what the store's own load() answers.
+      if (isMissingFile(error)) return { status: 200, json: { ok: true, file: { version: 1, scopes: {}, tasks: {} } } }
+      if (attempt >= attempts) {
+        return { status: 0, json: { error: `local state read failed after ${attempts} attempt(s): ${cause.slice(0, 300)}` } }
+      }
+      if (backoffMs > 0) await new Promise((resolve) => { setTimeout(resolve, backoffMs) })
+      return runAttempt(attempt + 1)
+    }
+  }
+  return runAttempt(1)
 }
 
 /** Shape of `GET /api/task-fsm/state` (the 409 分流 read + 闸① live read). */
@@ -243,9 +327,15 @@ export type FsmLiveGateVerdict =
  * @returns live / clear / unreadable (unreadable = refuse, fail-closed).
  */
 export function fsmLiveGateOf(response: FsmSeamResponse, taskRef: string): FsmLiveGateVerdict {
-  if (response.status !== 200) return { kind: 'unreadable', detail: `GET state status=${response.status}` }
+  if (response.status !== 200) {
+    // Carry the reader's own cause when it sent one (the local read reports
+    // `local state read failed after N attempt(s): …`), so the gate's 503 line
+    // names the real failure instead of a bare status.
+    const cause = typeof response.json?.error === 'string' ? `: ${response.json.error}` : ''
+    return { kind: 'unreadable', detail: `state read status=${response.status}${cause}` }
+  }
   const body = response.json as FsmStateBody
-  if (body.file === undefined || typeof body.file !== 'object') {
+  if (body.file === undefined || body.file === null || typeof body.file !== 'object') {
     return { kind: 'unreadable', detail: 'GET state body carries no file' }
   }
   const record = body.file.tasks?.[taskRef]
