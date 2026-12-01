@@ -3,6 +3,7 @@
  * Surface (host machine authority, §2.1):
  *   GET  /api/task-fsm/state            — full fsm file (ledger debug face)
  *   GET  /api/task-fsm/session?id=…     — one session's queue/reason/four-piece
+ *   GET  /api/task-fsm/session?ids=a,b,c — the same faces batched, ONE load+parse for the set (fsm-tri-fetch-retry-1130 L1.3)
  *   GET  /api/task-fsm/notify           — `[x] 待查收` root terminals (E18 list)
  *   GET  /api/task-fsm/archive-plan?taskRef= — §5 archive layering verdict
  *   POST /api/task-fsm/scope            — human-opened scope declaration (§8.2)
@@ -35,6 +36,13 @@ export const TASK_FSM_API_PREFIX = '/api/task-fsm'
 
 /** Transition bodies carry evidence blocks; 64 KiB is ample. */
 const BODY_MAX_BYTES = 64 * 1024
+
+/**
+ * Upper bound on one `?ids=` batch (fsm-tri-fetch-retry-1130): the row list
+ * grows with the sidebar, not without limit — a runaway request must not
+ * turn one load into an unbounded scan. 200 comfortably covers a full screen.
+ */
+const BATCH_IDS_MAX = 200
 
 /**
  * 404 body hint (S3, fsm-seam-archive-build-1125): 404 语义不变、只加字段——
@@ -271,7 +279,51 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
     handler: (req, res) => {
       if (!fenced(req, res)) return
       if (req.method !== 'GET') { writeJson(res, 405, { ok: false, error: 'method not allowed: use GET' }); return }
-      const id = new URL(req.url ?? '', 'http://localhost').searchParams.get('id') ?? ''
+      const url = new URL(req.url ?? '', 'http://localhost')
+      const idsRaw = url.searchParams.get('ids')
+      if (idsRaw !== null) {
+        // 批量读面 (fsm-tri-fetch-retry-1130 L1.3): ONE load+parse serves the
+        // whole row set — the per-row fan-out (N rows = N full-file reads,
+        // measured 13–31 s each at 13-way concurrency) is the stall this
+        // endpoint collapses (13→1). Each addressed id answers exactly the
+        // single-id contract's faces: `{id, found:true, view}` or
+        // `{id, found:false}` for a missing id (never a guess) — the four
+        // read outcomes and every gate on the view are untouched; only the
+        // query shape grew. ⛔ the `id=` leg below stays byte-identical
+        // (the watcher's exact-404 stop rule rides it).
+        const ids: string[] = []
+        const seen = new Set<string>()
+        for (const piece of idsRaw.split(',')) {
+          const id = piece.trim()
+          if (id === '' || seen.has(id)) continue
+          seen.add(id)
+          ids.push(id)
+          if (ids.length > BATCH_IDS_MAX) break
+        }
+        if (ids.length === 0) { writeJson(res, 400, { ok: false, error: 'ids needs at least one session id' }); return }
+        if (ids.length > BATCH_IDS_MAX) { writeJson(res, 400, { ok: false, error: `ids capped at ${BATCH_IDS_MAX} per request` }); return }
+        try {
+          const file = store.load()
+          // One pass, first binding wins — the same resolution order as the
+          // single-id `find` below (insertion-order first match).
+          const bySession = new Map<string, TaskRecord>()
+          for (const record of Object.values(file.tasks)) {
+            const bound = record.session?.id
+            if (typeof bound !== 'string' || bound === '' || bySession.has(bound)) continue
+            bySession.set(bound, record)
+          }
+          const results = ids.map((id) => {
+            const record = bySession.get(id)
+            if (record === undefined) return { id, found: false as const }
+            return { id, found: true as const, view: { ...sessionView(record), freezeEnabled: services.freezeEnabled } }
+          })
+          writeJson(res, 200, { ok: true, results })
+        } catch (error) {
+          writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+      const id = url.searchParams.get('id') ?? ''
       // Binding-gap read-side seal (freeze-bind-button-1126): an empty id
       // must never resolve, or it would match every session-less record and
       // hand the UI a phantom frozen view.

@@ -48,7 +48,11 @@ export function FsmFrozenWatcher({ sessionId }: FsmFrozenWatcherProps) {
     }
     const tick = (): void => {
       if (!live) return
-      void refreshFsmViewOutcome(sessionId).then(({ notFound }) => {
+      // retry: false — the fixed 5 s cadence below IS this watcher's bounded
+      // retry owner (fsm-tri-fetch-retry-1130: stacking the shared backoff
+      // loop on top would double the request rate during an outage; the
+      // action path and lookups keep the backoff).
+      void refreshFsmViewOutcome(sessionId, { retry: false }).then(({ notFound }) => {
         // Exactly 404 = no FSM record: stop this watcher's interval quietly
         // (no log, no state — a later E1 entry re-mounts a fresh watcher).
         // 5xx / network / timeout resolve notFound: false and keep polling.

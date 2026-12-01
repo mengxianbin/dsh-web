@@ -6,7 +6,7 @@
  * rule); an empty id never resolves even while session-less records sit in
  * the store — the binding gap's read-side seal.
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -177,6 +177,61 @@ describe('GET /api/task-fsm/session (bound 200 / unknown 404 / empty id never re
       expect(empty.status).toBe(404)
       expect(empty.body.ok).toBe(false)
       expect(empty.body.found).toBe(false)
+    } finally {
+      t.cleanup()
+    }
+  })
+})
+
+describe('GET /api/task-fsm/session?ids= (批量读面, fsm-tri-fetch-retry-1130 L1.3)', () => {
+  it('ONE load serves the whole set: found+view rows and found:false for a missing id', async () => {
+    const t = setup()
+    try {
+      await seed(t, TASK_REF, 'batch 夹具', SESSION_ID)
+      const load = vi.spyOn(t.store, 'load') // the fan-out collapse is the point: 1 read per batch
+      const hit = await call(
+        t.session,
+        get(`/api/task-fsm/session?ids=${encodeURIComponent(SESSION_ID)},session-unknown`),
+      )
+      expect(load).toHaveBeenCalledTimes(1)
+      expect(hit.status).toBe(200)
+      const body = hit.body as unknown as { ok?: boolean; results?: Array<Record<string, unknown>> }
+      expect(body.ok).toBe(true)
+      expect(body.results).toHaveLength(2)
+      expect(body.results?.[0]).toMatchObject({ id: SESSION_ID, found: true })
+      const view = body.results?.[0]?.view as { session?: { id?: string }; freezeEnabled?: boolean }
+      expect(view.session?.id).toBe(SESSION_ID)
+      expect(view.freezeEnabled).toBe(true) // 总闸投影 rides every batched view (关态三面同关, 机检③)
+      expect(body.results?.[1]).toEqual({ id: 'session-unknown', found: false })
+      load.mockRestore()
+    } finally {
+      t.cleanup()
+    }
+  })
+
+  it('an empty ids list and an oversized batch are both 400 (bounded read face)', async () => {
+    const t = setup()
+    try {
+      const empty = await call(t.session, get('/api/task-fsm/session?ids=,,%20,'))
+      expect(empty.status).toBe(400)
+      expect((empty.body as unknown as { ok?: boolean }).ok).toBe(false)
+      const oversized = await call(
+        t.session,
+        get(`/api/task-fsm/session?ids=${Array.from({ length: 201 }, (_, i) => `session-x${String(i)}`).join(',')}`),
+      )
+      expect(oversized.status).toBe(400)
+      expect((oversized.body as unknown as { error?: string }).error).toContain('capped at 200')
+    } finally {
+      t.cleanup()
+    }
+  })
+
+  it('the single-id leg keeps its exact 404 stop rule when ids is absent', async () => {
+    const t = setup()
+    try {
+      await seed(t, TASK_REF, 'session 路由夹具', SESSION_ID)
+      const miss = await call(t.session, get('/api/task-fsm/session?id=session-unknown'))
+      expect(miss.status).toBe(404)
     } finally {
       t.cleanup()
     }

@@ -12,6 +12,22 @@
  * stays authoritative until a success replaces it (fail-safe: a transient
  * error cannot thaw a frozen takeover).
  *
+ * fsm-tri-fetch-retry-1130 (2026-11-30) rewires the read leg around the
+ * measured failure: 13 rows each fired their own GET, each answer taking
+ * 13–31 s against this module's 5 s budget, so every first read aborted —
+ * and the timed-out catch then cached that failure as `null`, a poisoned
+ * page cache that hid a row's button until a full reload. The rewire:
+ * lookups coalesce into ONE answer per mount wave (≥2 cold ids → a single
+ * `?ids=` batch request, 1 id keeps the old `?id=` shape so the watcher's
+ * 404 stop rule is untouched), a failure is never cached (fail-safe: the
+ * last known state stays authoritative), transient lookup/action-refresh
+ * failures enter one bounded backoff cycle (1 s → 2 s → 4 s, then it stops —
+ * at most 1 attempt + 3 retries; the frozen watcher opts out: its fixed 5 s
+ * cadence is its retry owner, see FsmRefreshPolicy), and cache entries age
+ * out after a TTL so an aged mount revalidates in the background
+ * (stale-while-revalidate: the known value paints at once, the refresh
+ * heals it) instead of trusting an hour-old view or blanking the row.
+ *
  * `refreshFsmViewOutcome` is the same forced fetch carrying the HTTP verdict
  * (fsm-poll-404-1124): exactly 404 means the session has no FSM record, which
  * is the watcher's stop-polling signal; 5xx / network / timeout resolve with
@@ -76,14 +92,72 @@ export interface FsmSessionView {
   freezeControl?: 'auto' | 'human-freeze' | 'human-thaw'
 }
 
-const cache = new Map<string, FsmSessionView | null>()
-const inflight = new Map<string, Promise<FsmRefreshOutcome>>()
+/** One cache entry carries its age (fsm-tri-fetch-retry-1130 TTL). */
+interface FsmCacheEntry {
+  readonly view: FsmSessionView | null
+  readonly at: number
+}
+
+/**
+ * Page-cache TTL: an entry older than this is served stale AND revalidated
+ * in the background (stale-while-revalidate) — bounded staleness, bounded
+ * memory (entries only exist for ids this page has actually seen).
+ */
+const FSM_CACHE_TTL_MS = 60_000
+
+/** Per-attempt fetch ceiling: a stalled endpoint must not hold a row hostage. */
+const FSM_FETCH_TIMEOUT_MS = 5_000
+
+/**
+ * Bounded backoff after the 1st…3rd failed read (fsm-tri-fetch-retry-1130
+ * L2): 1 s → 2 s → 4 s and then the cycle STOPS — at most 1 attempt + 3
+ * retries per cycle, so a dead endpoint is never hammered (a new cycle only
+ * starts on a later read attempt), while a recovered endpoint heals the row
+ * without a page reload. Index = retries failed so far; `undefined` = exhausted.
+ */
+const FSM_RETRY_BACKOFF_MS: readonly number[] = [1_000, 2_000, 4_000]
+
+const cache = new Map<string, FsmCacheEntry>()
+/**
+ * Forced-refresh dedup (watcher + action path): one in-flight single-id leg
+ * per id. `wantsRetry` is the retry POLICY of the leg: participants opt in
+ * (default — the bounded backoff, L2) or out (the watcher's fixed 5 s cadence
+ * IS its retry; stacking a second loop would double its request rate — one
+ * retry owner per failure source), and any opted-in participant upgrades the
+ * shared leg on a transient failure.
+ */
+interface FsmSingleLeg {
+  readonly promise: Promise<FsmRefreshOutcome>
+  wantsRetry: boolean
+}
+const inflight = new Map<string, FsmSingleLeg>()
+/**
+ * Lookup cycles (fsm-tri-fetch-retry-1130): one per session id, joinable by
+ * concurrent lookups — this is the single-flight dedup. The cycle resolves on
+ * the first settled answer (success or failure), never later than the read.
+ */
+const cycles = new Map<string, { promise: Promise<FsmRefreshOutcome>; resolve: (outcome: FsmRefreshOutcome) => void }>()
+/** Ids queued for the next coalesced flush (the batch fan-out collapse, 13→1). */
+const flushQueue = new Set<string>()
+/** Active bounded-retry state per id; absent = no retry cycle. */
+const retries = new Map<string, { attempts: number; timer: ReturnType<typeof setTimeout> | undefined }>()
+let flushTimer: ReturnType<typeof setTimeout> | undefined
 const subscribers = new Set<(sessionId: string, view: FsmSessionView | null) => void>()
 
-/** Test seam: drop the page cache and every subscriber between cases. */
+/** Test seam: drop the page cache, in-flight legs, retry timers and every subscriber between cases. */
 export function resetFsmLookup(): void {
   cache.clear()
   inflight.clear()
+  cycles.clear()
+  flushQueue.clear()
+  if (flushTimer !== undefined) {
+    clearTimeout(flushTimer)
+    flushTimer = undefined
+  }
+  for (const state of retries.values()) {
+    if (state.timer !== undefined) clearTimeout(state.timer)
+  }
+  retries.clear()
   subscribers.clear()
 }
 
@@ -114,13 +188,16 @@ function notifyFsmViews(sessionId: string, view: FsmSessionView | null): void {
 }
 
 /**
- * Synchronous cache peek (no fetch, no side effect).
+ * Synchronous cache peek (no fetch, no side effect). A stale entry is still
+ * handed back — the catch-up seam wants the KNOWN value; freshness (TTL)
+ * only gates network lookups in {@link lookupFsmView}.
  * @param sessionId - the row's session id.
  * @returns the cached view, null when cached as "no record", undefined when
  *   nothing has been fetched for this session yet.
  */
 export function peekFsmView(sessionId: string): FsmSessionView | null | undefined {
-  return cache.get(sessionId)
+  const entry = cache.get(sessionId)
+  return entry === undefined ? undefined : entry.view
 }
 
 /**
@@ -132,48 +209,219 @@ export function fsmCachedSessionIds(): string[] {
   return [...cache.keys()]
 }
 
-async function fetchFsmView(sessionId: string): Promise<FsmRefreshOutcome> {
+/** One joinable cycle gate (promise + its resolve), per session id. */
+function createOutcomeGate(): { promise: Promise<FsmRefreshOutcome>; resolve: (outcome: FsmRefreshOutcome) => void } {
+  // The executor runs synchronously, so `resolve` is assigned before anyone
+  // can call it; the definite-assignment assertion keeps a placeholder fn out
+  // (oxlint unicorn/consistent-function-scoping flagged the inline noop).
+  let resolve!: (outcome: FsmRefreshOutcome) => void
+  const promise = new Promise<FsmRefreshOutcome>((done) => { resolve = done })
+  return { promise, resolve }
+}
+
+/** Resolve and forget a lookup cycle's gate, if one is open (idempotent). */
+function resolveCycle(sessionId: string, outcome: FsmRefreshOutcome): void {
+  const cycle = cycles.get(sessionId)
+  if (cycle === undefined) return
+  cycles.delete(sessionId)
+  cycle.resolve(outcome)
+}
+
+/**
+ * A settled ANSWER: joins the cache, ends the id's bounded-retry cycle
+ * (the service answered — the row stops asking), resolves its lookup cycle
+ * and notifies subscribers. Never called for a failure (fail-safe above).
+ * @param sessionId - the answered session id.
+ * @param view - its view, or null for a settled quiet absence (found:false).
+ */
+function answerFsmView(sessionId: string, view: FsmSessionView | null): void {
+  cache.set(sessionId, { view, at: Date.now() })
+  retries.delete(sessionId)
+  resolveCycle(sessionId, { view, notFound: false })
+  notifyFsmViews(sessionId, view)
+}
+
+/**
+ * Schedule the next leg of one id's bounded backoff cycle (fsm-tri-fetch-
+ * retry-1130 L2): 1 s → 2 s → 4 s after 1st…3rd retry, then it stops with a
+ * loud console line. One timer per id — concurrent failures of the same id
+ * share one leg (single-flight on the retry side too).
+ * @param sessionId - the failed session id.
+ */
+function scheduleFsmRetry(sessionId: string): void {
+  const state = retries.get(sessionId) ?? { attempts: 0, timer: undefined }
+  retries.set(sessionId, state)
+  if (state.timer !== undefined) return // one leg at a time per id
+  const delay = FSM_RETRY_BACKOFF_MS[state.attempts]
+  if (delay === undefined) {
+    retries.delete(sessionId)
+    console.warn(`[task-fsm] read retry exhausted for ${sessionId} (1s/2s/4s bounded, fsm-tri-fetch-retry-1130)`)
+    return
+  }
+  state.timer = setTimeout(() => {
+    state.timer = undefined
+    state.attempts += 1
+    flushQueue.add(sessionId)
+    scheduleFsmFlush()
+  }, delay)
+}
+
+/** A batch/first read failed: resolve its cycle fail-open (NO cache, NO notify) and enter the backoff. */
+function failFsmBatch(ids: readonly string[]): void {
+  for (const sessionId of ids) {
+    scheduleFsmRetry(sessionId)
+    resolveCycle(sessionId, { view: null, notFound: false })
+  }
+}
+
+/**
+ * One single-id GET (`?id=` — byte-identical URL, watcher 404 stop rule
+ * preserved). Shared by forced refreshes and single-id lookup legs through
+ * {@link ensureSingleFetch}; a transient failure enters the bounded backoff
+ * only when the leg's participants opted in (`leg.wantsRetry`).
+ * @param sessionId - the session to read.
+ * @param leg - the shared in-flight leg carrying the retry policy.
+ * @returns the HTTP verdict. Never rejects.
+ */
+async function fetchFsmSingle(sessionId: string, leg: FsmSingleLeg): Promise<FsmRefreshOutcome> {
   try {
     const response = await fetch(`/api/task-fsm/session?id=${encodeURIComponent(sessionId)}`, {
       headers: { accept: 'application/json' },
-      signal: AbortSignal.timeout(5_000),
+      signal: AbortSignal.timeout(FSM_FETCH_TIMEOUT_MS),
     })
     if (response.ok) {
       const body = await response.json() as { ok?: boolean; found?: boolean; view?: FsmSessionView }
       const view = body.ok === true && body.found === true && body.view !== undefined ? body.view : null
-      cache.set(sessionId, view)
-      notifyFsmViews(sessionId, view)
+      answerFsmView(sessionId, view)
       return { view, notFound: false }
     }
-    // A non-2xx answer is NOT cached (transient server trouble retries on
-    // the next lookup) and does NOT notify (last known state stays). Exactly
-    // 404 = the session is not in the FSM store (the host's only 404 for
-    // this route); every other status stays fail-open: it never claims
-    // "no record", so a 5xx can never stop the watcher's poll.
-    return { view: null, notFound: response.status === 404 }
+    // A non-2xx answer is NOT cached and does NOT notify (last known state
+    // stays). Exactly 404 = no FSM record (the watcher's stop signal — a
+    // DEFINITIVE answer, so no retry); every other status is transient and
+    // enters the bounded backoff when the leg opted in, still failing open
+    // (it never claims "no record", so a 5xx can never stop the watcher's
+    // poll — the watcher's own cadence carries it otherwise).
+    const notFound = response.status === 404
+    if (notFound) retries.delete(sessionId)
+    else if (leg.wantsRetry) scheduleFsmRetry(sessionId)
+    const outcome: FsmRefreshOutcome = { view: null, notFound }
+    resolveCycle(sessionId, outcome)
+    return outcome
   } catch {
-    // Network failure / timeout: fail-open (notFound stays false — keep the
-    // cadence) while caching the quiet absence for hover lookups.
-    cache.set(sessionId, null)
-    return { view: null, notFound: false }
+    // Timeout / network failure: fail-open WITHOUT poisoning the cache —
+    // this catch used to `cache.set(sessionId, null)`, which is exactly why
+    // one timed-out first read hid the row's button until a reload
+    // (fsm-tri-fetch-retry-1130 P1: failure is not a value).
+    if (leg.wantsRetry) scheduleFsmRetry(sessionId)
+    const outcome: FsmRefreshOutcome = { view: null, notFound: false }
+    resolveCycle(sessionId, outcome)
+    return outcome
   } finally {
     inflight.delete(sessionId)
   }
 }
 
 /**
- * Look up one session's FSM view (cached per page).
+ * Dedup wrapper: one in-flight single-id read per id (refresh + single
+ * lookup legs share it; a later participant may upgrade the leg to retry).
+ * @param sessionId - the session to read.
+ * @param wantsRetry - whether a transient failure should enter the bounded backoff.
+ * @returns the shared leg's promise.
+ */
+function ensureSingleFetch(sessionId: string, wantsRetry: boolean): Promise<FsmRefreshOutcome> {
+  const pending = inflight.get(sessionId)
+  if (pending !== undefined) {
+    if (wantsRetry) pending.wantsRetry = true
+    return pending.promise
+  }
+  const gate = createOutcomeGate()
+  const leg: FsmSingleLeg = { promise: gate.promise, wantsRetry }
+  inflight.set(sessionId, leg)
+  void fetchFsmSingle(sessionId, leg).then(gate.resolve)
+  return gate.promise
+}
+
+/**
+ * One batched GET (`?ids=a,b,c` — fsm-tri-fetch-retry-1130 L1.3: the whole
+ * mount wave collapses to ONE request / ONE server load+parse, 13→1). Every
+ * addressed id comes back as its own `{id, found, view?}` row (missing id →
+ * found:false — the single-id quiet-absence face, no semantics change); a
+ * row this answer did not carry fails THAT id alone.
+ * @param ids - the coalesced id set (≥2).
+ * @returns nothing; each id's cycle resolves through answer/fail. Never rejects.
+ */
+async function fetchFsmBatch(ids: readonly string[]): Promise<void> {
+  try {
+    const response = await fetch(`/api/task-fsm/session?ids=${ids.map((id) => encodeURIComponent(id)).join(',')}`, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(FSM_FETCH_TIMEOUT_MS),
+    })
+    if (!response.ok) { failFsmBatch(ids); return }
+    const body = await response.json() as { ok?: boolean; results?: unknown }
+    if (body.ok !== true || !Array.isArray(body.results)) { failFsmBatch(ids); return }
+    const rows = new Map<string, FsmSessionView | null>()
+    for (const raw of body.results) {
+      if (typeof raw !== 'object' || raw === null) continue
+      const row = raw as { id?: unknown; found?: unknown; view?: FsmSessionView }
+      if (typeof row.id !== 'string') continue
+      rows.set(row.id, row.found === true && row.view !== undefined ? row.view : null)
+    }
+    for (const sessionId of ids) {
+      if (!rows.has(sessionId)) { failFsmBatch([sessionId]); continue }
+      answerFsmView(sessionId, rows.get(sessionId) ?? null)
+    }
+  } catch {
+    failFsmBatch(ids)
+  }
+}
+
+/** Arm the coalescing flush: one macrotask window so a whole mount wave lands in one request. */
+function scheduleFsmFlush(): void {
+  if (flushTimer !== undefined) return
+  flushTimer = setTimeout(() => {
+    flushTimer = undefined
+    void flushFsmLookups()
+  }, 0)
+}
+
+/** Drain the queue: 1 id → the old single leg, ≥2 ids → one batch request. */
+async function flushFsmLookups(): Promise<void> {
+  if (flushQueue.size === 0) return
+  const ids = [...flushQueue]
+  flushQueue.clear()
+  const [only] = ids
+  if (ids.length === 1 && only !== undefined) {
+    await ensureSingleFetch(only, true) // lookup legs always want the bounded backoff
+    return
+  }
+  await fetchFsmBatch(ids)
+}
+
+/**
+ * Look up one session's FSM view (cached per page, TTL-bounded).
+ *
+ * fsm-tri-fetch-retry-1130 read path: a fresh entry answers at once; an
+ * in-flight cycle is JOINED (single-flight dedup — concurrent rows of the
+ * same id share one read); while an id's bounded retry cycle is healing, a
+ * lookup answers with the known value (stale beats blank) or quiet absence
+ * and lets the retry's notify land later; otherwise a new cycle opens,
+ * queued for the next coalesced flush — a stale entry is still returned at
+ * once (stale-while-revalidate, the background refresh paints the update).
  * @param sessionId - the row's session id.
  * @returns the view, or null when absent/unreachable (quiet absence).
  */
 export function lookupFsmView(sessionId: string): Promise<FsmSessionView | null> {
-  const hit = cache.get(sessionId)
-  if (hit !== undefined) return Promise.resolve(hit)
-  const pending = inflight.get(sessionId)
-  if (pending !== undefined) return pending.then((outcome) => outcome.view)
-  const request = fetchFsmView(sessionId)
-  inflight.set(sessionId, request)
-  return request.then((outcome) => outcome.view)
+  const entry = cache.get(sessionId)
+  if (entry !== undefined && Date.now() - entry.at < FSM_CACHE_TTL_MS) return Promise.resolve(entry.view)
+  const cycle = cycles.get(sessionId)
+  if (cycle !== undefined) return cycle.promise.then((outcome) => outcome.view)
+  if (retries.has(sessionId)) return Promise.resolve(entry !== undefined ? entry.view : null)
+  const gate = createOutcomeGate()
+  cycles.set(sessionId, gate)
+  flushQueue.add(sessionId)
+  scheduleFsmFlush()
+  if (entry !== undefined) return Promise.resolve(entry.view)
+  return gate.promise.then((outcome) => outcome.view)
 }
 
 /**
@@ -189,20 +437,39 @@ export function refreshFsmView(sessionId: string): Promise<FsmSessionView | null
 }
 
 /**
+ * Retry policy for one forced refresh (fsm-tri-fetch-retry-1130 L2 —
+ * 订阅刷新同带重试).
+ */
+export interface FsmRefreshPolicy {
+  /**
+   * Enter the bounded backoff (1 s → 2 s → 4 s, 3-retry cap) on a transient
+   * failure? Default true: a one-shot refresh (an action chain's re-read)
+   * has no other retry owner, so it carries the backoff. The frozen watcher
+   * passes `false`: its fixed 5 s cadence IS its retry (fsm-poll-404-1124 —
+   * 404 stops it, every other failure keeps it), and stacking a second loop
+   * on top would double its request rate during an outage — one retry owner
+   * per failure source.
+   */
+  readonly retry?: boolean
+}
+
+/**
  * Force a fresh fetch and carry the HTTP verdict alongside the view — the
- * frozen watcher's poll seam (fsm-poll-404-1124). Same fetch, cache and
- * in-flight sharing as {@link refreshFsmView}; only the 404 distinction is
- * added so the caller can stop polling a session with no FSM record while
- * every other failure keeps the cadence (fail-open).
+ * frozen watcher's poll seam (fsm-poll-404-1124) and any explicit
+ * invalidation. Same fetch, cache and in-flight sharing as before; only the
+ * 404 distinction (stop-polling) and the retry policy above are added.
  * @param sessionId - the row's session id.
+ * @param options - retry policy (default: bounded backoff on failure).
  * @returns the fresh view plus the exact-404 stop-polling signal.
  */
-export function refreshFsmViewOutcome(sessionId: string): Promise<FsmRefreshOutcome> {
-  const pending = inflight.get(sessionId)
-  if (pending !== undefined) return pending
-  const request = fetchFsmView(sessionId)
-  inflight.set(sessionId, request)
-  return request
+export function refreshFsmViewOutcome(
+  sessionId: string,
+  options: FsmRefreshPolicy = {},
+): Promise<FsmRefreshOutcome> {
+  // Same single-id GET + inflight dedup as before; transient failures enter
+  // the bounded backoff for legs that opted in (订阅刷新同带重试, L2) — the
+  // watcher's own 5 s cadence and its 404 stop rule are untouched.
+  return ensureSingleFetch(sessionId, options.retry !== false)
 }
 
 /** Verdict of one human write action (wake / freeze-control): loud by contract. */
