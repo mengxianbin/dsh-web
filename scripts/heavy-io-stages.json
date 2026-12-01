@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "dsh-web-build-split",
+      "pattern": "^(?:pnpm|npm|yarn) (?:run )?build$",
+      "stages": [
+        { "name": "packages", "cmd": "pnpm run build:stage-packages" },
+        { "name": "aggregate", "cmd": "pnpm run build:stage-aggregate" }
+      ],
+      "note": "linked 腿字面 pnpm build 的依赖波次拆分（dshweb-stage-split-1202）：stage1 = 28 个非聚合包（排除式 --filter，新包自动落段、零名单维护）→ stage2 = @linxin666/dsh-web-all 聚合（tsdown；段内由 pnpm 拓扑排序）。每段各自放锁重排 + 逐段重检内存地板。build-stamp 副作用归属 = aggregate 段单周期（begin/end 只在末段：全链成功才落新 restart-stamp.json，前段失败不碰 stamp，与单量子失败语义一致，且无中间 manifest 伪新鲜窗口）；midBuildDirty 只盖末段窗口（与 harness build.ts 每 scope 自持周期同型）。stage cmd 必须保持 package.json build:* 键形：freeze build-family 白名单只认 ^pnpm…build[:\\w.-]+ 形状，wrapper/node 形会被冻结层 per-stage 准入 HOLD（heavy-io-freeze.ts 四模式实读）。实测 2026-12-02（施工树、经闸）：全量冷 76.2s / stage1 19.0s / stage2 2.4s。维护规则：若出现依赖 @linxin666/dsh-web-all 的新包须改表（现拓扑下普通新包由 stage1 排除式自维护）。"
+    }
+  ]
+}
