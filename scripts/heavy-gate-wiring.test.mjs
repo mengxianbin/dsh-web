@@ -17,10 +17,13 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
  * The absolute paths are an accepted machine binding of that decision.
  *
  * These assertions pin (a) both entry texts byte-for-byte and (b) the inner
- * command of each wrapper (`pnpm build` / `pnpm test`) so a future edit can
- * neither drop the gate nor silently rewrite the wrapped command — the same
- * wiring/reverse-assertion pattern as harness `heavy-io-gate.spec.ts`. They are
- * pure string checks, so CI runners without D:/tech still pass them.
+ * command of each wrapper (`pnpm build`; the test side = the four stage keys
+ * auto-build-check-split-1201 扩面④ split `pnpm test` into — one gate hold per
+ * stage so a red-floor hold stays inside the floor-tier kill window) so a
+ * future edit can neither drop the gates nor silently rewrite the wrapped
+ * commands — the same wiring/reverse-assertion pattern as harness
+ * `heavy-io-gate.spec.ts`. They are pure string checks, so CI runners without
+ * D:/tech still pass them.
  */
 const GATE_PREFIX = 'node "D:/tech/deepseek-harness/node_modules/tsx/dist/cli.mjs" "D:/tech/deepseek-harness/scripts/heavy-io-gate.ts"'
 
@@ -30,11 +33,28 @@ test('heavy:build wraps the literal `pnpm build` with the harness heavy-io gate'
   assert.equal(scripts['heavy:build'], `${GATE_PREFIX} "pnpm build"`)
 })
 
-test('heavy:test wraps the literal `pnpm test` with the harness heavy-io gate', () => {
-  assert.equal(scripts['heavy:test'], `${GATE_PREFIX} "pnpm test"`)
+test('heavy:test gates every test stage with the harness heavy-io gate (one hold per stage)', () => {
+  const gated = (stage) => `${GATE_PREFIX} "pnpm run ${stage}"`
+  const stages = [
+    'test:stage-rest',
+    'test:stage-pack-1',
+    'test:stage-pack-2',
+    'test:stage-sidebar-1',
+    'test:stage-sidebar-2',
+    'test:stage-sidebar-3',
+  ]
+  assert.equal(scripts['heavy:test'], stages.map(gated).join(' && '))
 })
 
-test('pre-existing build/test script texts stay byte-identical (load-bearing keys)', () => {
+test('pre-existing build script text stays byte-identical (load-bearing key)', () => {
   assert.equal(scripts.build, 'node scripts/build-stamp.mjs run -- "pnpm -r build"')
-  assert.equal(scripts.test, 'pnpm -r test')
+})
+
+test('test runs the memory-bounded stage chain (auto-build-check-split-1201 扩面④)', () => {
+  assert.equal(
+    scripts.test,
+    'pnpm run test:stage-rest && pnpm run test:stage-pack-1 && pnpm run test:stage-pack-2'
+      + ' && pnpm run test:stage-sidebar-1 && pnpm run test:stage-sidebar-2'
+      + ' && pnpm run test:stage-sidebar-3',
+  )
 })
