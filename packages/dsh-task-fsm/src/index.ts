@@ -118,6 +118,20 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
         }
         return running
       },
+      // 档1 红（§5.2, 裁定 red-trigger「越 800M 当拍即红」）: loopback POST
+      // session-stop（actor=mem-reclaim — 路由侧 console 审计 + watcher 侧
+      // §5.4 留痕双通道）。每拍 best-effort、失败下拍重试（fail-open）。
+      cancelRunning: (sessionIds) => {
+        const origin = ctx.webServer.getOrigin?.()
+        if (origin === undefined || origin === '') return
+        for (const sessionId of sessionIds) {
+          void fetch(`${origin}/api/session-stop`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId, actor: 'mem-reclaim' }),
+          }).catch(() => undefined)
+        }
+      },
     })
     watcher?.start()
     return () => {

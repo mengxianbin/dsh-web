@@ -154,6 +154,8 @@ function belowEnterWatcher(t: ReturnType<typeof setup>, free: number, nowAt: () 
     readFreeMem: () => free,
     readTotalMem: () => 16 * GB,
     now: nowAt,
+    // 档1 信号座钉进本测试 tmp（sustained 测试会写信号——绝不落真机 LOCALAPPDATA）
+    tier1SignalPath: join(t.dir, 'tier1-hold'),
   })
 }
 

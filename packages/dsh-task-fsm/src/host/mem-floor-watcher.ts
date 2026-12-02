@@ -65,6 +65,8 @@ import {
   type FreezeOrderContext, type FreezeRow,
 } from './freeze-order.ts'
 import type { PidSessionTable } from './pid-session-map.ts'
+import { reconcileTier1Signal, tier1SignalPath } from './tier1-signal.ts'
+import { recordReclaimAudit } from './reclaim-audit.ts'
 
 /** 频率有界（板行判据③ + D1 拍频 10s, 回执「10s 拍频 ok」）：周期下限 10s — smaller config values clamp here. */
 export const MIN_WATCH_PERIOD_MS = 10_000
@@ -178,6 +180,17 @@ export interface MemFloorWatcherOptions {
   loadPidTable?: () => Promise<PidSessionTable>
   /** 回合运行中异步刷新（`sessionController.list` 的 running 行）；失败保留旧缓存. */
   loadRunning?: () => Promise<ReadonlySet<string>>
+  /**
+   * 档1 黄信号文件路径（C 案回执 id=`yellow-landing-4`）: `null` = 关闭信号面,
+   * `undefined` = 默认按 env 解析（`DSH_HEAVY_IO_TIER1` / LOCALAPPDATA 座）。
+   */
+  tier1SignalPath?: string | null
+  /**
+   * 档1 红 cancel 执行缝（§5.2; 裁定 red-trigger「越 800M 当拍即红」）: 收到
+   * 本拍在跑会话 id 后发起取消（生产 = 回环 POST /api/session-stop, actor
+   * `mem-reclaim`）；未配置 = 只留痕（测试/降级面）。
+   */
+  cancelRunning?: (sessionIds: readonly string[]) => void
 }
 
 const MB = 1024 * 1024
@@ -214,6 +227,8 @@ export class MemFloorWatcher {
   private readonly readOrderContext: () => FreezeOrderContext
   private readonly loadPidTable?: () => Promise<PidSessionTable>
   private readonly loadRunning?: () => Promise<ReadonlySet<string>>
+  private readonly tier1Path: string | null
+  private readonly cancelRunning?: (sessionIds: readonly string[]) => void
   /** Refreshed caches read by the default context builder (D15 表 + running). */
   private orderCaches: { pidTable: PidSessionTable; running: ReadonlySet<string> } = {
     pidTable: new Map(),
@@ -246,6 +261,8 @@ export class MemFloorWatcher {
       }))
     this.loadPidTable = options.loadPidTable
     this.loadRunning = options.loadRunning
+    this.tier1Path = options.tier1SignalPath === undefined ? tier1SignalPath() : options.tier1SignalPath
+    this.cancelRunning = options.cancelRunning
     // 频率有界 (判据③ + D1): the period can never be configured below 10s.
     this.periodMs = Math.max(MIN_WATCH_PERIOD_MS, Math.floor(options.periodMs ?? DEFAULT_WATCH_PERIOD_MS))
     this.timeAxisMs = Math.max(0, Math.floor(options.timeAxisMs ?? DEFAULT_TIME_AXIS_MS))
@@ -354,6 +371,27 @@ export class MemFloorWatcher {
     }
     const zoneHeldMs = at - this.zoneSince
 
+    // 档1 黄（§6.6.6 C 案回执 `yellow-landing-4`）：below-1600 持续满轴 → 写闸级
+    // 协作停信号（harness 段边界读）；above-wake 持续满轴 → 删（档1 解除）；未满轴
+    // 保持（滞回复用本拍 zone/zoneSince，零新状态）。信号 = 档1 sanctioned 持久物、
+    // 落独立模块——D5 深阀零状态面（本文件零写）不破。
+    if (this.tier1Path !== null) {
+      reconcileTier1Signal({
+        path: this.tier1Path,
+        zone,
+        zoneHeldMs,
+        timeAxisMs: this.timeAxisMs,
+        now: at,
+        freeMb: Math.round(free / MB),
+      })
+    }
+    // 档1 红（裁定 red-trigger「越 800M 当拍即红」, date 实读 2026-12-02）：当拍 cancel
+    // 在跑回合（§5.2 turn 级停轮 = §6.6.6 收窄后归红档升级手段; reason `mem-reclaim:hard-floor`，
+    // §5.4 留痕）。对象面 = 全部在跑回合（字面「档1 禁止交互」全机档、无类别豁免——实现读法
+    // 随注记，可纠）；revive 抑制成对 = cancel 走 /api/session-stop 的 abort park 桥接 +
+    // 满轴 E7 冻结标（frozenSet）接棒（§5.2 配对约束，本模块零新抑制状态）。
+    if (free < ENTER_LINE_BYTES) this.fireRedCancel(free)
+
     // 中带 800–1600M = 死区：新照常、旧排队 —— 两向都不动作（滞回的另一半）。
     if (zone === 'mid-band') {
       return this.emit({ ...base, free, total, floor, readMs, zoneHeldMs, verdict: 'mid-band' })
@@ -446,6 +484,33 @@ export class MemFloorWatcher {
       return this.readOrderContext()
     } catch {
       return EMPTY_ORDER_CONTEXT
+    }
+  }
+
+  /**
+   * 档1 红（当拍即红）: cancel every session with an open turn, once per tick
+   * while free sits under the enter line. Best-effort by construction — no
+   * seam configured = audit only; a throwing seam fails open (next tick
+   * retries). The §5.4 line carries free/targets for the 复盘 read.
+   * @param free - this tick's free reading (bytes, for the audit payload).
+   */
+  private fireRedCancel(free: number): void {
+    const cancel = this.cancelRunning
+    if (cancel === undefined) return
+    try {
+      const running = [...this.readOrderContextSafe().running]
+      if (running.length === 0) return
+      cancel(running)
+      recordReclaimAudit(this.dshHome, {
+        ts: new Date(this.now()).toISOString(),
+        action: 'stop-red',
+        reason: 'mem-reclaim:hard-floor',
+        tier: 'tier1-red',
+        freeMb: Math.round(free / MB),
+        targets: running,
+      })
+    } catch {
+      // fail-open: a synchronous seam throw never breaks the tick; next tick retries.
     }
   }
 

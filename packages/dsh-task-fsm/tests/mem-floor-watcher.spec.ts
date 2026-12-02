@@ -22,6 +22,7 @@ import {
 } from '../src/host/mem-floor-watcher.ts'
 import type { MemFloorTickInfo } from '../src/host/mem-floor-watcher.ts'
 import type { FreezeOrderContext } from '../src/host/freeze-order.ts'
+import { TIER1_SIGNAL_NAME } from '../src/host/tier1-signal.ts'
 import type { ScopeDecl, TaskRecord } from '../src/core/schema.ts'
 import type { SessionClass } from '../src/host/freeze-permission.ts'
 import { EVENT_LABELS, EVENTS, cellFor } from '../src/core/table.ts'
@@ -88,6 +89,8 @@ function makeWatcher(overrides: Partial<ConstructorParameters<typeof MemFloorWat
     readFreeMem: () => free,
     readTotalMem: () => TOTAL,
     now: () => now,
+    // 档1 信号座钉进本测试 tmp（sustained 测试会写信号——绝不落真机 LOCALAPPDATA）
+    tier1SignalPath: join(dir, TIER1_SIGNAL_NAME),
     ...overrides,
   })
 }
@@ -558,11 +561,12 @@ describe('400M 深线全冻阀（§6.6 验收②：D5 纯水位零状态）', ()
   })
 })
 
-describe('§6.6.3 冻结序（§6.6 验收③：D14 认稿三断言 + D10 出生即判 + D9/D13 零工作项）', () => {
-  function orderContext(over: Partial<FreezeOrderContext> = {}): FreezeOrderContext {
-    return { holderSessionId: null, footprint: new Map(), running: new Set(), grace: new Set(), ...over }
-  }
+/** Injected order-context builder for the §6.6.3 fixtures (module scope). */
+function orderContext(over: Partial<FreezeOrderContext> = {}): FreezeOrderContext {
+  return { holderSessionId: null, footprint: new Map(), running: new Set(), grace: new Set(), ...over }
+}
 
+describe('§6.6.3 冻结序（§6.6 验收③：D14 认稿三断言 + D10 出生即判 + D9/D13 零工作项）', () => {
   it('① 持闸者优先：足迹最小的持闸者也排头（先于 2000MB 的非持闸者）', () => {
     seed([
       record('t-holder', { session: { id: 's-holder', mode: 'active', reason: '' } }),

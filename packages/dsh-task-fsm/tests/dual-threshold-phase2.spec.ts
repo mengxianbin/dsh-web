@@ -82,6 +82,8 @@ function makeWatcher(): MemFloorWatcher {
     readFreeMem: () => free,
     readTotalMem: () => TOTAL,
     now: () => now,
+    // 档1 信号座钉进本测试 tmp（sustained 测试会写信号——绝不落真机 LOCALAPPDATA）
+    tier1SignalPath: join(dir, 'tier1-hold'),
   })
 }
 
