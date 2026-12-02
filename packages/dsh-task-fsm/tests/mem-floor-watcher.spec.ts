@@ -9,7 +9,7 @@
  * are machine-checked (no subprocess reads, no new events, D5 深线阀零状态,
  * D9/D13 零工作项字段, D10 出生即判 — sort key carries no attempts signal).
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,6 +23,7 @@ import {
 import type { MemFloorTickInfo } from '../src/host/mem-floor-watcher.ts'
 import type { FreezeOrderContext } from '../src/host/freeze-order.ts'
 import { TIER1_SIGNAL_NAME } from '../src/host/tier1-signal.ts'
+import type { KillState, KillTickInput } from '../src/host/reclaim-kill.ts'
 import type { ScopeDecl, TaskRecord } from '../src/core/schema.ts'
 import type { SessionClass } from '../src/host/freeze-permission.ts'
 import { EVENT_LABELS, EVENTS, cellFor } from '../src/core/table.ts'
@@ -636,5 +637,70 @@ describe('§6.6.3 冻结序（§6.6 验收③：D14 认稿三断言 + D10 出生
     const orderSrc = readFileSync(fileURLToPath(new URL('../src/host/freeze-order.ts', import.meta.url)), 'utf8')
     const both = WATCHER_SRC + orderSrc
     expect(both).not.toMatch(/batchQueue|batchSeq|batchTimer|批次队列|批次序号|批间计时|中间批可见/)
+  })
+})
+
+describe('档2 kill 接线（§6.6 验收④配套：每拍恰 1 调、state 跨拍流转、离区复位）', () => {
+  it('below-enter 持续 → killTick 每拍恰好 1 次，state 从前一拍结果流入，档1 座随行', () => {
+    seed([])
+    free = BELOW
+    const killTick = vi.fn((input: KillTickInput) => ({
+      state: { streak: input.state.streak + 1, escalated: false },
+      killed: 999,
+      escalated: false,
+    }))
+    const watcher = makeWatcher({ killTick })
+
+    watcher.tick() // 进区（未满轴，不进分支）
+    now += TIME_AXIS_MS
+    watcher.tick() // 持续满轴 → 分支 → killTick #1
+    expect(killTick).toHaveBeenCalledTimes(1)
+    expect(killTick.mock.calls[0][0].state).toEqual({ streak: 0, escalated: false })
+    expect(killTick.mock.calls[0][0].tier1Path).toBe(join(dir, TIER1_SIGNAL_NAME))
+    expect(killTick.mock.calls[0][0].zoneHeldMs).toBeGreaterThanOrEqual(TIME_AXIS_MS)
+
+    now += TIME_AXIS_MS
+    watcher.tick() // 仍在区 → killTick #2，state = 上一拍返回值（streak 1）
+    expect(killTick).toHaveBeenCalledTimes(2)
+    expect(killTick.mock.calls[1][0].state).toEqual({ streak: 1, escalated: false })
+  })
+
+  it('zone 离开 below-enter → 预算复位；再进入时从 EMPTY 重新开始（D7 回线即复位）', () => {
+    seed([])
+    free = BELOW
+    const seen: KillState[] = []
+    const killTick = vi.fn((input: KillTickInput) => {
+      seen.push(input.state)
+      return { state: { streak: input.state.streak + 1, escalated: false }, killed: null, escalated: false }
+    })
+    const watcher = makeWatcher({ killTick })
+
+    watcher.tick()
+    now += TIME_AXIS_MS
+    watcher.tick() // streak0 → 返回1
+    now += TIME_AXIS_MS
+    watcher.tick() // 流入1 → 返回2
+    expect(seen).toEqual([{ streak: 0, escalated: false }, { streak: 1, escalated: false }])
+
+    free = HEALTHY // 离区（越区即复位）
+    watcher.tick()
+    now += TIME_AXIS_MS
+    watcher.tick() // above-wake 持续（E4 路径，killTick 不进）
+
+    free = BELOW // 再跌回
+    watcher.tick()
+    now += TIME_AXIS_MS
+    watcher.tick() // 分支重入 → state 必须是 EMPTY
+    expect(seen.at(-1)).toEqual({ streak: 0, escalated: false })
+  })
+
+  it('killTick 未配置 = no-op：信号面照常写、审计面零行（真执行器绝不做类内默认值）', () => {
+    seed([])
+    free = BELOW
+    const watcher = makeWatcher() // 无 killTick seam
+    tickSustained(watcher)
+    // reconcile 照常落档1 信号（armed 本可为真），但缺省缝零副作用：
+    expect(existsSync(join(dir, TIER1_SIGNAL_NAME))).toBe(true)
+    expect(existsSync(join(dir, 'mem-reclaim-audit.jsonl'))).toBe(false)
   })
 })

@@ -66,6 +66,12 @@ import {
 } from './freeze-order.ts'
 import type { PidSessionTable } from './pid-session-map.ts'
 import { reconcileTier1Signal, tier1SignalPath } from './tier1-signal.ts'
+import {
+  EMPTY_KILL_STATE,
+  type KillState,
+  type KillTickInput,
+  type KillTickResult,
+} from './reclaim-kill.ts'
 import { recordReclaimAudit } from './reclaim-audit.ts'
 
 /** 频率有界（板行判据③ + D1 拍频 10s, 回执「10s 拍频 ok」）：周期下限 10s — smaller config values clamp here. */
@@ -191,6 +197,12 @@ export interface MemFloorWatcherOptions {
    * `mem-reclaim`）；未配置 = 只留痕（测试/降级面）。
    */
   cancelRunning?: (sessionIds: readonly string[]) => void
+  /**
+   * 档2 kill seam (step 6): default = `reclaimKillTick`（armed/池/预算判定全在
+   * 模块内）；测试注入计数缝。执行器（taskkill spawn）也住在 reclaim-kill.ts——
+   * 本文件保持零子进程（既有 D 反证 grep 续绿）。
+   */
+  killTick?: (input: KillTickInput) => KillTickResult
 }
 
 const MB = 1024 * 1024
@@ -229,6 +241,13 @@ export class MemFloorWatcher {
   private readonly loadRunning?: () => Promise<ReadonlySet<string>>
   private readonly tier1Path: string | null
   private readonly cancelRunning?: (sessionIds: readonly string[]) => void
+  private readonly killTick: (input: KillTickInput) => KillTickResult
+  /**
+   * 档2 kill 预算 (D7, in-memory only): streak counts consecutive kill
+   * attempts while the water stays below the enter line; the zone leaving
+   * below-enter clears it (回线即复位) — no persistence, no batch state (D9).
+   */
+  private killState: KillState = EMPTY_KILL_STATE
   /** Refreshed caches read by the default context builder (D15 表 + running). */
   private orderCaches: { pidTable: PidSessionTable; running: ReadonlySet<string> } = {
     pidTable: new Map(),
@@ -263,6 +282,9 @@ export class MemFloorWatcher {
     this.loadRunning = options.loadRunning
     this.tier1Path = options.tier1SignalPath === undefined ? tier1SignalPath() : options.tier1SignalPath
     this.cancelRunning = options.cancelRunning
+    // killTick 未配置 = 不执行（cancelRunning 同约：测试/降级面零副作用——
+    // 真执行器会读真机 history 池，绝不能做默认值；生产接线在 index.ts）。
+    this.killTick = options.killTick ?? ((input) => ({ state: input.state, killed: null, escalated: false }))
     // 频率有界 (判据③ + D1): the period can never be configured below 10s.
     this.periodMs = Math.max(MIN_WATCH_PERIOD_MS, Math.floor(options.periodMs ?? DEFAULT_WATCH_PERIOD_MS))
     this.timeAxisMs = Math.max(0, Math.floor(options.timeAxisMs ?? DEFAULT_TIME_AXIS_MS))
@@ -368,6 +390,7 @@ export class MemFloorWatcher {
     if (zone !== this.zone) {
       this.zone = zone
       this.zoneSince = at // 越区即重数时间轴（防瞬时抖动）
+      if (zone !== 'below-enter') this.killState = EMPTY_KILL_STATE // 档2 预算回线即复位（D7）
     }
     const zoneHeldMs = at - this.zoneSince
 
@@ -427,6 +450,21 @@ export class MemFloorWatcher {
         }
       }
       if (frozen.length > 0) this.store.save(file) // no write when nothing changed
+      // 档2 kill (D7 K=3 / D12 每杀回读=下一拍水位 / #4 白名单 / #15 自账池)：
+      // armed（档1 信号在 ∧ 持续满轴）与预算判定都在 reclaimKillTick 内——每拍
+      // 至多 1 杀，连 3 杀未回进场线 → 停手升级（§5.4 审计留痕）。本文件零 spawn。
+      const kill = this.killTick({
+        free,
+        now: at,
+        dshHome: this.dshHome,
+        pidTable: this.orderCaches.pidTable,
+        tier1Path: this.tier1Path,
+        zoneHeldMs,
+        timeAxisMs: this.timeAxisMs,
+        enterLineBytes: ENTER_LINE_BYTES,
+        state: this.killState,
+      })
+      this.killState = kill.state
       return this.emit({ ...base, free, total, floor, readMs, zoneHeldMs, verdict: 'below-enter', frozen })
     }
 

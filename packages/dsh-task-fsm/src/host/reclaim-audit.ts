@@ -28,8 +28,8 @@ export type ReclaimReason = 'mem-reclaim:soft-floor' | 'mem-reclaim:hard-floor' 
 export interface ReclaimAuditEntry {
   /** ISO timestamp of the action. */
   readonly ts: string
-  /** What ran: tier-1 red stop or tier-2 kill. */
-  readonly action: 'stop-red' | 'kill'
+  /** What ran: tier-1 red stop, tier-2 kill, or the K=3 budget escalation. */
+  readonly action: 'stop-red' | 'kill' | 'escalate'
   /** §5.2 reason code (machine/human distinguishable). */
   readonly reason: ReclaimReason
   /** Tier label for the 复盘 read. */

@@ -238,7 +238,7 @@ export const DEFAULT_SPAWN_WINDOW_MS = 30_000
  * Read the last `maxBytes` of a file as UTF-8 (zero subprocess, bounded).
  * A missing/unreadable file answers '' (fail-open contribution).
  */
-function readTailSync(path: string, maxBytes: number): string {
+export function readTailSync(path: string, maxBytes: number): string {
   let fd: number | undefined
   try {
     fd = openSync(path, 'r')
@@ -271,7 +271,7 @@ function isPidAlive(pid: number): boolean {
 }
 
 /** Resolve the gate history path: explicit env wins, else LOCALAPPDATA seat. */
-function resolveHistoryPath(env: NodeJS.ProcessEnv): string | null {
+export function resolveHistoryPath(env: NodeJS.ProcessEnv): string | null {
   const explicit = env.DSH_HEAVY_IO_HISTORY
   if (explicit !== undefined && explicit !== '') return explicit
   const appData = env.LOCALAPPDATA

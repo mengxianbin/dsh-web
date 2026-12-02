@@ -21,6 +21,7 @@ import {
   MemFloorWatcher,
 } from './host/mem-floor-watcher.ts'
 import { buildPidSessionTable, fetchShellEntries } from './host/pid-session-map.ts'
+import { reclaimKillTick } from './host/reclaim-kill.ts'
 
 /**
  * Structural view of the host session controller's list face — the §6.6.3
@@ -132,6 +133,10 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
           }).catch(() => undefined)
         }
       },
+      // 档2 kill（§6.6.6, D7 K=3 / D12 每杀回读 / #4 白名单 / #15 自账池）:
+      // 生产接线位——测试/降级面 killTick 缺省 = no-op（真执行器会读真机
+      // history 池，绝不做类内默认值）。
+      killTick: reclaimKillTick,
     })
     watcher?.start()
     return () => {
