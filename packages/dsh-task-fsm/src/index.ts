@@ -20,6 +20,19 @@ import {
   DEFAULT_FLOOR_RATIO, DEFAULT_TIME_AXIS_MS, DEFAULT_WATCH_PERIOD_MS,
   MemFloorWatcher,
 } from './host/mem-floor-watcher.ts'
+import { buildPidSessionTable, fetchShellEntries } from './host/pid-session-map.ts'
+
+/**
+ * Structural view of the host session controller's list face — the §6.6.3
+ * 「回合运行中」 source (same envelope dsh-session-revive's sweep consumes;
+ * declared structurally so this leaf plugin takes no dependency on the
+ * session package).
+ */
+interface SessionListLike {
+  list(request: { includeArchived: boolean; includeSubagents: boolean; trimHeavyProjections: boolean }): Promise<{
+    readonly items: readonly { readonly sessionId?: unknown; readonly running?: unknown }[]
+  }>
+}
 
 export const name = 'dsh-task-fsm'
 export const inject = ['webServer']
@@ -41,7 +54,7 @@ export interface Config {
   sessionFreezeEnabled?: boolean
   /** Free-memory floor as a ratio of total (default 0.10, 地板值零改 — reported reading only since §6.4). */
   memFloorRatio?: number
-  /** Watcher period ms — clamped to ≥30s regardless of config (判据③). */
+  /** Watcher period ms — clamped to ≥10s regardless of config (判据③ + D1 拍频 10s). */
   memFloorPeriodMs?: number
   /** §6.4 时间轴 ms — a zone must hold before the watcher acts (default 30s, 裁定 #17). */
   memFloorTimeAxisMs?: number
@@ -71,10 +84,13 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
     const leg = parsed.archiveLeg === false ? undefined : new ArchiveLeg()
     const routes = makeTaskFsmRoutes({ store, dshHome, maxRedisp: parsed.maxRedisp ?? 3, freezeEnabled: parsed.sessionFreezeEnabled ?? true, ...(leg === undefined ? {} : { leg }) })
     const disposers = routes.map((route) => ctx.webServer.register({ ...route, auth: 'anonymous' }))
-    // §6.4 双阈值扳机 (freeze-reclaim-phase2-1127): bounded low-frequency
-    // watcher; period is clamped ≥30s inside the class, reads are os.freemem-class
-    // (zero subprocess) and every anomaly fails open.进场 800M 冻结 / 中带死区 /
-    // 唤醒 1600M 放行, each line held ≥30s (memFloorTimeAxisMs) before acting.
+    // §6.4 双阈值扳机 (freeze-reclaim-phase2-1127 + Phase-3 细化批 §6.6):
+    // bounded watcher; period clamped ≥10s inside the class (D1 拍频), reads
+    // are os.freemem-class (zero subprocess) and every anomaly fails open.
+    // 进场 800M 冻结（§6.6.3 序每拍 1, D4）/ 深线 400M 当拍全冻（D5）/ 中带死区 /
+    // 唤醒 1600M 放行每拍 1（D3）, each line held ≥30s (memFloorTimeAxisMs).
+    // The two loaders refresh the §6.6.3 data face before a tick (async; the
+    // tick itself only reads the caches — a failed refresh keeps the stale one).
     const watcher = parsed.sessionFreezeEnabled === false ? null : new MemFloorWatcher({
       store,
       dshHome,
@@ -82,6 +98,26 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
       floorRatio: parsed.memFloorRatio,
       periodMs: parsed.memFloorPeriodMs,
       timeAxisMs: parsed.memFloorTimeAxisMs,
+      // D15 表: the shells introspection route (loopback origin read per
+      // attempt — it may bind late), the direct pid→session source.
+      loadPidTable: async () => {
+        const origin = ctx.webServer.getOrigin?.()
+        if (origin === undefined || origin === '') return buildPidSessionTable([], [])
+        const shells = await fetchShellEntries(`${origin}/api/win-bash/shells`)
+        return buildPidSessionTable(shells, [])
+      },
+      // 回合运行中: sessionController.list running rows (soft read — an
+      // unmounted controller answers the empty set, ordering degrades only).
+      loadRunning: async () => {
+        const controller = (ctx as unknown as { sessionController?: SessionListLike }).sessionController
+        if (controller === undefined) return new Set<string>()
+        const listed = await controller.list({ includeArchived: false, includeSubagents: true, trimHeavyProjections: true })
+        const running = new Set<string>()
+        for (const row of listed.items) {
+          if (row.running === true && typeof row.sessionId === 'string' && row.sessionId !== '') running.add(row.sessionId)
+        }
+        return running
+      },
     })
     watcher?.start()
     return () => {

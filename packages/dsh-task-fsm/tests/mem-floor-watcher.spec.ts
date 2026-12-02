@@ -1,12 +1,13 @@
 /**
- * Memory-floor watcher specs (板行判据①–④ + freeze-reclaim-phase2-1127 分期3):
- * fixture-injected memory readings drive the §6.4 dual threshold (below the
- * 800M enter line → E7 freeze, mid-band = dead band, ≥1600M wake line →
- * quota-free wake), each line must be held ≥ the 30s time axis before the
- * watcher acts (anti-jitter), the E event set is pinned against the design
- * doc's §事件集 (diff = 0), frequency bounds are asserted (period ≥30s
- * clamp, single read sub-ms budget), and the anti-criteria are
- * machine-checked (no subprocess reads, no new events).
+ * Memory-floor watcher specs (板行判据①–④ + freeze-reclaim-phase2-1127 分期3
+ * + Phase-3 细化批 §6.6 验收①②③): fixture-injected memory readings drive the
+ * §6.4 dual threshold (below the 800M enter line → E7 freeze, mid-band = dead
+ * band, ≥1600M wake line → quota-free wake), each line must be held ≥ the 30s
+ * time axis before the watcher acts (anti-jitter), the E event set is pinned
+ * against the design doc's §事件集 (diff = 0), frequency bounds are asserted
+ * (period = 10s per D1 拍频, single read sub-ms budget), and the anti-criteria
+ * are machine-checked (no subprocess reads, no new events, D5 深线阀零状态,
+ * D9/D13 零工作项字段, D10 出生即判 — sort key carries no attempts signal).
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -20,6 +21,7 @@ import {
   MIN_WATCH_PERIOD_MS, READ_BUDGET_MS,
 } from '../src/host/mem-floor-watcher.ts'
 import type { MemFloorTickInfo } from '../src/host/mem-floor-watcher.ts'
+import type { FreezeOrderContext } from '../src/host/freeze-order.ts'
 import type { ScopeDecl, TaskRecord } from '../src/core/schema.ts'
 import type { SessionClass } from '../src/host/freeze-permission.ts'
 import { EVENT_LABELS, EVENTS, cellFor } from '../src/core/table.ts'
@@ -252,9 +254,10 @@ describe('唤醒边界（⛔ 不动唤醒两触发语义）', () => {
   })
 })
 
-describe('频率有界（判据③ 代码断言在场）', () => {
-  it('period clamps to ≥30s and the constants hold the bound', () => {
-    expect(MIN_WATCH_PERIOD_MS).toBeGreaterThanOrEqual(30_000)
+describe('频率有界（判据③ 代码断言在场 + D1 拍频 10s）', () => {
+  it('D1 拍频 10s: period clamps to ≥10s and the constants hold the bound', () => {
+    expect(MIN_WATCH_PERIOD_MS).toBe(10_000) // 读数：下限 10_000（30s→10s 裁定 D1）
+    expect(DEFAULT_WATCH_PERIOD_MS).toBe(10_000) // 读数：默认 10_000（60s→10s 裁定 D1）
     expect(DEFAULT_WATCH_PERIOD_MS).toBeGreaterThanOrEqual(MIN_WATCH_PERIOD_MS)
     expect(makeWatcher({ periodMs: 5_000 }).periodMs).toBe(MIN_WATCH_PERIOD_MS)
     expect(makeWatcher({ periodMs: 30_000 }).periodMs).toBe(30_000)
@@ -269,7 +272,7 @@ describe('频率有界（判据③ 代码断言在场）', () => {
 
     const watcher = makeWatcher({ periodMs: 1_000 }) // would-be高频配置 → clamped
     watcher.start()
-    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 30_000)
+    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 10_000)
     expect(unref).toHaveBeenCalledTimes(1)
 
     watcher.stop()
@@ -469,5 +472,165 @@ describe('三信号只读接入（分期4 tick 读数，E 事件集 diff = 0）'
   it('no signal reader configured = empty readings (default seam)', () => {
     seed([])
     expect(makeWatcher().tick().signals).toEqual({})
+  })
+})
+
+describe('Phase-3 每拍 1（§6.6 验收①：D3 解冻 / D4 冻结各每拍 1）', () => {
+  it('冻结每拍 1：三个可冻行逐拍各冻一个（全冻 = 反例）', () => {
+    seed([
+      record('t-a', { session: { id: 's-a', mode: 'active', reason: '' } }),
+      record('t-b', { session: { id: 's-b', mode: 'active', reason: '' } }),
+      record('t-c', { session: { id: 's-c', mode: 'active', reason: '' } }),
+    ])
+    free = BELOW
+    const watcher = makeWatcher()
+
+    const first = tickSustained(watcher)
+    expect(first.frozen).toHaveLength(1)
+    expect(first.frozen.length).toBeLessThan(3) // 反例断言：一次 sustained tick 绝不全冻
+
+    now += TIME_AXIS_MS
+    const second = watcher.tick()
+    expect(second.frozen).toHaveLength(1)
+    expect(second.frozen[0]).not.toBe(first.frozen[0])
+
+    now += TIME_AXIS_MS
+    const third = watcher.tick()
+    expect(third.frozen).toHaveLength(1)
+    expect(new Set([...first.frozen, ...second.frozen, ...third.frozen]).size).toBe(3) // 三拍冻齐 = 流水
+
+    now += TIME_AXIS_MS
+    expect(watcher.tick().frozen).toEqual([]) // 全部已冻 → 无行可冻
+    expect(store.load().tasks['t-a'].session?.mode).toBe('frozen')
+    expect(store.load().tasks['t-b'].session?.mode).toBe('frozen')
+    expect(store.load().tasks['t-c'].session?.mode).toBe('frozen')
+  })
+
+  it('解冻每拍 1：三个 quota-wait 冻结行逐拍各放一个（全醒 = 反例）', () => {
+    seed([
+      record('t-q1', { session: { id: 'q1', mode: 'frozen', reason: '内存地板' }, cause: 'quota-wait' }),
+      record('t-q2', { session: { id: 'q2', mode: 'frozen', reason: '内存地板' }, cause: 'quota-wait' }),
+      record('t-q3', { session: { id: 'q3', mode: 'frozen', reason: '内存地板' }, cause: 'quota-wait' }),
+    ])
+    free = HEALTHY
+    const watcher = makeWatcher()
+
+    const first = tickSustained(watcher)
+    expect(first.woken).toHaveLength(1)
+    expect(first.woken.length).toBeLessThan(3) // 反例断言：一次 sustained tick 绝不全醒
+
+    now += TIME_AXIS_MS
+    expect(watcher.tick().woken).toHaveLength(1)
+    now += TIME_AXIS_MS
+    expect(watcher.tick().woken).toHaveLength(1)
+    now += TIME_AXIS_MS
+    expect(watcher.tick().woken).toEqual([]) // 全部已醒 → 无行可放
+    expect(store.load().tasks['t-q1'].session?.mode).toBe('active')
+    expect(store.load().tasks['t-q2'].session?.mode).toBe('active')
+    expect(store.load().tasks['t-q3'].session?.mode).toBe('active')
+  })
+})
+
+describe('400M 深线全冻阀（§6.6 验收②：D5 纯水位零状态）', () => {
+  it('free < 400M → 当拍全冻（时间轴旁路；全冻的唯一形态）', () => {
+    seed([
+      record('t-1', { session: { id: 's-1', mode: 'active', reason: '' } }),
+      record('t-2', { session: { id: 's-2', mode: 'active', reason: '' } }),
+    ])
+    free = 300 * MB
+    const watcher = makeWatcher()
+    const info = watcher.tick() // 第一拍：zoneHeldMs = 0 —— 时间轴根本没起数
+    expect(info.zoneHeldMs).toBe(0)
+    expect([...info.frozen].sort()).toEqual(['t-1', 't-2']) // 当拍全冻 = D5 唯一 documented 全冻形态
+    const after = store.load()
+    expect(after.tasks['t-1'].session?.mode).toBe('frozen')
+    expect(after.tasks['t-2'].session?.mode).toBe('frozen')
+    expect(after.tasks['t-1'].cause).toBe('quota-wait')
+    expect(after.tasks['t-1'].history.at(-1)).toMatchObject({ event: 'E7' }) // 仍是既有 E7，事件集 diff = 0
+  })
+
+  it('D5/D9 零状态源 grep：watcher 与排序源无持久写、无阀状态字段', () => {
+    const orderSrc = readFileSync(fileURLToPath(new URL('../src/host/freeze-order.ts', import.meta.url)), 'utf8')
+    for (const src of [WATCHER_SRC, orderSrc]) {
+      expect(src).not.toMatch(/writeFileSync\s*\(|appendFileSync\s*\(/) // FSM store.save 之外零持久写（阀不落盘；调用形态 grep，白名单正则字样不算）
+      expect(src).not.toMatch(/deep(?:Since|Held|State|Timer)|valve(?:Since|Held|State|Timer)/) // 纯水位：阀无记忆字段
+    }
+  })
+})
+
+describe('§6.6.3 冻结序（§6.6 验收③：D14 认稿三断言 + D10 出生即判 + D9/D13 零工作项）', () => {
+  function orderContext(over: Partial<FreezeOrderContext> = {}): FreezeOrderContext {
+    return { holderSessionId: null, footprint: new Map(), running: new Set(), grace: new Set(), ...over }
+  }
+
+  it('① 持闸者优先：足迹最小的持闸者也排头（先于 2000MB 的非持闸者）', () => {
+    seed([
+      record('t-holder', { session: { id: 's-holder', mode: 'active', reason: '' } }),
+      record('t-big', { session: { id: 's-big', mode: 'active', reason: '' } }),
+    ])
+    free = BELOW
+    const watcher = makeWatcher({
+      readOrderContext: () => orderContext({
+        holderSessionId: 's-holder',
+        footprint: new Map([['s-holder', 100], ['s-big', 2000]]),
+      }),
+    })
+    expect(tickSustained(watcher).frozen).toEqual(['t-holder'])
+  })
+
+  it('② 运行中组先于空闲组，组内足迹降序（三拍取头递进 = 完整序）', () => {
+    seed([
+      record('t-idle-hi', { session: { id: 's-idle-hi', mode: 'active', reason: '' } }),
+      record('t-run-lo', { session: { id: 's-run-lo', mode: 'active', reason: '' } }),
+      record('t-run-hi', { session: { id: 's-run-hi', mode: 'active', reason: '' } }),
+    ])
+    free = BELOW
+    const watcher = makeWatcher({
+      readOrderContext: () => orderContext({
+        footprint: new Map([['s-idle-hi', 3000], ['s-run-lo', 500], ['s-run-hi', 1500]]),
+        running: new Set(['s-run-lo', 's-run-hi']),
+      }),
+    })
+    const order: string[] = []
+    order.push(...tickSustained(watcher).frozen)
+    now += TIME_AXIS_MS
+    order.push(...watcher.tick().frozen)
+    now += TIME_AXIS_MS
+    order.push(...watcher.tick().frozen)
+    expect(order).toEqual(['t-run-hi', 't-run-lo', 't-idle-hi']) // 运行中 1500 → 运行中 500 → 空闲 3000
+  })
+
+  it('③ 豁免恒前置于排序：human / human-thaw / grace 足迹再大也不入冻列', () => {
+    seed([
+      record('t-human', { session: { id: 's-human', mode: 'active', reason: '' } }),
+      record('t-thaw', { session: { id: 's-thaw', mode: 'active', reason: '' }, freezeControl: 'human-thaw' }),
+      record('t-grace', { session: { id: 's-grace', mode: 'active', reason: '' } }),
+      record('t-ok', { session: { id: 's-ok', mode: 'active', reason: '' } }),
+    ], { classes: { 's-human': 'human', 's-thaw': 'bot-worker', 's-grace': 'bot-worker', 's-ok': 'bot-worker' } })
+    free = BELOW
+    const watcher = makeWatcher({
+      readOrderContext: () => orderContext({
+        footprint: new Map([['s-human', 9999], ['s-thaw', 9999], ['s-grace', 9999], ['s-ok', 1]]),
+        grace: new Set(['s-grace']),
+      }),
+    })
+    // 若豁免没前置于排序，9999 足迹的三行之一会排头 —— 断言只放行 t-ok
+    expect(tickSustained(watcher).frozen).toEqual(['t-ok'])
+  })
+
+  it('D10 出生即判：attempts 深浅不参与排序（同足迹下只按 taskRef 字典序）', () => {
+    seed([
+      record('t-aaa-fresh', { session: { id: 's-fresh', mode: 'active', reason: '' } }),
+      record('t-zzz-veteran', { session: { id: 's-vet', mode: 'active', reason: '' }, attempts: { redisp: 9, autofix: 9 } }),
+    ])
+    free = BELOW
+    // 老兵（9 次重派）taskRef 字典序在后就排后 —— 资历/出生无特判、无插队
+    expect(tickSustained(makeWatcher()).frozen).toEqual(['t-aaa-fresh'])
+  })
+
+  it('D9/D13 零工作项：源 grep 无批次队列/序号/批间计时器/中间批可见性字段', () => {
+    const orderSrc = readFileSync(fileURLToPath(new URL('../src/host/freeze-order.ts', import.meta.url)), 'utf8')
+    const both = WATCHER_SRC + orderSrc
+    expect(both).not.toMatch(/batchQueue|batchSeq|batchTimer|批次队列|批次序号|批间计时|中间批可见/)
   })
 })

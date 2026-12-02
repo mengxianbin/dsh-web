@@ -33,12 +33,24 @@
  * — the dispatch-side floor reading stays the backstop (板行失败形态④).
  *
  * Two Phase-1 seams (freeze-reclaim-design-1127 分期4):
- *   · **§6.2 权限表** — the E7 pass selects rows through `mayAutoFreeze`
+ *   · **§6.2 权限表** — the E7 pass selects rows through `isFreezeEligible`
  *     (human never auto-frozen, undeclared class = human, bot only inside a
- *     declared scope). Wake stays ungated by class: 解冻永可用 (§6.2 防自锁).
+ *     declared scope; the predicate itself lives in `freeze-order.ts`).
+ *     Wake stays ungated by class: 解冻永可用 (§6.2 防自锁).
  *   · **三信号只读接入** — every tick carries the 伤害 (event-loop lamp) and
  *     竞争 (IO-gate queue depth) readings through `readSignals`; they are
  *     observability only (E event set diff = 0, verdict unchanged).
+ *
+ * Phase-3 细化批 seams (freeze-reclaim-design-1127 §6.6, 施工序 step 2–4):
+ *   · **拍频 10s（D1, 回执「10s 拍频 ok」）** — default and floor both 10_000;
+ *     时间轴维持 30s（D2 不动）.
+ *   · **冻·醒各每拍 1（D3/D4）** — both passes take the §6.6.3 order head
+ *     only; the deep valve below is the one documented 全冻 exception.
+ *   · **400M 深线全冻阀（D5）** — `free < 400M` freezes every eligible row
+ *     on THIS tick (time axis bypassed): pure watermark, zero state, no file.
+ *   · **§6.6.3 冻结序（D14 认稿）** — 持闸者 → 运行中（足迹降序）→ 空闲
+ *     （足迹降序），豁免恒前置于排序; inputs arrive through the injected
+ *     order context (default = the file-backed reader in `freeze-order.ts`).
  * @module dsh-task-fsm/host/mem-floor-watcher
  */
 import { performance } from 'node:perf_hooks'
@@ -47,12 +59,17 @@ import { applyTransition } from '../core/fsm.ts'
 import type { FsmFile, TaskRecord } from '../core/schema.ts'
 import type { FsmStore } from './store.ts'
 import { makeHostDeps } from './sources.ts'
-import { mayAutoFreeze, readAttentionTable, type AttentionTable } from './freeze-permission.ts'
+import { readAttentionTable, type AttentionTable } from './freeze-permission.ts'
+import {
+  buildOrderContext, EMPTY_ORDER_CONTEXT, freezeOrder, wakeOrder,
+  type FreezeOrderContext, type FreezeRow,
+} from './freeze-order.ts'
+import type { PidSessionTable } from './pid-session-map.ts'
 
-/** 频率有界（板行判据③）：周期下限 30s — smaller config values clamp here. */
-export const MIN_WATCH_PERIOD_MS = 30_000
-/** Default period (施工期定, 判据归人): 60s — 日占空秒级以下（四问②）. */
-export const DEFAULT_WATCH_PERIOD_MS = 60_000
+/** 频率有界（板行判据③ + D1 拍频 10s, 回执「10s 拍频 ok」）：周期下限 10s — smaller config values clamp here. */
+export const MIN_WATCH_PERIOD_MS = 10_000
+/** Default period (D1 拍频 10s): 日占空秒级以下（四问②）; 首反应 60→30s（回放 C1）. */
+export const DEFAULT_WATCH_PERIOD_MS = 10_000
 /** Single-read budget (板行判据③ 单次亚毫秒): over budget = fail-open tick. */
 export const READ_BUDGET_MS = 1
 /**
@@ -64,6 +81,8 @@ export const DEFAULT_FLOOR_RATIO = 0.1
 export const ENTER_LINE_BYTES = 800 * 1024 * 1024
 /** §6.4 旧会话唤醒线（裁定 #17）：free ≥ this → 唤醒区. 1600 MiB. */
 export const WAKE_LINE_BYTES = 1600 * 1024 * 1024
+/** §6.6.2 D5 深线全冻阀（纯水位零状态, 回执 `deep-valve`）：free < this → 当拍全冻（时间轴旁路）. 400 MiB. */
+export const DEEP_LINE_BYTES = 400 * 1024 * 1024
 /** §6.4 时间轴（裁定 #17）：水位越线持续 ≥ this 才动作（时间轴为辅）. 30s. */
 export const DEFAULT_TIME_AXIS_MS = 30_000
 
@@ -129,7 +148,7 @@ export interface MemFloorWatcherOptions {
   maxRedisp: number
   /** Free/total ratio floor (reported reading only, 地板值零改); clamped into [0, 1]. Default 0.10. */
   floorRatio?: number
-  /** Tick period ms; clamped to ≥ `MIN_WATCH_PERIOD_MS`. Default 60s. */
+  /** Tick period ms; clamped to ≥ `MIN_WATCH_PERIOD_MS`. Default 10s (D1 拍频). */
   periodMs?: number
   /** §6.4 时间轴: a zone must hold ≥ this before the tick acts. Default 30s (裁定 #17). */
   timeAxisMs?: number
@@ -149,6 +168,16 @@ export interface MemFloorWatcherOptions {
   readAttention?: () => AttentionTable
   /** 三信号只读读数 (fixture seam; default = no readings — empty object). */
   readSignals?: () => FreezeSignalReadings
+  /**
+   * §6.6.3 排序数据面 (fixture seam): 持闸者 / 足迹 / 运行中 / grace 注入.
+   * Default = the file-backed `buildOrderContext` over `dshHome` plus the
+   * refreshed pid-table/running caches (every read fails open to empty).
+   */
+  readOrderContext?: () => FreezeOrderContext
+  /** D15 表异步刷新（shells 直连源, 判据 = 回合取头质量）；失败保留旧缓存. */
+  loadPidTable?: () => Promise<PidSessionTable>
+  /** 回合运行中异步刷新（`sessionController.list` 的 running 行）；失败保留旧缓存. */
+  loadRunning?: () => Promise<ReadonlySet<string>>
 }
 
 const MB = 1024 * 1024
@@ -164,7 +193,7 @@ function clamp(value: number, min: number, max: number): number {
  * subprocess, never a high-frequency poll.
  */
 export class MemFloorWatcher {
-  /** Effective period after the ≥30s clamp (frequency bound, 判据③). */
+  /** Effective period after the ≥10s clamp (frequency bound, 判据③ + D1). */
   readonly periodMs: number
   /** §6.4 时间轴 ms (anti-jitter hold, 裁定 #17). */
   readonly timeAxisMs: number
@@ -182,6 +211,14 @@ export class MemFloorWatcher {
   private readonly onTick?: (info: MemFloorTickInfo) => void
   private readonly readAttention: () => AttentionTable
   private readonly readSignals: () => FreezeSignalReadings
+  private readonly readOrderContext: () => FreezeOrderContext
+  private readonly loadPidTable?: () => Promise<PidSessionTable>
+  private readonly loadRunning?: () => Promise<ReadonlySet<string>>
+  /** Refreshed caches read by the default context builder (D15 表 + running). */
+  private orderCaches: { pidTable: PidSessionTable; running: ReadonlySet<string> } = {
+    pidTable: new Map(),
+    running: new Set(),
+  }
   /** Current §6.4 zone (null before the first zoned tick). */
   private zone: MemFloorZone | null = null
   /** When the reading entered the current zone (越区即重数时间轴). */
@@ -199,7 +236,17 @@ export class MemFloorWatcher {
     // §6.2 权限表: default = the attention ledger; a torn ledger reads {} (protect all).
     this.readAttention = options.readAttention ?? (() => readAttentionTable(this.dshHome))
     this.readSignals = options.readSignals ?? (() => ({}))
-    // 频率有界 (判据③): the period can never be configured below 30s.
+    // §6.6.3 排序数据面: default = file-backed reader over dshHome + refreshed caches.
+    this.readOrderContext = options.readOrderContext
+      ?? (() => buildOrderContext({
+        dshHome: this.dshHome,
+        pidTable: this.orderCaches.pidTable,
+        running: this.orderCaches.running,
+        now: this.now(),
+      }))
+    this.loadPidTable = options.loadPidTable
+    this.loadRunning = options.loadRunning
+    // 频率有界 (判据③ + D1): the period can never be configured below 10s.
     this.periodMs = Math.max(MIN_WATCH_PERIOD_MS, Math.floor(options.periodMs ?? DEFAULT_WATCH_PERIOD_MS))
     this.timeAxisMs = Math.max(0, Math.floor(options.timeAxisMs ?? DEFAULT_TIME_AXIS_MS))
     this.floorRatio = clamp(options.floorRatio ?? DEFAULT_FLOOR_RATIO, 0, 1)
@@ -208,9 +255,31 @@ export class MemFloorWatcher {
   /** Start the bounded timer (unref'd — never keeps the host alive). */
   start(): void {
     if (this.timer !== null) return
-    this.timer = setInterval(() => { this.tick() }, this.periodMs)
+    this.timer = setInterval(() => { void this.refreshAndTick() }, this.periodMs)
     // The watcher must not hold the process open; it is a background cadence.
     this.timer.unref?.()
+  }
+
+  /**
+   * Pre-tick async refresh (D15 表 + 回合运行中) then one sync tick — the
+   * tick face itself never became async (the watcher spec pins `tick()`),
+   * and a failed refresh just keeps the previous cache (fail-open; a D15
+   * miss only ever re-orders, it never blocks an action).
+   */
+  private async refreshAndTick(): Promise<void> {
+    try {
+      const [pidTable, running] = await Promise.all([
+        this.loadPidTable?.(),
+        this.loadRunning?.(),
+      ])
+      this.orderCaches = {
+        pidTable: pidTable ?? this.orderCaches.pidTable,
+        running: running ?? this.orderCaches.running,
+      }
+    } catch {
+      // stale cache keeps the ranker working (fail-open)
+    }
+    this.tick()
   }
 
   /** Stop the timer (idempotent). */
@@ -289,25 +358,30 @@ export class MemFloorWatcher {
     if (zone === 'mid-band') {
       return this.emit({ ...base, free, total, floor, readMs, zoneHeldMs, verdict: 'mid-band' })
     }
-    // 时间轴为辅：水位越线持续 ≥30s 才动作；未满只报数、零写盘。
-    if (zoneHeldMs < this.timeAxisMs) {
+    // 深线阀 (D5 纯水位零状态): free < 400M → 当拍全冻，时间轴旁路——
+    // 阀不写任何状态（判据 = 本拍水位本身），只存在这一处比较里。
+    const deepValve = free < DEEP_LINE_BYTES
+    // 时间轴为辅：水位越线持续 ≥30s 才动作；未满只报数、零写盘（深线阀除外）。
+    if (!deepValve && zoneHeldMs < this.timeAxisMs) {
       return this.emit({ ...base, free, total, floor, readMs, zoneHeldMs, verdict: zone })
     }
 
     if (zone === 'below-enter') {
-      // ——— ③ 进场线之下（持续满轴）→ 既有 E7 转移落冻结位（只打 active 且未冻结、过 §6.2 权限表、非人工解冻豁免的会话行）———
-      // §6.2 权限表: one table read per sustained below-enter tick, then per-row selection.
+      // ——— ③ 进场线之下 → 既有 E7 转移落冻结位；行序 = §6.6.3 冻结序（D14 认稿）———
+      // 豁免（§6.2 权限表 / human-thaw / 写入·git grace）恒前置于排序；
+      // 每拍取头 1 个（D4）；深线阀（D5）当拍全冻（唯一 documented 全冻形态）。
       const attention = this.readAttention()
       const declaredScopes = new Set(Object.keys(file.scopes))
+      const orderCtx = this.readOrderContextSafe()
+      const rows: FreezeRow[] = Object.entries(file.tasks).map(([taskRef, record]) => ({ taskRef, record }))
+      const ordered = freezeOrder(rows, attention, declaredScopes, orderCtx)
+      const take = deepValve ? ordered : ordered.slice(0, 1)
       const frozen: string[] = []
-      for (const [taskRef, record] of Object.entries(file.tasks)) {
-        if (record.state !== 'active') continue // E7 only applies from active (table 三分)
-        if (record.session?.mode !== 'active' || record.session.id === '') continue // already frozen/locked or session-less
-        if (record.freezeControl === 'human-thaw') continue // §6.4 三态: 豁免期不入自动冻列
-        if (!mayAutoFreeze(record, attention, declaredScopes)) continue // §6.2: human 不入列 / scope 外不入列
+      for (const taskRef of take) {
+        const record = file.tasks[taskRef]
         const result = applyTransition(
           record, 'E7', this.depsFor(file, record),
-          { reason: `内存让路：FreeMB ${Math.round(free / MB)} < 进场线 ${Math.round(ENTER_LINE_BYTES / MB)}M（mem-floor watcher）` },
+          { reason: `内存让路：FreeMB ${Math.round(free / MB)} < 进场线 ${Math.round(ENTER_LINE_BYTES / MB)}M（mem-floor watcher${deepValve ? '·深线阀' : ''}）` },
         )
         if (result.ok) {
           file.tasks[taskRef] = result.record
@@ -319,12 +393,17 @@ export class MemFloorWatcher {
     }
 
     // ——— ④ 唤醒线之上（持续满轴）→ 既有 `quota-free` 唤醒（E4；只放 quota-wait 冻结行、非人工冻结锁行）———
-    const wakeTargets = Object.entries(file.tasks).filter(([, record]) =>
-      record.cause === 'quota-wait'
-      && (record.session?.mode === 'frozen' || record.session?.mode === 'locked')
-      && record.freezeControl !== 'human-freeze') // §6.4 三态: 只有人能解
+    // 每拍取头 1 个（D3）；行序 = 同一 §6.6.3 键（持闸者优先醒 —— 先放行全机唯一大鼠）。
+    const wakeTargets: FreezeRow[] = Object.entries(file.tasks)
+      .filter(([, record]) =>
+        record.cause === 'quota-wait'
+        && (record.session?.mode === 'frozen' || record.session?.mode === 'locked')
+        && record.freezeControl !== 'human-freeze') // §6.4 三态: 只有人能解
+      .map(([taskRef, record]) => ({ taskRef, record }))
+    const orderedWake = wakeOrder(wakeTargets, this.readOrderContextSafe())
     const woken: string[] = []
-    for (const [taskRef, record] of wakeTargets) {
+    for (const taskRef of orderedWake.slice(0, 1)) {
+      const record = file.tasks[taskRef]
       const result = applyTransition(record, 'E4', this.depsFor(file, record), {})
       if (result.ok) {
         file.tasks[taskRef] = result.record
@@ -355,6 +434,18 @@ export class MemFloorWatcher {
       return this.readSignals()
     } catch {
       return {}
+    }
+  }
+
+  /**
+   * §6.6.3 排序数据面: a throwing reader answers the empty context —
+   * ordering degrades to taskRef order, it never fails or blocks the tick.
+   */
+  private readOrderContextSafe(): FreezeOrderContext {
+    try {
+      return this.readOrderContext()
+    } catch {
+      return EMPTY_ORDER_CONTEXT
     }
   }
 
