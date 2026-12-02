@@ -169,10 +169,12 @@ describe('buildPidSessionTable', () => {
   })
 })
 
+/** Healthy shells payload fetch double (module scope — consistent-function-scoping). */
+const healthyFetch = async () => ({ ok: true, json: async () => ({ shells: [{ sessionId: BARE, shellPid: 9 }] }) })
+
 describe('fetchShellEntries (async refresh half)', () => {
   it('parses a healthy response', async () => {
-    const fake = async () => ({ ok: true, json: async () => ({ shells: [{ sessionId: BARE, shellPid: 9 }] }) })
-    expect(await fetchShellEntries('http://x/y', fake)).toEqual([{ sessionId: CANON, shellPid: 9 }])
+    expect(await fetchShellEntries('http://x/y', healthyFetch)).toEqual([{ sessionId: CANON, shellPid: 9 }])
   })
 
   it('answers [] on HTTP error, bad json and rejection (fail-open)', async () => {

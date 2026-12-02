@@ -414,17 +414,16 @@ export interface OrderContextDeps {
 export function buildOrderContext(deps: OrderContextDeps): FreezeOrderContext {
   const env = deps.env ?? process.env
   const table = deps.pidTable ?? new Map()
-  const attribute = (cmd: string): string | null => attributeFromCmd(cmd)
 
   const historyPath = deps.historyPath !== undefined ? deps.historyPath : resolveHistoryPath(env)
   const holderSessionId = historyPath === null
     ? null
-    : readHolder(readTailSync(historyPath, TAIL_BYTES), table, attribute)
+    : readHolder(readTailSync(historyPath, TAIL_BYTES), table, attributeFromCmd)
 
   const footprint = readFootprint(
     readTailSync(deps.metricsPath ?? join(deps.dshHome, 'gate-run-metrics.jsonl'), TAIL_BYTES),
     table,
-    attribute,
+    attributeFromCmd,
   )
 
   const now = deps.now ?? Date.now()

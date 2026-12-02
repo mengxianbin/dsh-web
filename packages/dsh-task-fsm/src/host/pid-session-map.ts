@@ -18,7 +18,7 @@
  *      a. contains `.wt/<slug>` → `<root>/.wt/<slug>/.wt-occupancy.json`
  *         (m-note worktree occupancy registry, writer=create/heartbeat) →
  *         its `session.id`;
- *      b. contains `…​.dsh/sessions/<ws>/<sid>/` → that sid directly
+ *      b. contains `….dsh/sessions/<ws>/<sid>/` → that sid directly
  *         (「直属该 session」).
  *      Both normalize through the `session-` prefix rule (win-bash
  *      `canonicalSessionKey` 同约: bare uuid → `session-<uuid>`).
@@ -177,7 +177,7 @@ function attributeDetailed(
   options: { workspaceRoots?: readonly string[] } = {},
 ): DetailedHit | null {
   if (typeof cmd !== 'string' || cmd.trim() === '') return null
-  // ② 直属: …​.dsh/sessions/<ws>/<sid>/ — sid may be bare or prefixed.
+  // ② 直属: ….dsh/sessions/<ws>/<sid>/ — sid may be bare or prefixed.
   const sess = cmd.match(/[\\/]\.dsh[\\/]sessions[\\/]([^\\/]+)[\\/](session-[0-9a-fA-F-]+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=[\\/:\s"'&|;)]|$)/)
   if (sess !== null) return { sessionId: canonicalSessionId(sess[2]), source: 'sessions-dir' }
   // ① worktree occupancy: <root>/.wt/<slug>
