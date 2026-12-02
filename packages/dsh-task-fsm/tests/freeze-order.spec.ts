@@ -24,7 +24,6 @@ import {
 import type { FreezeOrderContext, FreezeRow, KillCandidate } from '../src/host/freeze-order.ts'
 import type { PidSessionTable } from '../src/host/pid-session-map.ts'
 
-const MB = 1024 ** 2
 const NOW = Date.parse('2026-12-02T12:00:00.000Z')
 
 let dir: string
