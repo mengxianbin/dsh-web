@@ -114,8 +114,8 @@ export function apply(ctx: ClientContext): void {
   })
 
   // 行尾常驻三态按钮 (session-row-build-1202 §七, 3 处冻结展示 → 2 处): the
-  // ONE gear button — glyph wakes (解冻永可用 §6.2), caret opens the portaled
-  //档位菜单. The 2026-11-29 action-strip dropdown injection is retired with it.
+  // ONE gear button — 整钮下拉 (2026-12-03 去倒三角): click opens the portaled
+  //档位菜单, wake = 菜单「人解」/ 行首角标. The 2026-11-29 action-strip dropdown injection is retired with it.
   ctx.slots.inject('sidebar.session.row.trailing', () => {
     try {
       const unregister = ctx.slots.register({

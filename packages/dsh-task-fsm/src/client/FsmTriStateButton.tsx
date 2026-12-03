@@ -6,18 +6,17 @@
  * a single 常驻 button — 3 freeze displays → 2 (行首 ❄/🔒 现态角标 + 行尾档位
  * 按钮), no empty slot, no conditional seat.
  *
- * 双热区交互 (§七 语义不变; 2026-12-03 用户返工收成**单图标位一盒** — 原分体
- * 两颗按钮各占一个图标宽, 现 glyph 区 + 角落箭头热区同盒):
- *   · **点字形 = 唤醒 (wake, 解冻永可用 §6.2)** — on a frozen/locked row it runs
- *     the SAME human-thaw chain the menu's 人解 item runs: `freeze-control
- *     human-thaw` FIRST (the exemption is live before the thaw, so no watcher
- *     tick can re-freeze the row between the two calls), then wake with the
- *     record's own trigger (E6 `prereq-terminal` / E4 `quota-free`). Call order
- *     and semantics are untouched (⛔ 冻结语义零改 — presentation layer only).
- *     On an awake row there is nothing to wake: the glyph is a no-op (zero
- *     network, never a silent gear flip).
- *   · **点角落箭头 (data-tri-caret 热区) = 打开档位菜单** — the portaled 三态
- *     menu (动作即置态 unchanged).
+ * 交互 (2026-12-03 用户返工第二轮: **去掉倒三角 + 整钮更窄** → 双热区语义收成
+ * **整钮 = 下拉菜单**, §七 分体热区就此退役 — 设计偏离已随注 #session-row-rework2-1203):
+ *   · **点按钮 = 打开/关闭档位菜单** — the portaled 三态 menu (动作即置态
+ *     unchanged). The caret ▾ and its data-tri-caret hot-zone are gone; the
+ *     click stops propagation so the row root's onOpen never fires under it
+ *     (层次即交互: 档位钮点击不顺带打开会话).
+ *   · **唤醒 (wake, 解冻永可用 §6.2) 走两条既有路** — 菜单「人解」项 (同一条
+ *     human-thaw 链: `freeze-control human-thaw` FIRST, then wake with the
+ *     record's own trigger — E6 `prereq-terminal` / E4 `quota-free`, 调用顺序
+ *     与语义零改 ⛔ 冻结语义零改) 或行首 ❄/🔒 角标的一键解冻. The old
+ *     glyph-half wake is retired with the split hot zones.
  *
  * Glyphs per §九④ 拍板: ☀ 人解 / ⚙ 托管 / 🔒 人冻 — 托管 now WEARS ⚙ (this
  * seat overturns the 2026-11-27 「托管不放图标」 quiet-absence rule); the
@@ -72,9 +71,9 @@ const MENU_W = 300
 const MENU_H = 230
 
 /**
- * The row-end 常驻三态按钮 (glyph = wake, caret = menu).
+ * The row-end 常驻三态按钮 (整钮下拉: click = menu, glyph = state face).
  * @param props - owner props from the trailing seat.
- * @returns the split button (+ portaled menu), or null (quiet absence).
+ * @returns the dropdown button (+ portaled menu), or null (quiet absence).
  */
 export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   const [view, setView] = useState<FsmSessionView | null | undefined>(undefined)
@@ -83,7 +82,6 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   const [error, setError] = useState<string | null>(null)
   const rootRef = useRef<HTMLSpanElement | null>(null)
   const glyphRef = useRef<HTMLButtonElement | null>(null)
-  const carRef = useRef<HTMLSpanElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
@@ -106,15 +104,14 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
 
   const open = anchor !== null
 
-  // Close on outside press (both button halves + the portaled menu count as
-  // inside), Escape, and window scroll (the fixed anchor would drift).
+  // Close on outside press (the button + the portaled menu count as inside),
+  // Escape, and window scroll (the fixed anchor would drift).
   useEffect(() => {
     if (!open) return
     const onDown = (event: MouseEvent) => {
       const target = event.target as Node | null
       if (target === null) return
       if (glyphRef.current?.contains(target) === true) return
-      if (carRef.current?.contains(target) === true) return
       if (menuRef.current?.contains(target) === true) return
       setAnchor(null)
     }
@@ -156,7 +153,9 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
 
   /**
    * ① human-thaw bit FIRST: exemption live before the thaw (§6.2).
-   * `actor` = 分期④ 审计留痕 的调用面 (row menu vs the glyph half).
+   * `actor` = 分期④ 审计留痕 的调用面 — this button's only write face is the
+   * dropdown menu (整钮下拉, 2026-12-03); the row-head badge wake is a face
+   * of its own.
    */
   async function writeThawBit(actor: string): Promise<boolean> {
     const bit = await setFreezeControl(taskRef, 'human-thaw', actor)
@@ -208,29 +207,10 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
     }
   }
 
-  /**
-   * 点字形 = 唤醒 (§七 分体交互): the human-thaw wake chain, always available
-   * (§6.2 解冻永可用). A failure surfaces LOUD inside the opened menu (分期2
-   * 判据: 失败必须响亮 — the closed button has no error face of its own).
-   */
-  async function wakeFromGlyph(): Promise<void> {
-    if (pending !== null) return
-    if (!frozen) return // awake row: nothing to wake — zero network, no silent gear flip
-    setPending('human-thaw')
-    setError(null)
-    try {
-      // Same chain as the menu's 人解 item; the bit is skipped only when the
-      // exemption is already live (wake-only — never a redundant write).
-      if (current !== 'human-thaw' && !await writeThawBit('row-glyph')) { openMenu(false); return }
-      if (!await wakeNow()) { openMenu(false); return }
-      await refreshFsmView(sessionId)
-    } finally {
-      setPending(null)
-    }
-  }
-
   const openMenu = (clearError = true): void => {
-    const rect = carRef.current?.getBoundingClientRect()
+    // Anchor on the button box itself — the caret half it used to hang on is
+    // retired (2026-12-03 去倒三角).
+    const rect = glyphRef.current?.getBoundingClientRect()
     if (clearError) setError(null)
     setAnchor(rect ?? null)
   }
@@ -239,9 +219,9 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   const wakeHint = frozen ? ` · ${t('fsm.tri.wake')}` : ''
   const openCls = open ? ` ${css.triBtnOpen}` : ''
 
-  // ONE icon-slot box, two hot zones (用户 2026-12-03 返工「只占一个图标位」):
-  // the glyph area wakes (§七 分体语义不变), the corner caret routes to the
-  // 档位菜单 — 原两颗按钮各占一个图标宽就此收掉.
+  // ONE narrow icon-slot box, ONE hot zone (用户 2026-12-03 第二轮返工
+  // 「更窄 + 去掉倒三角」): click anywhere on the box toggles the 档位菜单 —
+  // the split glyph/caret halves retire with the caret.
   const button = (
     <button
       ref={glyphRef}
@@ -253,20 +233,17 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
       title={`${label} — ${descOf(current)}${wakeHint}`}
       disabled={pending !== null}
       onClick={(event) => {
-        const onCaret = (event.target as Element | null)?.closest('[data-tri-caret]') !== null
-        if (onCaret) {
-          if (open) setAnchor(null)
-          else openMenu()
-          return
-        }
-        void wakeFromGlyph()
+        // 层次即交互: the row root's onOpen must not fire under the control —
+        // pressing 档位钮 opens the menu, never the session row.
+        event.stopPropagation()
+        if (open) setAnchor(null)
+        else openMenu()
       }}
       onKeyDown={(event: ReactKeyboardEvent) => { if (event.key === 'ArrowDown' && !open) openMenu() }}
     >
       {/* 三态皆图标 (用户 2026-11-30 直令 + §九④ 拍板 ⚙): 人解/人冻/托管 all
           wear their glyph on this seat — 托管不放图标 口径就此退役. */}
       <span className={css.triStateIcon} aria-hidden="true">{iconOf(current)}</span>
-      <span ref={carRef} className={css.triCar} data-tri-caret aria-hidden="true">▾</span>
     </button>
   )
 
