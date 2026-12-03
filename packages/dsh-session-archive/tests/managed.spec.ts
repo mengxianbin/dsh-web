@@ -291,6 +291,38 @@ describe('归档档位由冻结档位推导 (session-row-build-1202 §九② 拍
     expect(await readFreezeControls(host.home)).toBeNull()
   })
 
+  it('readFreezeControls: A案会话维度腿 — sessionControls 覆盖记录侧, 无记录会话也入表, 坏形 fail-closed', async () => {
+    const host = greenHost()
+    // 双态同文件（freeze-gear-placement-1203 A案 cutover）: 记录侧旧值 + 会话键
+    // 活值 → 会话维度单源胜（与落地知会给 session-ae71cbf5 的读法同式）。
+    writeFileSync(join(host.home, 'task-fsm-state.json'), JSON.stringify({
+      version: 1,
+      tasks: {
+        'ref-legacy': { state: 'deferred', freezeControl: 'human-thaw', session: { id: SID, mode: 'active' } },
+      },
+      sessionControls: {
+        [SID]: { freezeControl: 'human-freeze', controlAudit: [] },
+        'session-norecord-1': { freezeControl: 'human-thaw' }, // 无记录会话行上人改的档
+        'session-auto-1': { freezeControl: 'auto' },
+      },
+    }))
+    const map = await readFreezeControls(host.home)
+    expect(map?.get(SID)).toBe('human-freeze') // 会话维度单源胜过记录侧旧值
+    expect(map?.get('session-norecord-1')).toBe('human-thaw')
+    expect(map?.get('session-auto-1')).toBe('auto')
+    expect(map?.size).toBe(3)
+
+    // 坏形容器 / 坏条目 → null（fail-closed, 与 tasks 容器同纪律）。
+    writeFileSync(join(host.home, 'task-fsm-state.json'), JSON.stringify({
+      version: 1, tasks: {}, sessionControls: 'nope',
+    }))
+    expect(await readFreezeControls(host.home)).toBeNull()
+    writeFileSync(join(host.home, 'task-fsm-state.json'), JSON.stringify({
+      version: 1, tasks: {}, sessionControls: { 'session-x': 'human-thaw' },
+    }))
+    expect(await readFreezeControls(host.home)).toBeNull()
+  })
+
   it('POST /managed derives from the freeze control on disk (integration: bot + 人解 → 非托管)', async () => {
     const host = greenHost({ attention: { [SID]: { class: 'bot-worker' } } })
     writeFileSync(join(host.home, 'task-fsm-state.json'), JSON.stringify({

@@ -52,7 +52,10 @@ export function FsmFrozenWatcher({ sessionId }: FsmFrozenWatcherProps) {
       // retry owner (fsm-tri-fetch-retry-1130: stacking the shared backoff
       // loop on top would double the request rate during an outage; the
       // action path and lookups keep the backoff).
-      void refreshFsmViewOutcome(sessionId, { retry: false }).then(({ notFound }) => {
+      // recordOnly (freeze-gear-placement-1203 A案): this leg asks "is there
+      // a record?" while row legs now synthesize a view for record-less
+      // sessions — the exact-404 stop rule below rides the record leg alone.
+      void refreshFsmViewOutcome(sessionId, { retry: false, recordOnly: true }).then(({ notFound }) => {
         // Exactly 404 = no FSM record: stop this watcher's interval quietly
         // (no log, no state — a later E1 entry re-mounts a fresh watcher).
         // 5xx / network / timeout resolve notFound: false and keep polling.

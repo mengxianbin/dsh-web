@@ -1,27 +1,34 @@
 /**
  * POST /api/task-fsm/freeze-control route fixture (freeze-reclaim-phase2-1127
- * 分期3, §6.4 三态裁定 #16): the REAL handler over a REAL FsmStore.
+ * 分期3 §6.4 三态裁定 #16 + freeze-gear-placement-1203 A案落点): the REAL
+ * handler over a REAL FsmStore.
+ *
+ * A案 (裁定 2026-12-03): the control state lives in the SESSION-scoped
+ * single source `file.sessionControls[sessionId]` (same ledger file, same
+ * atomic write); the record-side field is migration-read-only and must stay
+ * undefined (反双写/双账判据).
  *
  * Contract under test:
- *  ① 200 sets `freezeControl`, and **history is byte-identical** — the control
- *     state is a structural per-record field (谁改: 人), not a state transition.
- *     HistoryEventSchema is a whitelist, so an invented event would make
- *     parseFsmFile fail-close the WHOLE ledger; the route therefore writes no
- *     history entry (parent/attach 同口径).
+ *  ① 200 sets `sessionControls[sessionId].freezeControl`, and **history is
+ *     byte-identical** — the control state is a structural per-session field
+ *     (谁改: 人), not a state transition. HistoryEventSchema is a whitelist,
+ *     so an invented event would make parseFsmFile fail-close the WHOLE
+ *     ledger; the route therefore writes no history entry (parent/attach
+ *     同口径).
  *  ② all three states switch (human-freeze / human-thaw / auto); `auto` is the
  *     revocable "回自动托管" position (default = absent = 自动托管).
  *  ③ idempotent: same value re-POST → 200 with zero drift.
- *  ④ 404 unknown taskRef (+ hint), 400 bad body / non-whitelist control,
- *     405 non-POST, 403 non-loopback (zero write).
+ *  ④ 404 unknown taskRef (+ hint), 400 bad body / non-whitelist control /
+ *     session-less record, 405 non-POST, 403 non-loopback (zero write).
  *  ⑤ cross-face: the written value is exactly what the mem-floor watcher
  *     gates on — human-thaw survives a sustained below-enter pass, auto
- *     freezes normally (the watcher reads the same field off the same store).
+ *     freezes normally (the watcher reads the same session-scoped entry).
  *  ⑥ 档位变更审计 (分期④ 审计留痕, 2026-11-30): a successful set appends
- *     `controlAudit {who, when, from→to}` — who = calling face (`actor`,
- *     default `web-ui` when absent, 400 when present-but-invalid), when =
- *     server clock, from→to = server-read old→new value; same-value re-POST
- *     appends nothing (idempotent zero-drift); history stays byte-identical
- *     (the whitelist fail-closed semantics are untouched).
+ *     `controlAudit {who, when, from→to}` on the session entry — who = calling
+ *     face (`actor`, default `web-ui` when absent, 400 when present-but-invalid),
+ *     when = server clock, from→to = server-read old→new value; same-value
+ *     re-POST appends nothing (idempotent zero-drift); history stays
+ *     byte-identical (the whitelist fail-closed semantics are untouched).
  *
  * test-standards-allow: dsh-task-fsm machine-behavior fixture — no user role
  * exists for a loopback route contract (bdd-title would be fiction, the
@@ -158,7 +165,7 @@ function belowEnterWatcher(t: ReturnType<typeof setup>, free: number, nowAt: () 
 }
 
 describe('POST /api/task-fsm/freeze-control (§6.4 三态人面写入口)', () => {
-  it('sets freezeControl without writing any history entry (结构字段 ≠ 状态转移)', async () => {
+  it('sets the session-scoped control without writing history (结构字段 ≠ 状态转移, 记录侧零写)', async () => {
     const t = setup()
     try {
       await seed(t, TARGET_REF, 'freeze-control 夹具·目标')
@@ -170,7 +177,10 @@ describe('POST /api/task-fsm/freeze-control (§6.4 三态人面写入口)', () =
       expect(hit.body.ok).toBe(true)
 
       const after = t.store.load()
-      expect(after.tasks[TARGET_REF]?.freezeControl).toBe('human-thaw')
+      // A案单源：记录在场 → 键 = record.session.id（本夹具 = SESSION_A）。
+      expect(after.sessionControls?.[SESSION_A]?.freezeControl).toBe('human-thaw')
+      // ⛔ 反双写：记录侧字段永不再写（A案唯一写面 = 会话键）。
+      expect(after.tasks[TARGET_REF]?.freezeControl).toBeUndefined()
       // ⛔ 不写 history：控制态是结构字段（HistoryEventSchema 白名单会 fail-closed 拒整账）。
       expect(after.tasks[TARGET_REF]?.history).toEqual(beforeHistory)
       // 冻结/解冻本体没被代跑：session 原样（只写门控位）。
@@ -188,13 +198,13 @@ describe('POST /api/task-fsm/freeze-control (§6.4 三态人面写入口)', () =
       const seedHistory = JSON.stringify(t.store.load().tasks[TARGET_REF]?.history ?? [])
       const first = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-freeze' })
       expect(first.status).toBe(200)
-      expect(t.store.load().tasks[TARGET_REF]?.freezeControl).toBe('human-freeze')
+      expect(t.store.load().sessionControls?.[SESSION_A]?.freezeControl).toBe('human-freeze')
       const second = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-thaw' })
       expect(second.status).toBe(200)
-      expect(t.store.load().tasks[TARGET_REF]?.freezeControl).toBe('human-thaw')
+      expect(t.store.load().sessionControls?.[SESSION_A]?.freezeControl).toBe('human-thaw')
       const third = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'auto' })
       expect(third.status).toBe(200)
-      expect(t.store.load().tasks[TARGET_REF]?.freezeControl).toBe('auto')
+      expect(t.store.load().sessionControls?.[SESSION_A]?.freezeControl).toBe('auto')
       expect(JSON.stringify(t.store.load().tasks[TARGET_REF]?.history ?? [])).toBe(seedHistory)
     } finally {
       t.cleanup()
@@ -210,8 +220,10 @@ describe('POST /api/task-fsm/freeze-control (§6.4 三态人面写入口)', () =
       const again = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-freeze' })
       expect(again.status).toBe(200)
       const twice = t.store.load()
-      expect(twice.tasks[TARGET_REF]?.freezeControl).toBe('human-freeze')
+      expect(twice.sessionControls?.[SESSION_A]?.freezeControl).toBe('human-freeze')
+      // 双账零漂移：记录册与会话册都一字不动（幂等 = 零写盘）。
       expect(JSON.stringify(twice.tasks)).toBe(JSON.stringify(once.tasks))
+      expect(JSON.stringify(twice.sessionControls ?? {})).toBe(JSON.stringify(once.sessionControls ?? {}))
     } finally {
       t.cleanup()
     }
@@ -226,14 +238,15 @@ describe('POST /api/task-fsm/freeze-control (§6.4 三态人面写入口)', () =
       expect((await post(t.freezeControl, { taskRef: TARGET_REF, control: 'lock' })).status).toBe(400)
       expect((await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human' })).status).toBe(400)
       expect((await post(t.freezeControl, { taskRef: TARGET_REF, control: null })).status).toBe(400)
-      // 400 也零写：validate 在 store.update 之前。
+      // 400 也零写：validate 在 store.update 之前（两册皆空）。
+      expect(t.store.load().sessionControls?.[SESSION_A]).toBeUndefined()
       expect(t.store.load().tasks[TARGET_REF]?.freezeControl).toBeUndefined()
     } finally {
       t.cleanup()
     }
   })
 
-  it('an unknown taskRef answers 404 with the dispatch hint', async () => {
+  it('an unknown taskRef answers 404 with the dispatch hint (且零写)', async () => {
     const t = setup()
     try {
       await seed(t, TARGET_REF, 'freeze-control 夹具·404')
@@ -241,6 +254,52 @@ describe('POST /api/task-fsm/freeze-control (§6.4 三态人面写入口)', () =
       expect(miss.status).toBe(404)
       expect(miss.body.ok).toBe(false)
       expect(String(miss.body.hint ?? '')).toContain('POST /api/task-fsm/create')
+      // 非会话形、无记录 → 连会话册都不落键（零写）。
+      expect(t.store.load().sessionControls).toEqual({})
+    } finally {
+      t.cleanup()
+    }
+  })
+
+  it('a record WITHOUT a session id answers 400 loud (会话无键不落, 零写)', async () => {
+    const t = setup()
+    try {
+      // E1 不带 sessionId → 记录在场但 session.id 空：无会话键可落，响亮拒而非静默造键。
+      const sc = await post(t.scope, { key: SCOPE, prio: 'yellow', intent: 'dsh 板（freeze-control 夹具）' })
+      expect([200, 409]).toContain(sc.status)
+      const cr = await post(t.create, {
+        taskRef: UNKNOWN_REF,
+        worktreePlan: '开 worktree .wt/freeze-control-fixture 再动手（worktree 预案）',
+        scope: SCOPE,
+        title: 'freeze-control 夹具·无会话',
+      })
+      expect(cr.status).toBe(200)
+      expect((await post(t.transition, { taskRef: UNKNOWN_REF, event: 'E1' })).status).toBe(200)
+      expect(t.store.load().tasks[UNKNOWN_REF]?.session?.id).toBe('')
+
+      const hit = await post(t.freezeControl, { taskRef: UNKNOWN_REF, control: 'human-thaw' })
+      expect(hit.status).toBe(400)
+      expect(hit.body.ok).toBe(false)
+      expect(String(hit.body.error ?? '')).toContain('session')
+      expect(t.store.load().sessionControls).toEqual({})
+      expect(t.store.load().tasks[UNKNOWN_REF]?.freezeControl).toBeUndefined()
+    } finally {
+      t.cleanup()
+    }
+  })
+
+  it('a session-form taskRef with NO record writes the synthesized-loop key (合成回路写面)', async () => {
+    const t = setup()
+    try {
+      const SESSION_SYNTH = 'session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+      // 无记录 + 会话形 taskRef = 合成视图回路：键 = taskRef 本尊（行腿读面同键回读）。
+      const hit = await post(t.freezeControl, { taskRef: SESSION_SYNTH, control: 'human-freeze' })
+      expect(hit.status).toBe(200)
+      expect(hit.body.ok).toBe(true)
+      const file = t.store.load()
+      expect(file.sessionControls?.[SESSION_SYNTH]?.freezeControl).toBe('human-freeze')
+      expect(file.tasks[SESSION_SYNTH]).toBeUndefined() // 绝不造记录（反伪记录）
+      expect(file.tasks[SESSION_SYNTH]?.freezeControl).toBeUndefined()
     } finally {
       t.cleanup()
     }
@@ -261,6 +320,7 @@ describe('POST /api/task-fsm/freeze-control (§6.4 三态人面写入口)', () =
       const remote = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-freeze' }, '10.0.0.5:9999')
       expect(remote.status).toBe(403)
       expect(remote.body.ok).toBe(false)
+      expect(t.store.load().sessionControls?.[SESSION_A]).toBeUndefined()
       expect(t.store.load().tasks[TARGET_REF]?.freezeControl).toBeUndefined()
     } finally {
       t.cleanup()
@@ -294,7 +354,7 @@ describe('POST /api/task-fsm/freeze-control (§6.4 三态人面写入口)', () =
       const fired = autoWatcher.tick()
       expect(fired.frozen).toEqual([TARGET_REF])
       expect(t.store.load().tasks[TARGET_REF]?.session?.mode).toBe('frozen')
-      expect(t.store.load().tasks[TARGET_REF]?.freezeControl).toBe('auto')
+      expect(t.store.load().sessionControls?.[SESSION_A]?.freezeControl).toBe('auto')
     } finally {
       t.cleanup()
     }
@@ -310,7 +370,7 @@ describe('freeze-control 档位变更审计 (分期④ 审计留痕, 机检⑤, 
 
       const thaw = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-thaw' }, '127.0.0.1:3080', { actor: 'row-menu' })
       expect(thaw.status).toBe(200)
-      const first = t.store.load().tasks[TARGET_REF]?.controlAudit
+      const first = t.store.load().sessionControls?.[SESSION_A]?.controlAudit
       expect(first).toHaveLength(1)
       expect(first?.[0]?.who).toBe('row-menu')
       expect(Number.isNaN(Date.parse(first?.[0]?.when ?? ''))).toBe(false)
@@ -319,14 +379,17 @@ describe('freeze-control 档位变更审计 (分期④ 审计留痕, 机检⑤, 
 
       const froze = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-freeze' }, '127.0.0.1:3080', { actor: 'script-probe' })
       expect(froze.status).toBe(200)
-      const second = t.store.load().tasks[TARGET_REF]?.controlAudit
+      const second = t.store.load().sessionControls?.[SESSION_A]?.controlAudit
       expect(second).toHaveLength(2)
       expect(second?.[1]?.who).toBe('script-probe')
       expect(second?.[1]?.from).toBe('human-thaw')
       expect(second?.[1]?.to).toBe('human-freeze')
 
-      // 审计走独立字段：history 仍一字不写（白名单 fail-closed 语义不动）。
+      // 审计走独立字段：history 仍一字不写（白名单 fail-closed 语义不动）；
+      // 记录侧零写 = 审计条目恒空（schema `.default([])` 每次解析补空数组，缺位非断言点）。
       expect(JSON.stringify(t.store.load().tasks[TARGET_REF]?.history ?? [])).toBe(historyBefore)
+      expect(t.store.load().tasks[TARGET_REF]?.controlAudit ?? []).toHaveLength(0)
+      expect(t.store.load().tasks[TARGET_REF]?.freezeControl).toBeUndefined()
     } finally {
       t.cleanup()
     }
@@ -338,7 +401,7 @@ describe('freeze-control 档位变更审计 (分期④ 审计留痕, 机检⑤, 
       await seed(t, TARGET_REF, 'freeze-control 夹具·缺省who')
       const hit = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-thaw' })
       expect(hit.status).toBe(200)
-      expect(t.store.load().tasks[TARGET_REF]?.controlAudit?.[0]?.who).toBe('web-ui')
+      expect(t.store.load().sessionControls?.[SESSION_A]?.controlAudit?.[0]?.who).toBe('web-ui')
     } finally {
       t.cleanup()
     }
@@ -351,7 +414,7 @@ describe('freeze-control 档位变更审计 (分期④ 审计留痕, 机检⑤, 
       await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-thaw' })
       const again = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-thaw' })
       expect(again.status).toBe(200)
-      expect(t.store.load().tasks[TARGET_REF]?.controlAudit).toHaveLength(1)
+      expect(t.store.load().sessionControls?.[SESSION_A]?.controlAudit).toHaveLength(1)
     } finally {
       t.cleanup()
     }
@@ -365,10 +428,11 @@ describe('freeze-control 档位变更审计 (分期④ 审计留痕, 机检⑤, 
       expect(blank.status).toBe(400)
       const nonString = await post(t.freezeControl, { taskRef: TARGET_REF, control: 'human-thaw' }, '127.0.0.1:3080', { actor: 42 })
       expect(nonString.status).toBe(400)
-      const record = t.store.load().tasks[TARGET_REF]
-      expect(record?.freezeControl).toBeUndefined()
+      const entry = t.store.load().sessionControls?.[SESSION_A]
+      expect(entry?.freezeControl).toBeUndefined()
       // 零写 = 审计条目为空（schema `.default([])` 解析补空数组，缺位非断言点）。
-      expect(record?.controlAudit ?? []).toHaveLength(0)
+      expect(entry?.controlAudit ?? []).toHaveLength(0)
+      expect(t.store.load().tasks[TARGET_REF]?.freezeControl).toBeUndefined()
     } finally {
       t.cleanup()
     }
