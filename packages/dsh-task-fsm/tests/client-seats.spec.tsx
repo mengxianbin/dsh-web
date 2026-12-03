@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 /**
- * Browser-half specs: the four row seats register under this package's own
- * occupant ids (the 2026-11-29 行尾三态返工 adds the action-strip dropdown +
- * the resting lamp), the freeze mark renders ❄️/🔒 with the reason as its
- * title, and the hover lines render the queue tier + four-piece only when a
- * record exists (quiet absence otherwise).
+ * Browser-half specs: the row seats register under this package's own
+ * occupant ids (session-row-build-1202 §七: the trailing常驻三态按钮 replaced
+ * BOTH the lamp and the hover-strip dropdown — 3 处冻结展示 → 2 处, so the
+ * action strip carries no occupant from this package), the freeze mark renders
+ * ❄️/🔒 with the reason as its title, and the hover lines render the queue
+ * tier + four-piece only when a record exists (quiet absence otherwise).
  */
 import { act, cleanup, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -52,7 +53,7 @@ afterEach(() => {
 })
 
 describe('seat registration (apply)', () => {
-  it('seats all four row occupants under this package’s ids', () => {
+  it('seats the row occupants under this package’s ids — trailing only, no action-strip injection', () => {
     const registrations: { name: string; id?: string }[] = []
     const ctx = {
       effect: (fn: () => unknown) => { fn(); return () => {} },
@@ -78,11 +79,13 @@ describe('seat registration (apply)', () => {
     expect(names).toContain('sidebar.session.row.hover')
     expect(registrations.some((r) => r.id === 'task-fsm-freeze-mark')).toBe(true)
     expect(registrations.some((r) => r.id === 'task-fsm-hover-lines')).toBe(true)
-    // 2026-11-29 行尾三态返工: the action-strip dropdown + the resting lamp.
-    expect(names).toContain('sidebar.workspaces.session.row.action')
+    // session-row-build-1202 §七: ONE 常驻三态按钮 in the trailing seat; the
+    // 2026-11-29 hover-strip dropdown injection is retired (双份注入 → 单处).
     expect(names).toContain('sidebar.session.row.trailing')
-    expect(registrations.some((r) => r.id === 'task-fsm-tri-state')).toBe(true)
-    expect(registrations.some((r) => r.id === 'task-fsm-tri-lamp')).toBe(true)
+    expect(registrations.some((r) => r.id === 'task-fsm-tri-button')).toBe(true)
+    expect(names).not.toContain('sidebar.workspaces.session.row.action')
+    expect(registrations.some((r) => r.id === 'task-fsm-tri-state')).toBe(false)
+    expect(registrations.some((r) => r.id === 'task-fsm-tri-lamp')).toBe(false)
   })
 })
 

@@ -5,7 +5,7 @@
  * card takes no text input (no input/textarea/select/contenteditable) and,
  * since the 2026-11-29 行尾三态返工 (判据源 = session-fd4344b5 L3468 + 用户
  * 四点令), carries ZERO action buttons: every human state action lives in the
- * row-end three-state dropdown (tri-state-control.spec.tsx), and the card
+ * row-end three-state gear button (tri-state-button.spec.tsx), and the card
  * keeps only the info + pointer lines. It carries the freeze notice + state
  * snapshot + wake triggers, and the publish bridge drives it through the
  * pending-interaction channel ahead of the ask card.

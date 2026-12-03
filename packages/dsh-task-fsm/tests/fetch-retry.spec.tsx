@@ -19,7 +19,7 @@
  */
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { FsmTriStateControl } from '../src/client/FsmTriStateControl.tsx'
+import { FsmTriStateButton } from '../src/client/FsmTriStateButton.tsx'
 import {
   lookupFsmView, peekFsmView, refreshFsmViewOutcome, resetFsmLookup, subscribeFsmViews,
   type FsmSessionView,
@@ -96,7 +96,7 @@ describe('① 自愈夹具 (首取超时 → 端点恢复 → 按钮出现, 无�
     fetchMock.mockImplementationOnce(async () => {
       throw new DOMException('The operation was aborted because the signal timed out', 'TimeoutError')
     })
-    const { container } = render(<FsmTriStateControl sessionId="session-heal" />)
+    const { container } = render(<FsmTriStateButton sessionId="session-heal" />)
     await advance(1) // the coalescing flush window (0ms)
     // First attempt failed → quiet absence, and the failure cached NOTHING
     // (poison-cache fix: peek stays undefined, so a later mount refetches).
@@ -133,7 +133,7 @@ describe('② 批量读数 (同屏 N 行 → 一发拉全行, 判据 ≤2)', () 
     render(
       <>
         {Array.from({ length: 13 }, (_, i) => (
-          <FsmTriStateControl key={i} sessionId={`session-row-${String(i)}`} />
+          <FsmTriStateButton key={i} sessionId={`session-row-${String(i)}`} />
         ))}
       </>,
     )
@@ -150,8 +150,8 @@ describe('② 批量读数 (同屏 N 行 → 一发拉全行, 判据 ≤2)', () 
 
   it('concurrent lookups of the same id share ONE read (single-flight dedup)', async () => {
     routeHealthy()
-    render(<FsmTriStateControl sessionId="session-dupe" />)
-    render(<FsmTriStateControl sessionId="session-dupe" />)
+    render(<FsmTriStateButton sessionId="session-dupe" />)
+    render(<FsmTriStateButton sessionId="session-dupe" />)
     await advance(1)
     expect(sessionUrls()).toHaveLength(1)
     expect(screen.getAllByRole('button', { name: /冻结三态控制/ })).toHaveLength(2)
@@ -162,14 +162,19 @@ describe('③ 重试封顶 (1s→2s→4s, 3 次封顶 — 反例: 无上限打�
   it('a dead endpoint gets 1 attempt + exactly 3 retry legs, then stops with a loud line', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     fetchMock.mockImplementation(async () => { throw new Error('down') })
-    render(<FsmTriStateControl sessionId="session-dead" />)
+    render(<FsmTriStateButton sessionId="session-dead" />)
     await advance(1)
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    await advance(1_000) // leg 1
+    // Each leg lands its fetch through a 0ms coalescing flush one step AFTER
+    // the backoff timer itself; under fake clocks that flush sits exactly on
+    // the advance target unless the window carries +1ms of headroom (real
+    // timers verified the 1s/2s/4s chain intact — this is a test-clock edge,
+    // not a retry-logic change).
+    await advance(1_001) // leg 1
     expect(fetchMock).toHaveBeenCalledTimes(2)
-    await advance(2_000) // leg 2
+    await advance(2_001) // leg 2
     expect(fetchMock).toHaveBeenCalledTimes(3)
-    await advance(4_000) // leg 3 (cap)
+    await advance(4_001) // leg 3 (cap)
     expect(fetchMock).toHaveBeenCalledTimes(4)
     // Exhausted: a long quiet window never fires a 5th request.
     await advance(600_000)
@@ -181,7 +186,7 @@ describe('③ 重试封顶 (1s→2s→4s, 3 次封顶 — 反例: 无上限打�
   it('an answered read ends the retry cycle (success stops asking)', async () => {
     routeHealthy()
     fetchMock.mockImplementationOnce(async () => { throw new Error('down') })
-    render(<FsmTriStateControl sessionId="session-recover" />)
+    render(<FsmTriStateButton sessionId="session-recover" />)
     await advance(1)
     expect(fetchMock).toHaveBeenCalledTimes(1)
     await advance(1_000) // the leg succeeds
@@ -195,19 +200,19 @@ describe('③ 重试封顶 (1s→2s→4s, 3 次封顶 — 反例: 无上限打�
 describe('④ 缓存 TTL (60s, 挂载吃缓存 + 过期后台重验)', () => {
   it('a fresh entry answers without a fetch; an aged one revalidates (stale-while-revalidate)', async () => {
     routeHealthy()
-    const first = render(<FsmTriStateControl sessionId="session-ttl" />)
+    const first = render(<FsmTriStateButton sessionId="session-ttl" />)
     await advance(1)
     expect(sessionUrls()).toHaveLength(1)
     first.unmount()
     // Within the TTL: remount paints from cache, zero requests.
-    render(<FsmTriStateControl sessionId="session-ttl" />)
+    render(<FsmTriStateButton sessionId="session-ttl" />)
     await advance(1)
     expect(sessionUrls()).toHaveLength(1)
     cleanup()
     // Past the TTL: the known value still paints at once (stale beats blank)
     // while a background revalidation refetches it.
     await advance(60_001)
-    render(<FsmTriStateControl sessionId="session-ttl" />)
+    render(<FsmTriStateButton sessionId="session-ttl" />)
     await advance(1)
     expect(screen.getByRole('button', { name: /冻结三态控制/ })).toBeTruthy()
     expect(sessionUrls()).toHaveLength(2)
@@ -238,9 +243,10 @@ describe('⑤ 订阅刷新带重试 (动作路径 refresh → 同一退避 → �
 
   it('a fresh TTL entry still serves a menu pick chain (existing action semantics untouched)', async () => {
     routeHealthy()
-    render(<FsmTriStateControl sessionId="session-menu" />)
+    render(<FsmTriStateButton sessionId="session-menu" />)
     await advance(1)
-    fireEvent.click(screen.getByRole('button', { name: /冻结三态控制/ }))
+    // 分体交互 (§七): the CARET half opens the menu — the glyph half wakes.
+    fireEvent.click(screen.getByRole('button', { name: /档位菜单/ }))
     await advance(1)
     expect(screen.getAllByRole('menuitemradio')).toHaveLength(3)
   })

@@ -32,6 +32,9 @@ export const zh = {
   'fsm.tri.humanFreezeDesc': '永久冻结，不自动解冻，除非人工改回托管或人解',
   'fsm.tri.humanThawDesc': '解冻并永久豁免冻结，除非人工改回托管或人冻',
   'fsm.tri.hint': '本卡只读 · 切态请用会话行右侧的三态下拉',
+  // 分体交互 (session-row-build-1202 §七): 点字形=唤醒、点箭头=菜单。
+  'fsm.tri.menuLabel': '档位菜单',
+  'fsm.tri.wake': '点此唤醒',
   'fsm.frozen.fail': '操作失败',
 } as const
 
@@ -57,6 +60,9 @@ export const en = {
   'fsm.tri.humanFreezeDesc': 'Frozen permanently; no auto-thaw until a human switches it',
   'fsm.tri.humanThawDesc': 'Thawed and exempt from freezing until a human switches it',
   'fsm.tri.hint': 'Read-only card · switch state from the row-end three-state dropdown',
+  // 分体交互 (session-row-build-1202 §七): glyph = wake, caret = menu.
+  'fsm.tri.menuLabel': 'Gear menu',
+  'fsm.tri.wake': 'Click to wake',
   'fsm.frozen.fail': 'Action failed',
 } as const
 

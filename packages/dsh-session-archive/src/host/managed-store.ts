@@ -1,21 +1,25 @@
 /**
- * 归档托管档 persistence + resolution (archive-reliable-managed-1128 子任务B):
- * every session has an effective archive mode — **托管** (managed: archive
- * itself at the 🟢 terminal) or **非托管** (non-managed: wait for a human) —
- * resolved as
+ * 归档托管档 persistence + resolution (archive-reliable-managed-1128 子任务B;
+ * 推导面 reworked by session-row-build-1202 §九② 拍板): every session has an
+ * effective archive mode — **托管** (managed: archive itself at the 🟢 terminal)
+ * or **非托管** (non-managed: wait for a human) — resolved as
  *
- *   effective = explicit per-session override ?? session-type default
+ *   effective = explicit per-session override ?? 冻结档位推导 (freeze control)
  *
- * `session type` decides the DEFAULT only, never the final behaviour
- * (user ruling 2026-11-28): `human` → non-managed, any `bot-*` class →
- * managed. A human can flip either way through `POST /managed` and the
- * override persists in `$DSH_HOME/dsh-session-archive/managed.json`
- * (atomic write, restart-safe).
+ * The DEFAULT now derives from the session's freeze control (归档档位被冻结
+ * 档位收编, §二#8): `human-thaw` / `human-freeze` → non-managed (人工领地,
+ * 机器连归档都不动), `auto` → managed (托管 → 自动归档). A session with NO FSM
+ * record falls back to the session-type default (fail-safe, unchanged):
+ * `human` → non-managed, any `bot-*` class → managed. A human can still flip
+ * either way through `POST /managed`; the override persists in
+ * `$DSH_HOME/dsh-session-archive/managed.json` (atomic write, restart-safe)
+ * and always wins over the derivation — this module's WRITE face is untouched.
  *
- * Fail-closed by construction (可用性四问 ④): an unreadable document reads
- * `null` and every consumer treats it as **non-managed** — an automated
- * archive refuses rather than guessing, so a broken store can never cause a
- * mis-archive (等人工, not 误归档).
+ * Fail-closed by construction (可用性四问 ④): an unreadable override document
+ * reads `null` and every consumer treats it as **non-managed**; an unreadable
+ * FSM state reads `null` and the derivation likewise refuses to guess — an
+ * automated archive refuses rather than guessing, so a broken store can never
+ * cause a mis-archive (等人工, not 误归档).
  * @module @linxin666/dsh-session-archive/host/managed-store
  */
 
@@ -23,6 +27,8 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { IdentityClass } from './identity.ts'
 import { writeJsonAtomic } from './ledger.ts'
+import { fsmStatePath } from './reconcile.ts'
+import { canonicalSessionId } from './session-files.ts'
 
 /** The two archive modes (托管/非托管). */
 export type ManagedMode = 'managed' | 'non-managed'
@@ -30,7 +36,7 @@ export type ManagedMode = 'managed' | 'non-managed'
 /** One session's resolved mode: the effective mode + where it came from. */
 export interface ManagedReading {
   readonly mode: ManagedMode
-  /** `override` = an explicit human flip; `default` = the session-type default. */
+  /** `override` = an explicit human flip; `default` = the derived default (冻结档位推导, fallback = session type). */
   readonly source: 'override' | 'default'
 }
 
@@ -88,14 +94,29 @@ export async function writeManaged(dshHome: string, doc: ManagedDocument): Promi
 }
 
 /**
- * The session-type default (B-⑥): `session type → 默认档`, deciding the
- * default ONLY — a human override always wins (user ruling 2026-11-28).
- * An unrecorded session counts `human` (identity.ts fail-toward-protection
- * default) → non-managed, so automation never sweeps an unclassified session.
+ * The default archive mode (session-row-build-1202 §九② 拍板, 2026-12-02):
+ * derived from the FREEZE control first; the session class is only the
+ * no-record fallback.
+ *   · `human-thaw` / `human-freeze` → non-managed (人解/人冻 = 人工领地,
+ *     机器连归档都不动);
+ *   · `auto` — including a record that carries no control field (the FSM
+ *     schema default) — → managed (托管 → 自动归档);
+ *   · `null` (FSM state unreadable) → non-managed: fail-closed, the
+ *     derivation refuses to guess (读不到 = 保守, 自动化宁可不归档);
+ *   · `undefined` (no FSM record names this session) → the session-type
+ *     default (fail-safe, unchanged): `human`/unrecorded → non-managed so
+ *     automation never sweeps an unclassified session, `bot-*` → managed.
  * @param sessionClass - the target's identity class; `undefined` = unrecorded.
+ * @param freezeControl - the session's freeze control; `null` = FSM unreadable; absent = no FSM record.
  * @returns the default mode.
  */
-export function defaultManagedMode(sessionClass: IdentityClass | undefined): ManagedMode {
+export function defaultManagedMode(
+  sessionClass: IdentityClass | undefined,
+  freezeControl?: FreezeControl | null,
+): ManagedMode {
+  if (freezeControl === 'human-thaw' || freezeControl === 'human-freeze') return 'non-managed'
+  if (freezeControl === 'auto') return 'managed'
+  if (freezeControl === null) return 'non-managed'
   return sessionClass === 'human' || sessionClass === undefined ? 'non-managed' : 'managed'
 }
 
@@ -105,11 +126,74 @@ export function defaultManagedMode(sessionClass: IdentityClass | undefined): Man
  *   `non-managed` with source `default` (the automated leg refuses below).
  * @param id - canonical session id.
  * @param sessionClass - the target's identity class (undefined = human default).
+ * @param freezeControls - the FSM freeze-control map (`readFreezeControls`);
+ *   `null` = FSM unreadable (fail-closed non-managed), absent = derivation not
+ *   consulted (session-class default — the pre-rework behaviour).
  * @returns the effective mode + its source.
  */
-export function resolveManaged(doc: ManagedDocument | null, id: string, sessionClass: IdentityClass | undefined): ManagedReading {
+export function resolveManaged(
+  doc: ManagedDocument | null,
+  id: string,
+  sessionClass: IdentityClass | undefined,
+  freezeControls?: FreezeControlMap | null,
+): ManagedReading {
   if (doc === null) return { mode: 'non-managed', source: 'default' }
   const override = doc.entries[id]
   if (override !== undefined) return { mode: override, source: 'override' }
-  return { mode: defaultManagedMode(sessionClass), source: 'default' }
+  const control = freezeControls === undefined
+    ? undefined
+    : freezeControls === null ? null : freezeControls.get(id)
+  return { mode: defaultManagedMode(sessionClass, control), source: 'default' }
+}
+
+/** One session's freeze control as dsh-task-fsm records it (§6.4 三态). */
+export type FreezeControl = 'human-thaw' | 'human-freeze' | 'auto'
+
+/** Canonical session id → freeze control (one entry per session-bound FSM record). */
+export type FreezeControlMap = ReadonlyMap<string, FreezeControl>
+
+/**
+ * Read `$DSH_HOME/task-fsm-state.json` and map every session-bound record to
+ * its freeze control — the derivation input for the archive default (§九②).
+ * READ-ONLY: dsh-task-fsm owns that file (先例 = reconcile.ts `fsmStatePath` /
+ * `readFsmDoneRows`); this plugin never writes it. A record without a
+ * `freezeControl` field reads as `auto` (the FSM schema default).
+ *
+ * Fail-safe / fail-closed split (可用性门 ④):
+ *   · ENOENT → EMPTY map — the FSM plugin may simply be off; every session
+ *     then falls back to its session-class default (no aggressive guess);
+ *   · any other read/parse failure → `null` — the derivation refuses to
+ *     guess and consumers fold it to non-managed (读不到 = 保守).
+ * @param dshHome - the DSH home holding the FSM state file.
+ * @returns the session→control map, or null when the file could not be read.
+ */
+export async function readFreezeControls(dshHome: string): Promise<FreezeControlMap | null> {
+  let raw: string
+  try {
+    raw = await readFile(fsmStatePath(dshHome), 'utf8')
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'ENOENT') return new Map()
+    return null
+  }
+  try {
+    const parsed = JSON.parse(raw) as { tasks?: unknown }
+    const tasks = typeof parsed === 'object' && parsed !== null && typeof parsed.tasks === 'object' && parsed.tasks !== null
+      ? parsed.tasks as Record<string, unknown>
+      : null
+    if (tasks === null) return null // malformed authority → fail-closed, never a silent empty guess
+    const map = new Map<string, FreezeControl>()
+    for (const record of Object.values(tasks)) {
+      if (typeof record !== 'object' || record === null) continue
+      const session = (record as { session?: unknown }).session
+      const rawId = typeof session === 'object' && session !== null ? (session as { id?: unknown }).id : undefined
+      if (typeof rawId !== 'string') continue
+      const id = rawId.trim()
+      if (id === '' || id === 'session-') continue // session-less record: no row to derive for
+      const control = (record as { freezeControl?: unknown }).freezeControl
+      map.set(canonicalSessionId(id), control === 'human-thaw' || control === 'human-freeze' ? control : 'auto')
+    }
+    return map
+  } catch {
+    return null // unparseable → fail-closed (读不到 = 保守)
+  }
 }

@@ -3,13 +3,13 @@ import { describe, expect, it, vi } from 'vitest'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ArchiveService, BusyError, PlanMismatchError } from '../src/host/janitor.ts'
+import { ArchiveService, BusyError, PlanMismatchError, type ArchiveServiceOptions } from '../src/host/janitor.ts'
 import { writeJsonAtomic } from '../src/host/ledger.ts'
-import { fakeContext, writeProjcache, writeProjcacheSessionFile, type FakeHost } from './fixtures.ts'
+import { fakeContext, fixtureSources, writeProjcache, writeProjcacheSessionFile, type FakeHost } from './fixtures.ts'
 import { createFakeHost } from './fixtures.ts'
 
-function makeService(host: FakeHost, config: Record<string, unknown> = {}): ArchiveService {
-  const service = new ArchiveService(fakeContext(host) as never, { dshHome: host.home })
+function makeService(host: FakeHost, config: Record<string, unknown> = {}, options: ArchiveServiceOptions = {}): ArchiveService {
+  const service = new ArchiveService(fakeContext(host) as never, { dshHome: host.home, ...options })
   service.applyConfig({ enabled: true, ...config })
   return service
 }
@@ -28,8 +28,8 @@ async function seedLedger(host: FakeHost, entries: Record<string, { archivedAt: 
   await writeJsonAtomic(join(host.home, 'dsh-session-archive', 'archive-ledger.json'), { version: 1, entries })
 }
 
-async function settledService(host: FakeHost, config?: Record<string, unknown>): Promise<ArchiveService> {
-  const service = makeService(host, config)
+async function settledService(host: FakeHost, config?: Record<string, unknown>, options?: ArchiveServiceOptions): Promise<ArchiveService> {
+  const service = makeService(host, config, options)
   await service.start()
   return service
 }
@@ -329,7 +329,7 @@ describe('automatic cycles', () => {
       ],
       persistedIds: [bare, 'session-stale', 'session-running', 'session-current'],
     })
-    const service = await settledService(host, { autoArchiveEnabled: true, autoArchiveDays: 7 })
+    const service = await settledService(host, { autoArchiveEnabled: true, autoArchiveDays: 7 }, { verdictSources: fixtureSources() })
     try {
       // When: the user runs automatic archiving twice.
       const first = await service.runAutoCycle('archive', 'session-current')
@@ -360,11 +360,51 @@ describe('automatic cycles', () => {
       ],
       persistedIds: ['session-stale', 'session-run', 'session-fresh'],
     })
-    const service = await settledService(host, { autoArchiveEnabled: true, autoArchiveDays: 30 })
+    const service = await settledService(host, { autoArchiveEnabled: true, autoArchiveDays: 30 }, { verdictSources: fixtureSources() })
     const stats = await service.runAutoCycle('archive', 'session-fresh')
     expect(stats.ok).toBe(1)
     expect(host.registry.archivedSessionIds).toEqual(['session-stale'])
     expect(service.ledgerSnapshot().entries['session-stale']?.source).toBe('auto')
+  })
+
+  it('the sweep runs the archive gate too: a red four-tuple id refuses as seal-required (§九③ 补门接口化)', async () => {
+    // session-row-build-1202: janitor sweep (source 'auto') now passes the
+    // SAME ArchiveGate the manual/managed legs pass — no force, red refuses
+    // per id (批内不连坐), green archives exactly as before.
+    const host = createFakeHost({
+      feedItems: [
+        { sessionId: 'session-red', updatedAt: Date.now() - 40 * DAY },
+        { sessionId: 'session-green', updatedAt: Date.now() - 40 * DAY },
+      ],
+      persistedIds: ['session-red', 'session-green'],
+    })
+    const REF = 'content/tech/ai/dsh/tasks.md#sweep-gate-fixture'
+    const service = await settledService(
+      host,
+      { autoArchiveEnabled: true, autoArchiveDays: 7 },
+      {
+        verdictSources: fixtureSources({
+          bindings: { 'session-red': { taskRef: REF, workspaceId: 'ws-1' } }, // session-green: no record → non-task → green
+          fsm: { [REF]: { state: 'active', history: [] } }, // E8 red → 4t-red-e8
+        }),
+      },
+    )
+    try {
+      const stats = await service.runAutoCycle('archive', undefined)
+      expect(stats.ok).toBe(1)
+      expect(stats.skipped).toBe(1)
+      const red = stats.entries.find((entry) => entry.id === 'session-red')
+      expect(red).toMatchObject({
+        status: 'skipped',
+        reason: 'seal-required',
+        seal: expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-e8' }),
+      })
+      expect(host.registry.archivedSessionIds).toEqual(['session-green'])
+      expect(service.ledgerSnapshot().entries['session-green']?.source).toBe('auto')
+      expect(service.ledgerSnapshot().entries['session-red']).toBeUndefined()
+    } finally {
+      service.stop()
+    }
   })
 
   it('auto-deletes only expired known-time archives and never a session archived in the same cycle', async () => {

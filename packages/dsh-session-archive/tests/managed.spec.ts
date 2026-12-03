@@ -24,7 +24,7 @@ import { join } from 'node:path'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService } from '../src/host/janitor.ts'
-import { defaultManagedMode, deserializeManaged, managedPath, readManaged, resolveManaged, writeManaged } from '../src/host/managed-store.ts'
+import { defaultManagedMode, deserializeManaged, managedPath, readFreezeControls, readManaged, resolveManaged, writeManaged } from '../src/host/managed-store.ts'
 import { deserializeLedger } from '../src/host/ledger.ts'
 import { createFakeHost, fakeContext, fixtureSources } from './fixtures.ts'
 
@@ -236,6 +236,76 @@ describe('B-⑩ recovery channel + ledger vocabulary', () => {
   it('the `managed` ledger source survives a reload (whitelist, downgrade-safe)', () => {
     const raw = JSON.stringify({ version: 1, entries: { [SID]: { archivedAt: 5, source: 'managed' } } })
     expect(deserializeLedger(raw).entries[SID]).toEqual({ archivedAt: 5, source: 'managed' })
+  })
+})
+
+describe('归档档位由冻结档位推导 (session-row-build-1202 §九② 拍板)', () => {
+  it('defaultManagedMode: 人解/人冻 → 非托管, 托管 → 托管; 无 FSM 记录回退类型默认; 读不到 fail-closed', () => {
+    // 冻结档位在场 → 由它推导 (归档档位被冻结档位收编, §二#8).
+    expect(defaultManagedMode('bot-worker', 'human-thaw')).toBe('non-managed')
+    expect(defaultManagedMode('bot-worker', 'human-freeze')).toBe('non-managed')
+    expect(defaultManagedMode('human', 'auto')).toBe('managed')
+    expect(defaultManagedMode(undefined, 'auto')).toBe('managed')
+    // 会话无 FSM 记录 → 回退原 sessionClass 默认 (fail-safe, 旧行为逐字不变).
+    expect(defaultManagedMode('bot-worker')).toBe('managed')
+    expect(defaultManagedMode('human')).toBe('non-managed')
+    expect(defaultManagedMode(undefined)).toBe('non-managed')
+    // FSM state 读不到 (null) → fail-closed 保守: 自动化宁可不归档.
+    expect(defaultManagedMode('bot-worker', null)).toBe('non-managed')
+    expect(defaultManagedMode('human', null)).toBe('non-managed')
+  })
+
+  it('resolveManaged: override 仍最优先, 推导只改默认面', () => {
+    const withOverride = { version: 1 as const, entries: { [SID]: 'managed' as const } }
+    expect(resolveManaged(withOverride, SID, 'human', new Map([[SID, 'human-freeze']])))
+      .toEqual({ mode: 'managed', source: 'override' })
+    const empty = { version: 1 as const, entries: {} }
+    expect(resolveManaged(empty, SID, 'human', new Map([[SID, 'auto']]))).toEqual({ mode: 'managed', source: 'default' })
+    expect(resolveManaged(empty, SID, 'bot-worker', new Map([[SID, 'human-thaw']]))).toEqual({ mode: 'non-managed', source: 'default' })
+    expect(resolveManaged(empty, SID, 'bot-worker', null)).toEqual({ mode: 'non-managed', source: 'default' })
+    // 模式库不可读仍最保守 (B-⑧ 契约不动).
+    expect(resolveManaged(null, SID, 'bot-worker', new Map([[SID, 'auto']]))).toEqual({ mode: 'non-managed', source: 'default' })
+  })
+
+  it('readFreezeControls: ENOENT → 空表, 按 session 关联读档位, 损坏 → null (fail-closed)', async () => {
+    const host = greenHost()
+    // FSM 插件缺席 = 无记录 → 空表 (回退类型默认, 不是激进值).
+    expect(await readFreezeControls(host.home)).toEqual(new Map())
+
+    writeFileSync(join(host.home, 'task-fsm-state.json'), JSON.stringify({
+      version: 1,
+      tasks: {
+        'ref-frozen': { state: 'deferred', freezeControl: 'human-freeze', session: { id: SID, mode: 'frozen' } },
+        'ref-auto': { state: 'active', session: { id: 'session-auto-1', mode: 'active' } }, // 缺省字段 → auto (schema default)
+        'ref-thaw': { state: 'active', freezeControl: 'human-thaw', session: { id: 'session-thaw-1' } },
+        'ref-nosession': { state: 'active', freezeControl: 'human-thaw', session: { id: '' } },
+      },
+    }))
+    const map = await readFreezeControls(host.home)
+    expect(map?.get(SID)).toBe('human-freeze')
+    expect(map?.get('session-auto-1')).toBe('auto')
+    expect(map?.get('session-thaw-1')).toBe('human-thaw')
+    expect(map?.size).toBe(3) // 无 session 的记录不入表
+
+    writeFileSync(join(host.home, 'task-fsm-state.json'), 'not json{{')
+    expect(await readFreezeControls(host.home)).toBeNull()
+  })
+
+  it('POST /managed derives from the freeze control on disk (integration: bot + 人解 → 非托管)', async () => {
+    const host = greenHost({ attention: { [SID]: { class: 'bot-worker' } } })
+    writeFileSync(join(host.home, 'task-fsm-state.json'), JSON.stringify({
+      version: 1,
+      tasks: { ref: { state: 'active', freezeControl: 'human-thaw', session: { id: SID, mode: 'active' } } },
+    }))
+    const service = greenService(host)
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+    // 类型默认本会是 managed (bot-worker); 冻结档位 human-thaw 收编为非托管.
+    const queried = await post(url, '/api/dsh-session-archive/managed', { ids: [SID] })
+    expect(queried.body.results).toEqual([
+      { id: SID, mode: 'non-managed', source: 'default', sessionType: 'bot-worker' },
+    ])
+    await service.stop()
   })
 })
 

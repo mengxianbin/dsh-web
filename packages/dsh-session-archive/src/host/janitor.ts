@@ -30,6 +30,7 @@ import type {
   ManagedStateRow,
   OpResult,
   RunStats,
+  SealRef,
   SessionPreviewView,
 } from '../core/types.ts'
 import { buildInventory, ledgerEntryFor, readProjcacheIndex, type BuiltInventory, type InventorySources, type ProjcacheFileEntry, type ProjcacheIndex } from './inventory.ts'
@@ -46,7 +47,7 @@ import {
 } from './ledger.ts'
 import { analyzeSeal, isGreenSeal, isStaleSeal, sealMarker, type AnalyzeSealOptions } from './seal.ts'
 import { mayArchive, readIdentityTable, resolveActorClass, type IdentityClass } from './identity.ts'
-import { readManaged, resolveManaged, writeManaged, type ManagedDocument, type ManagedMode } from './managed-store.ts'
+import { readFreezeControls, readManaged, resolveManaged, writeManaged, type FreezeControlMap, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { computeFourTuple, createVerdictSources, fourTupleRefOf, unresolvedReadings, type ArchiveVerdict, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
 import { DirIndexCache } from './dir-index-cache.ts'
@@ -98,9 +99,11 @@ export interface ArchiveServiceOptions {
 }
 
 /**
- * The archive seal gate (contract C2), passed only by `POST /archive` — the
- * automatic cycles and every other caller stay ungated (C6: `auto/run` is out
- * of scope). Absent gate = historical behaviour, no seal reads at all.
+ * The archive seal gate (contract C2): passed by `POST /archive` (manual) and
+ * the managed legs — and, since session-row-build-1202 §九③ 补门接口化, by the
+ * janitor sweep's automatic cycle too (`runAutoCycle` passes `{}`; force stays
+ * human-only, ⛔ an automatic cycle never forces). Every leg folds through the
+ * same `sealGateVerdict`. Absent gate = historical behaviour, no seal reads at all.
  */
 export interface ArchiveGate {
   /**
@@ -1198,18 +1201,69 @@ export class ArchiveService {
   }
 
   /**
+   * The archive seal gate for ONE id — THE single fold behind every gated
+   * caller (contract C2: the manual `POST /archive` leg, the managed legs,
+   * and — since session-row-build-1202 §九③ 补门接口化 — the janitor sweep's
+   * automatic cycle). The four-tuple verdict stays `sessionVerdict`'s
+   * (门 = 现算): this helper only FOLDS it, so a standard change upstream
+   * lands on every leg at once — ⛔ no imported judge, no copied criterion.
+   * @param id - canonical session id.
+   * @param gate - the {@link ArchiveGate} the caller passed (may carry `force`).
+   * @param memo - per-request source dedup (never crosses a request).
+   * @returns a refusal receipt (the caller surfaces `skipped / seal-required`)
+   *   or the ledger attribution + stop-turn the verdict implies.
+   */
+  private async sealGateVerdict(
+    id: string,
+    gate: ArchiveGate,
+    memo: VerdictMemo | undefined,
+  ): Promise<
+    // Discriminated on `refused`: the refusal receipt carries the full
+    // `SealRef` grouping the wire expects (`OpResult.seal`), while a pass
+    // carries the LEDGER marker string (`sealMarker` / `stale`) — the two
+    // consumers below narrow on the discriminant, so the field is never
+    // one type forced onto both (typecheck fix: SealRef vs string).
+    | { readonly refused: true; readonly seal: SealRef }
+    | { readonly refused: false; readonly forced: boolean; readonly reason?: string; readonly seal?: string; readonly stopTurn: boolean }
+  > {
+    const seal = await this.sessionVerdict(id, memo)
+    if (gate.force !== undefined) {
+      // Forced pass: the whole batch archives under the caller's stated
+      // reason, each entry carrying the seal judgement it overrode.
+      return { refused: false, forced: true, reason: gate.force.reason, seal: sealMarker(seal), stopTurn: false }
+    }
+    if (isGreenSeal(seal.verdict)) {
+      // Green tier: archives exactly as before — no seal field.
+      return { refused: false, forced: false, stopTurn: seal.verdict === 'DONE' || seal.verdict === 'N_A' }
+    }
+    if (isStaleSeal(seal)) {
+      // Stale tier (裁定①): unreachable for four-tuple verdicts; the branch
+      // stays for the six-value vocabulary's pass-through shape.
+      return { refused: false, forced: false, seal: 'stale', stopTurn: false }
+    }
+    // Red (UNSEALED) and UNKNOWN: refuse this id with its grouping — the
+    // receipt names the failing dimension (§8.4 缺因归因), and an unreadable
+    // source is never fixed by an action (no remedy).
+    return { refused: true, seal: fourTupleRefOf(seal) }
+  }
+
+  /**
    * 托管档 query (2026-11-28, B-⑦ read face): the effective mode of each id —
-   * override when set, else the session-type default (human → non-managed,
-   * bot-* → managed). The mode store itself is unreadable only when the whole
-   * read fails, which the route turns into a loud 500 (fail-closed: the UI
-   * must not render a default as if it were a fact).
+   * override when set, else the derivation — since session-row-build-1202
+   * §九② the default derives from the FSM freeze control (人解/人冻 →
+   * non-managed, 托管 → managed), falling back to the session-type default
+   * only when no FSM record names the session. The mode store itself is
+   * unreadable only when the whole read fails, which the route turns into a
+   * loud 500 (fail-closed: the UI must not render a default as if it were a
+   * fact).
    */
   async managedState(ids: readonly string[]): Promise<ManagedStateRow[]> {
     const doc = await readManaged(this.dshHome)
     if (doc === null) throw new Error('managed mode store unreadable')
     const identity = await readIdentityTable(this.dshHome)
+    const freezeControls = await readFreezeControls(this.dshHome)
     return ids.map((id) => {
-      const reading = resolveManaged(doc, id, identity.get(id))
+      const reading = resolveManaged(doc, id, identity.get(id), freezeControls)
       return { id, mode: reading.mode, source: reading.source, sessionType: identity.get(id) ?? 'human' }
     })
   }
@@ -1321,6 +1375,10 @@ export class ArchiveService {
     // `managed-state-unreadable` (档位读失败拒绝自动化, 可用性门 §二).
     // `undefined` = source is not `managed`, the gate does not apply.
     const managedDoc: ManagedDocument | null | undefined = source === 'managed' ? await readManaged(this.dshHome) : undefined
+    // 归档档位推导输入 (session-row-build-1202 §九②): the FSM freeze-control
+    // map, read ONCE per batch beside the override doc; `null` = FSM
+    // unreadable → the derivation fails closed to non-managed (读不到 = 保守).
+    const freezeControls: FreezeControlMap | null | undefined = source === 'managed' ? await readFreezeControls(this.dshHome) : undefined
     return this.withLock(async () => {
       const results: OpResult[] = []
       const events: JournalEvent[] = []
@@ -1376,7 +1434,7 @@ export class ArchiveService {
             results.push({ id, status: 'skipped', reason: 'managed-state-unreadable' })
             continue
           }
-          const reading = resolveManaged(managedDoc, id, identity.get(id))
+          const reading = resolveManaged(managedDoc, id, identity.get(id), freezeControls)
           if (reading.mode !== 'managed') {
             results.push({ id, status: 'skipped', reason: 'not-managed', detail: `effective mode ${reading.mode} (${reading.source})` })
             continue
@@ -1386,7 +1444,8 @@ export class ArchiveService {
         // after the existence checks, so one refused session never drags its
         // batch down (批内不连坐). The verdict is the structured four-tuple
         // recomputed live on this request — this chain never reads a
-        // transcript (§8.4 机读现算,门永不用缓存).
+        // transcript (§8.4 机读现算,门永不用缓存). The fold itself lives in
+        // `sealGateVerdict` — one implementation shared with the auto leg.
         let entrySource: LedgerSource = source
         let entryReason: string | undefined
         let entrySeal: string | undefined
@@ -1401,26 +1460,18 @@ export class ArchiveService {
         let stopTurn = false
         if (gate !== undefined) {
           // oxlint-disable-next-line eslint/no-await-in-loop -- the gate folds the four dimensions fail-closed for THIS id before moving on: a sequential per-id compute is the design (each refusal must name its first red).
-          const seal = await this.sessionVerdict(id, gateMemo)
-          if (gate.force !== undefined) {
-            // Forced pass: the whole batch archives under the caller's stated
-            // reason, each entry carrying the seal judgement it overrode.
-            entrySource = 'override'
-            entryReason = gate.force.reason
-            entrySeal = sealMarker(seal)
-          } else if (isGreenSeal(seal.verdict)) {
-            // Green tier: archives exactly as before — no seal field, source manual.
-            stopTurn = seal.verdict === 'DONE' || seal.verdict === 'N_A'
-          } else if (isStaleSeal(seal)) {
-            // Stale tier (裁定①): unreachable for four-tuple verdicts; the
-            // branch stays for the six-value vocabulary's pass-through shape.
-            entrySeal = 'stale'
-          } else {
-            // Red (UNSEALED) and UNKNOWN: refuse this id with its grouping —
-            // the receipt names the failing dimension (§8.4 缺因归因), and an
-            // unreadable source is never fixed by an action (no remedy).
-            results.push({ id, status: 'skipped', reason: 'seal-required', seal: fourTupleRefOf(seal) })
+          const outcome = await this.sealGateVerdict(id, gate, gateMemo)
+          if (outcome.refused) {
+            results.push({ id, status: 'skipped', reason: 'seal-required', seal: outcome.seal })
             continue
+          }
+          if (outcome.forced) {
+            entrySource = 'override'
+            entryReason = outcome.reason
+            entrySeal = outcome.seal
+          } else {
+            entrySeal = outcome.seal
+            stopTurn = outcome.stopTurn
           }
         }
         this.busy.add(id)
@@ -1819,7 +1870,10 @@ export class ArchiveService {
               .map((id) => canonicalSessionId(id)),
           )
           const fresh = candidates.filter((entry) => !liveArchived.has(canonicalSessionId(entry.id)))
-          const response = await this.archiveInternal(fresh.map((entry) => entry.id), 'auto', built.nativeIds)
+          // 归档门 (session-row-build-1202 §九③ 补门接口化, §六 接线现状的 C6
+          // 收口): the auto leg now passes the SAME ArchiveGate the manual and
+          // managed legs pass — no force (force 归人), red/UNKNOWN refuse per id.
+          const response = await this.archiveInternal(fresh.map((entry) => entry.id), 'auto', built.nativeIds, {})
           const stats = this.statsFrom(response.results, startedAt)
           this.autoState.lastArchiveRun = stats
           await this.flushState()
@@ -1857,17 +1911,51 @@ export class ArchiveService {
   }
 
     /** Archive without re-acquiring the lock (used inside cycles). */
-  private async archiveInternal(ids: readonly string[], source: 'manual' | 'auto', nativeIds: Readonly<Record<string, string>>): Promise<BatchResponse> {
+  private async archiveInternal(
+    ids: readonly string[],
+    source: 'manual' | 'auto',
+    nativeIds: Readonly<Record<string, string>>,
+    gate?: ArchiveGate,
+  ): Promise<BatchResponse> {
     const results: OpResult[] = []
     const events: JournalEvent[] = []
     const journalAt = this.nextBatchAt()
     const now = Date.now()
     const okIds: string[] = []
+    // 归档门 (session-row-build-1202 §九③ 补门接口化): the sweep's auto leg
+    // runs the SAME ArchiveGate fold the manual/managed legs pass — one
+    // `sealGateVerdict`, red/UNKNOWN refuses THIS id only (批内不连坐).
+    const gateMemo: VerdictMemo | undefined = gate === undefined ? undefined : new Map()
     for (const id of ids) {
+      let entrySource: LedgerSource = source
+      let entryReason: string | undefined
+      let entrySeal: string | undefined
+      let stopTurn = false
+      if (gate !== undefined) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- the same sequential per-id fold as archive(): each refusal must name its first red.
+        const outcome = await this.sealGateVerdict(id, gate, gateMemo)
+        if (outcome.refused) {
+          results.push({ id, status: 'skipped', reason: 'seal-required', seal: outcome.seal })
+          continue
+        }
+        if (outcome.forced) {
+          entrySource = 'override'
+          entryReason = outcome.reason
+          entrySeal = outcome.seal
+        } else {
+          entrySeal = outcome.seal
+          stopTurn = outcome.stopTurn
+        }
+      }
       this.busy.add(id)
       try {
-        await archiveSession(this.ctx, nativeIds[id] ?? id)
-        this.ledger.entries[id] = { archivedAt: now, source }
+        await archiveSession(this.ctx, nativeIds[id] ?? id, { stopTurn })
+        this.ledger.entries[id] = {
+          archivedAt: now,
+          source: entrySource,
+          ...(entryReason !== undefined ? { reason: entryReason } : {}),
+          ...(entrySeal !== undefined ? { seal: entrySeal } : {}),
+        }
         results.push({ id, status: 'ok' })
         okIds.push(id)
         events.push({ id, op: 'archive', at: journalAt, entry: { ...this.ledger.entries[id] } })

@@ -10,8 +10,8 @@
  *  ② 关态 freeze-control → 403 + loud warn + `freezeControl` stays unset and
  *     the ledger is byte-identical (nothing written, nothing marked).
  *  ③ 关态 session view → projects `freezeEnabled:false`, so the client hides
- *     its action faces — card pointer lines, row-end dropdown and lamp
- *     (0 动作 0 指引; the occupant half is tri-state-control.spec.tsx).
+ *     its action faces — card pointer lines and the row-end gear button
+ *     (0 动作 0 指引; the occupant half is tri-state-button.spec.tsx).
  *  ④ 开态 session view → projects `freezeEnabled:true`, and wake reaches the
  *     real handler (never the 403 gate) — the third face (watcher
  *     construction) is index.ts `sessionFreezeEnabled === false ? null`,

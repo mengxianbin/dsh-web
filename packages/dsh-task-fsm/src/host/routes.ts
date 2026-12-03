@@ -1,7 +1,7 @@
 /**
  * HTTP routes for dsh-task-fsm. All loopback-fenced; bodies bounded JSON.
  * Surface (host machine authority, §2.1):
- *   GET  /api/task-fsm/state            — full fsm file (ledger debug face)
+ *   GET  /api/task-fsm/state            — full fsm file + ioGate attribution (ledger debug face; 面⑥ session-row-build-1202)
  *   GET  /api/task-fsm/session?id=…     — one session's queue/reason/four-piece
  *   GET  /api/task-fsm/session?ids=a,b,c — the same faces batched, ONE load+parse for the set (fsm-tri-fetch-retry-1130 L1.3)
  *   GET  /api/task-fsm/notify           — `[x] 待查收` root terminals (E18 list)
@@ -31,6 +31,7 @@ import { ArchiveLeg } from './archive-leg.ts'
 import { makeHostDeps, type TransitionEvidence } from './sources.ts'
 import { CharsetError, readBoundedJson, writeBodyReadError, writeJson } from './http.ts'
 import { isLoopbackRequest } from './loopback.ts'
+import { readIoGateAttribution } from './io-gate.ts'
 
 export const TASK_FSM_API_PREFIX = '/api/task-fsm'
 
@@ -262,11 +263,19 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
   const state: WebRoute = {
     kind: 'exact',
     path: `${TASK_FSM_API_PREFIX}/state`,
-    handler: (req, res) => {
+    handler: async (req, res) => {
       if (!fenced(req, res)) return
       if (req.method !== 'GET') { writeJson(res, 405, { ok: false, error: 'method not allowed: use GET' }); return }
       try {
-        writeJson(res, 200, { ok: true, file: store.load() })
+        const file = store.load()
+        // 面⑥ (session-row-build-1202 §七): the IO-gate holder/waiter
+        // attribution rides THIS existing channel — the harness row renderer
+        // already polls it (fsm-freeze.ts 30s 全量), so 进闸/排队底色归因 needs
+        // no per-row API and no new poll (⛔ 不加逐行侧信道). Fail-open inside
+        // the reader: an unreadable gate state answers `{ waiters: [] }`
+        // (底色缺位 = 无色不装懂) and never fails this route.
+        const ioGate = await readIoGateAttribution()
+        writeJson(res, 200, { ok: true, file, ioGate })
       } catch (error) {
         writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }

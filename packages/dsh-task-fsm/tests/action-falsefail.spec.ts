@@ -39,7 +39,7 @@ function bodyLost(status: number, cause: Error): Response {
     json: async () => {
       throw cause
     },
-  } as Response
+  } as unknown as Response
 }
 
 function timeoutCause(): Error {
