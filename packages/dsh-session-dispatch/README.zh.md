@@ -98,7 +98,11 @@ pass 把所有已记录分类镜像到记录之前的存量会话——检查点
 消息注入当前 turn 的下一步边界，忙会话在它正在跑的 turn 内就读到它，空闲或
 已停止的会话保持唤醒开 turn 的既有路径。每笔投递成功的 `steer` 都从投递时刻
 跟踪到真正读到它的模型首响，输出一行结构化 `[steer-ack]` 日志。响应：
-`200 { ok, sessionId }`、`400` 请求体非法（含未知 `mode`）或 `session/*`
+`200 { ok, sessionId }`——目标会话有未结 ask 卡时另附
+`parked: "user-question"` 与 `hint: "已入队，待 ask 结清"`（消息已入 durable
+inbox 但被 ask 闸 park，结清后才消费；session-send-park-visibility-1201，
+无卡时两字段缺席、与旧响应逐字节一致）、`400` 请求体非法（含未知 `mode`）或
+`session/*`
 Host 拒绝（会话不存在、已归档或已 dispose）、`403` 非回环、`405` 方法错误。
 长正文指针纪律：先落 git（commit），send 只带路径 + 一句指令——900,000 字符
 上限是天花板，不是预期用法。
