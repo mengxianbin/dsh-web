@@ -24,6 +24,12 @@ export interface TransitionPayload {
   rulingReceipt?: boolean
   /** Session id to attach at pre-establish (E1 预立行, §3.1). */
   sessionId?: string
+  /**
+   * 分期证据（legA-stage-overreach-1203）：本转移为板行第 i 格（格名 n）作证，
+   * 落进 history 成为事实（`HistoryEntry.stage`）。附加事实——不参与任何守卫判定，
+   * E8 不可逆语义零改。
+   */
+  stage?: { i: number; n: string }
 }
 
 export type RefusalKind = 'no-cell' | 'forbidden' | 'not-applicable' | 'guard-refused' | 'token-refused'
@@ -94,7 +100,15 @@ export function applyTransition(
     ...record,
     state: to,
     attempts: { ...record.attempts },
-    history: [...record.history, { event, from: record.state, to, at: payload.at ?? new Date().toISOString() }],
+    // stage（分期证据，legA-stage-overreach-1203）：payload 带才落——附加事实随
+    // 事件 append，不带则条目形如旧账（缺键 = schemastery 对象语义不报）。
+    history: [...record.history, {
+      event,
+      from: record.state,
+      to,
+      at: payload.at ?? new Date().toISOString(),
+      ...(payload.stage !== undefined ? { stage: payload.stage } : {}),
+    }],
   }
 
   // D 机看态 (§2.2/§3.1): freeze mark, release, or clear.

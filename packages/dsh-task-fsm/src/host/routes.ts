@@ -197,6 +197,18 @@ function isFreezeControl(value: unknown): value is FreezeControl {
   return value === 'auto' || value === 'human-freeze' || value === 'human-thaw'
 }
 
+/**
+ * 分期证据形状白名单（legA-stage-overreach-1203）：`i` = 1..99 整数、`n` = 非空
+ * ≤200 字符。坏形 = **丢字段不拒转移**（与白名单既有 `to/at` 容错口径一致——
+ * 附加事实缺位只影响该格证据判定，不挡状态机转移）。
+ */
+function isStageEvidence(value: unknown): value is { i: number; n: string } {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const v = value as { i?: unknown; n?: unknown }
+  return typeof v.i === 'number' && Number.isInteger(v.i) && v.i >= 1 && v.i <= 99
+    && typeof v.n === 'string' && v.n.length > 0 && v.n.length <= 200
+}
+
 function isObject(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
@@ -573,6 +585,7 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         ...(typeof rawPayload.reason === 'string' ? { reason: rawPayload.reason } : {}),
         ...(rawPayload.rulingReceipt === true ? { rulingReceipt: true } : {}),
         ...(typeof rawPayload.sessionId === 'string' ? { sessionId: rawPayload.sessionId } : {}),
+        ...(isStageEvidence(rawPayload.stage) ? { stage: rawPayload.stage } : {}),
       }
       // S2 触发②的出参通道：update 回调内算好的本会话归档 ids，写盘成功后再发 POST
       // （回调内发 HTTP 会把网络延迟塞进读改写临界区）。

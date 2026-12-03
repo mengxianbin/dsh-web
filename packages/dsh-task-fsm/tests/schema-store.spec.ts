@@ -86,6 +86,25 @@ describe('parseFsmFile', () => {
     expect(() => parseFsmFile('nope')).toThrow()
     expect(() => parseFsmFile(null)).toThrow()
   })
+
+  it('accepts a history entry carrying stage evidence (legA-stage-overreach-1203)', () => {
+    const ok = sample()
+    ok.tasks['content/tech/ai/dsh/tasks.md#demo'].history.push(
+      { event: 'E4', from: 'active', to: 'active', at: '2026-12-03T12:00:00.000Z', stage: { i: 2, n: '写码' } },
+    )
+    const parsed = parseFsmFile(JSON.parse(JSON.stringify(ok)))
+    expect(parsed.tasks['content/tech/ai/dsh/tasks.md#demo'].history.at(-1)?.stage)
+      .toEqual({ i: 2, n: '写码' })
+  })
+
+  it('rejects a malformed stage in place (fail-closed; write side validates first)', () => {
+    const bad = sample()
+    bad.tasks['content/tech/ai/dsh/tasks.md#demo'].history.push(
+      // @ts-expect-error deliberately invalid stage shape (i not a number)
+      { event: 'E4', from: 'active', to: 'active', at: '2026-12-03T12:00:00.000Z', stage: { i: 'two', n: '写码' } },
+    )
+    expect(() => parseFsmFile(bad)).toThrow()
+  })
 })
 
 describe('FsmStore', () => {

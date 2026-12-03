@@ -85,6 +85,13 @@ export interface HistoryEntry {
   /** rebind 强制切留痕（§3.2 force 分支）：`kind:'forced'` 时 `forceReason` 非空。 */
   kind?: 'forced'
   forceReason?: string
+  /**
+   * 分期证据（legA-stage-overreach-1203，设计档 lega-stage-evidence-design-1203 §2）：
+   * 本事件为板行第 `i` 格（格名 `n`）作证——腿A 逐格核的读方事实。双键都要：
+   * 只按 i 会在板行中段插格后错位翻格（错翻 = 假绿），只按 n 在改名后丢证
+   * （宁留 `[ ]` 不误绿）。append-only，随事件追加、永不改写。
+   */
+  stage?: { i: number; n: string }
 }
 
 /** Session node of one task record (D axis + hover freeze reason source). */
@@ -161,6 +168,12 @@ const HistorySchema = z.object({
   at: z.string(),
   kind: z.const('forced'),
   forceReason: z.string(),
+  // 分期证据（legA-stage-overreach-1203）：必须套一层单成员 union——裸 z.object 会被
+  // schemastery 在构造时注入 meta.default={}（index.mjs:595），缺键会被替换成 stage:{}
+  // 落进解析结果（实测）；union 外壳无 default，缺键→键不出现，合法→透传，在位坏形
+  // →THROW fail-closed 拒整账。写入侧（routes transition payload 白名单）先校验形状，
+  // 正常写方到不了坏形。
+  stage: z.union([z.object({ i: z.number(), n: z.string() })]),
 })
 
 /** 档位变更审计（分期④）：三值域 fail-closed（ControlAuditEntry 同形）。 */

@@ -268,3 +268,36 @@ describe('structured refusals (never silent)', () => {
     }
   })
 })
+
+describe('stage evidence carrier (分期证据, legA-stage-overreach-1203)', () => {
+  it('persists payload.stage into the appended history entry (append-only fact)', () => {
+    const result = applyTransition(record('active'), 'E8', deps(), { ...payload, stage: { i: 2, n: '写码' } })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.record.history).toHaveLength(1)
+    expect(result.record.history[0]).toMatchObject({
+      event: 'E8', stage: { i: 2, n: '写码' },
+    })
+  })
+
+  it('omits the stage key entirely when the payload carries none (old-entry shape)', () => {
+    const result = applyTransition(record('active'), 'E8', deps(), payload)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(Object.hasOwn(result.record.history[0]!, 'stage')).toBe(false)
+  })
+
+  it('stage is additive: guards, state, and history-minus-stage stay identical', () => {
+    const withStage = applyTransition(record('active'), 'E8', deps(), { ...payload, stage: { i: 1, n: '立行落账' } })
+    const without = applyTransition(record('active'), 'E8', deps(), payload)
+    expect(withStage.ok).toBe(true)
+    expect(without.ok).toBe(true)
+    if (!withStage.ok || !without.ok) return
+    expect(withStage.record.state).toBe(without.record.state)
+    const strip = (entries: TaskRecord['history']) => entries.map((entry) => {
+      const { stage: _stage, ...rest } = entry
+      return rest
+    })
+    expect(strip(withStage.record.history)).toEqual(strip(without.record.history))
+  })
+})
