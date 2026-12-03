@@ -46,9 +46,16 @@ function timeoutCause(): Error {
   return new DOMException('The operation was aborted due to timeout', 'TimeoutError')
 }
 
-/** GET /api/task-fsm/state serving one record under the fixture taskRef. */
-function stateWith(record: Record<string, unknown>): Response {
-  return { ok: true, status: 200, json: async () => ({ ok: true, file: { tasks: { [TASK_REF]: record } } }) } as Response
+/**
+ * GET /api/task-fsm/state serving one record under the fixture taskRef.
+ * A案 (freeze-gear-placement-1203): the freeze-control read-back verifies
+ * against `file.sessionControls[key]` — pass the session-scoped entry as the
+ * second arg (key = record.session.id when present, else the taskRef).
+ */
+function stateWith(record: Record<string, unknown>, sessionControls?: Record<string, unknown>): Response {
+  const file: Record<string, unknown> = { tasks: { [TASK_REF]: record } }
+  if (sessionControls !== undefined) file.sessionControls = sessionControls
+  return { ok: true, status: 200, json: async () => ({ ok: true, file }) } as Response
 }
 
 function stateRefused(): Response {
@@ -74,8 +81,8 @@ describe('fsm-action-falsefail-1201 · 判据① 200 + body 读中止（复现�
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     routeFetch({
       '/api/task-fsm/freeze-control': () => bodyLost(200, timeoutCause()),
-      // Read-back: the record still holds the OLD value → the write did not land.
-      '/api/task-fsm/state': () => stateWith({ freezeControl: 'auto', session: { mode: 'active' } }),
+      // Read-back: the session entry still holds the OLD value → the write did not land.
+      '/api/task-fsm/state': () => stateWith({ session: { mode: 'active' } }, { [TASK_REF]: { freezeControl: 'auto' } }),
     })
     const result = await setFreezeControl(TASK_REF, 'human-thaw')
     expect(result.ok).toBe(false)
@@ -95,7 +102,7 @@ describe('fsm-action-falsefail-1201 · 判据① 200 + body 读中止（复现�
   it('200 但响应体无 ok 标记（中间盒页）→ 不甩锅状态码，走回读分类', async () => {
     routeFetch({
       '/api/task-fsm/freeze-control': () => ({ ok: true, status: 200, json: async () => ({ unexpected: true }) } as Response),
-      '/api/task-fsm/state': () => stateWith({ freezeControl: 'auto' }),
+      '/api/task-fsm/state': () => stateWith({}, { [TASK_REF]: { freezeControl: 'auto' } }),
     })
     const result = await setFreezeControl(TASK_REF, 'human-thaw')
     expect(result.ok).toBe(false)
@@ -121,7 +128,8 @@ describe('fsm-action-falsefail-1201 · 判据② 失败后写结果回读校验'
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     routeFetch({
       '/api/task-fsm/freeze-control': () => bodyLost(200, timeoutCause()),
-      '/api/task-fsm/state': () => stateWith({ freezeControl: 'human-thaw', session: { mode: 'active' } }),
+      // A案单源：回读见会话键已切 → 对用户报成功（判据② 不回退）。
+      '/api/task-fsm/state': () => stateWith({ session: { mode: 'active' } }, { [TASK_REF]: { freezeControl: 'human-thaw' } }),
     })
     const result = await setFreezeControl(TASK_REF, 'human-thaw')
     expect(result.ok).toBe(true)

@@ -2,11 +2,11 @@
  * Schema parse specs (§2.6 shape + semantic key/state/event checks) and the
  * store round-trip (atomic save, absent file → empty, corrupt → throw).
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { emptyFsmFile, parseFsmFile, type FsmFile } from '../src/core/schema.ts'
+import { emptyFsmFile, migrateSessionScopedControls, parseFsmFile, sessionControlOf, type FsmFile } from '../src/core/schema.ts'
 import { FsmStore, defaultFsmPath } from '../src/host/store.ts'
 
 function sample(): FsmFile {
@@ -86,6 +86,95 @@ describe('parseFsmFile', () => {
     expect(() => parseFsmFile('nope')).toThrow()
     expect(() => parseFsmFile(null)).toThrow()
   })
+
+  it('sessionControls 在位坏形 fail-closed 拒整账 (A案会话册同纪律)', () => {
+    const badValue = sample()
+    // @ts-expect-error deliberately invalid enum value
+    badValue.sessionControls = { 'session-11111111-2222-3333-4444-555555555555': { freezeControl: 'lock' } }
+    expect(() => parseFsmFile(JSON.parse(JSON.stringify(badValue)))).toThrow()
+
+    const badShape = sample()
+    // @ts-expect-error deliberately wrong shape
+    badShape.sessionControls = { 'session-11111111-2222-3333-4444-555555555555': 'human-thaw' }
+    expect(() => parseFsmFile(JSON.parse(JSON.stringify(badShape)))).toThrow()
+  })
+
+  it('accepts a well-formed sessionControls entry (round-trip)', () => {
+    const ok = sample()
+    ok.sessionControls = {
+      'session-11111111-2222-3333-4444-555555555555': { freezeControl: 'human-thaw' },
+    }
+    const parsed = parseFsmFile(JSON.parse(JSON.stringify(ok)))
+    expect(parsed.sessionControls?.['session-11111111-2222-3333-4444-555555555555']).toEqual({
+      freezeControl: 'human-thaw',
+      controlAudit: [], // `.default([])` 老账同款补空
+    })
+  })
+})
+
+describe('migrateSessionScopedControls (A案首读搬迁, freeze-gear-placement-1203)', () => {
+  const SID = 'session-11111111-2222-3333-4444-555555555555'
+
+  function legacyBound(): FsmFile {
+    const file = sample()
+    const record = file.tasks['content/tech/ai/dsh/tasks.md#demo']
+    record.session = { id: SID, mode: 'active', reason: '' }
+    record.freezeControl = 'human-thaw'
+    record.controlAudit = [{ who: 'row-menu', when: '2026-12-03T00:00:00.000Z', from: 'auto', to: 'human-thaw' }]
+    return file
+  }
+
+  it('会话绑定记录 → 播种会话键并清除记录侧（单源落定, changed: true）', () => {
+    const file = legacyBound()
+    expect(migrateSessionScopedControls(file)).toEqual({ changed: true })
+    expect(file.sessionControls?.[SID]).toEqual({
+      freezeControl: 'human-thaw',
+      controlAudit: [{ who: 'row-menu', when: '2026-12-03T00:00:00.000Z', from: 'auto', to: 'human-thaw' }],
+    })
+    // ⛔ 记录侧字段「不再存在」而不只是「不再被读」（反双写/双账判据）。
+    const record = file.tasks['content/tech/ai/dsh/tasks.md#demo']
+    expect(record.freezeControl).toBeUndefined()
+    expect(record.controlAudit).toBeUndefined()
+    expect(sessionControlOf(file, SID)).toBe('human-thaw')
+    expect(sessionControlOf(file, undefined)).toBeUndefined()
+    expect(sessionControlOf(file, '')).toBeUndefined()
+  })
+
+  it('已存在会话条目胜（冲突值按裁定丢弃不回写），记录侧仍清除', () => {
+    const file = legacyBound()
+    file.sessionControls = { [SID]: { freezeControl: 'human-freeze' } }
+    expect(migrateSessionScopedControls(file)).toEqual({ changed: true })
+    expect(file.sessionControls[SID].freezeControl).toBe('human-freeze') // 会话侧单源，冲突不回写
+    expect(file.tasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl).toBeUndefined()
+  })
+
+  it('会话未绑定记录原样保留（回滚可读，不播种不清除）', () => {
+    const file = sample()
+    const record = file.tasks['content/tech/ai/dsh/tasks.md#demo']
+    record.session = { id: '', mode: 'active', reason: '' }
+    record.freezeControl = 'human-freeze'
+    expect(migrateSessionScopedControls(file)).toEqual({ changed: false })
+    expect(file.sessionControls ?? {}).toEqual({})
+    expect(record.freezeControl).toBe('human-freeze') // 迁后无读者，保留供回滚
+  })
+
+  it('幂等：二次跑 changed: false，干净文档零触碰', () => {
+    const file = legacyBound()
+    expect(migrateSessionScopedControls(file).changed).toBe(true)
+    const snapshot = JSON.stringify(file)
+    expect(migrateSessionScopedControls(file)).toEqual({ changed: false })
+    expect(JSON.stringify(file)).toBe(snapshot)
+
+    const clean = emptyFsmFile()
+    expect(migrateSessionScopedControls(clean)).toEqual({ changed: false })
+  })
+
+  it('无值可迁的记录零触碰（无 freezeControl/audit 的绑定记录不置位）', () => {
+    const file = sample()
+    file.tasks['content/tech/ai/dsh/tasks.md#demo'].session = { id: SID, mode: 'active', reason: '' }
+    expect(migrateSessionScopedControls(file)).toEqual({ changed: false })
+    expect(file.sessionControls ?? {}).toEqual({})
+  })
 })
 
 describe('FsmStore', () => {
@@ -139,5 +228,31 @@ describe('FsmStore', () => {
     const path = join(dir, 'task-fsm-state.json')
     writeFileSync(path, JSON.stringify({ version: 1, tasks: { a: { version: 1, taskRef: 'b', state: 'active', queue: 'none', attempts: { redisp: 0, autofix: 0 }, history: [] } } }), 'utf8')
     expect(() => new FsmStore(path).load()).toThrow(/mismatch/)
+  })
+
+  it('load() 首读执行 A案迁移并落盘（老账进 → 新账出，二次 load 零写）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-fsm-'))
+    dirs.push(dir)
+    const path = join(dir, 'task-fsm-state.json')
+    const SID = 'session-11111111-2222-3333-4444-555555555555'
+    const legacy = sample()
+    legacy.tasks['content/tech/ai/dsh/tasks.md#demo'].session = { id: SID, mode: 'active', reason: '' }
+    legacy.tasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl = 'human-thaw'
+    writeFileSync(path, JSON.stringify(legacy), 'utf8')
+
+    const store = new FsmStore(path)
+    const first = store.load()
+    expect(first.sessionControls?.[SID]?.freezeControl).toBe('human-thaw')
+    expect(first.tasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl).toBeUndefined()
+
+    // 落盘核验：磁盘上的新账已单源（不是只在内存里搬）。
+    const onDisk = JSON.parse(readFileSync(path, 'utf8')) as FsmFile
+    expect(onDisk.sessionControls?.[SID]?.freezeControl).toBe('human-thaw')
+    expect(onDisk.tasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl).toBeUndefined()
+
+    // 幂等：二次 load 不再搬迁、不再改写。
+    const before = readFileSync(path, 'utf8')
+    store.load()
+    expect(readFileSync(path, 'utf8')).toBe(before)
   })
 })

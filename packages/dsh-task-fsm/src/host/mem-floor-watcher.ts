@@ -17,7 +17,9 @@
  * it is still *reported* on every tick (地板值零改: the value itself and the
  * dispatch-side gate built on it are untouched).
  *
- * 三态 (§6.4, 裁定 #16): a record may carry `freezeControl` —
+ * 三态 (§6.4, 裁定 #16): the control state is read from the SESSION-scoped
+ * single source `file.sessionControls[session.id]`（freeze-gear-placement-1203
+ * A案 cutover —— 记录侧字段已迁走，读口统一走 `sessionControlOf`）——
  *   · `human-thaw`    豁免期不入自动冻列 (the freeze pass skips the row);
  *   · `human-freeze`  只有人能解 (the wake pass skips the row);
  *   · absent / `auto` 自动托管 (the machine manages both directions).
@@ -44,6 +46,7 @@
 import { performance } from 'node:perf_hooks'
 import { freemem, totalmem } from 'node:os'
 import { applyTransition } from '../core/fsm.ts'
+import { sessionControlOf } from '../core/schema.ts'
 import type { FsmFile, TaskRecord } from '../core/schema.ts'
 import type { FsmStore } from './store.ts'
 import { makeHostDeps } from './sources.ts'
@@ -303,7 +306,7 @@ export class MemFloorWatcher {
       for (const [taskRef, record] of Object.entries(file.tasks)) {
         if (record.state !== 'active') continue // E7 only applies from active (table 三分)
         if (record.session?.mode !== 'active' || record.session.id === '') continue // already frozen/locked or session-less
-        if (record.freezeControl === 'human-thaw') continue // §6.4 三态: 豁免期不入自动冻列
+        if (sessionControlOf(file, record.session?.id) === 'human-thaw') continue // §6.4 三态: 豁免期不入自动冻列（A案单源读口）
         if (!mayAutoFreeze(record, attention, declaredScopes)) continue // §6.2: human 不入列 / scope 外不入列
         const result = applyTransition(
           record, 'E7', this.depsFor(file, record),
@@ -322,7 +325,7 @@ export class MemFloorWatcher {
     const wakeTargets = Object.entries(file.tasks).filter(([, record]) =>
       record.cause === 'quota-wait'
       && (record.session?.mode === 'frozen' || record.session?.mode === 'locked')
-      && record.freezeControl !== 'human-freeze') // §6.4 三态: 只有人能解
+      && sessionControlOf(file, record.session?.id) !== 'human-freeze') // §6.4 三态: 只有人能解（A案单源读口）
     const woken: string[] = []
     for (const [taskRef, record] of wakeTargets) {
       const result = applyTransition(record, 'E4', this.depsFor(file, record), {})
