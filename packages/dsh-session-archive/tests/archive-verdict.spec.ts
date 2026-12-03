@@ -13,16 +13,18 @@
  * @module tests/archive-verdict.spec
  */
 
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { Session } from '@deepseek-ai/dsh-session'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
-import { computeFourTuple, foldFourTuple, fourTupleRefOf, type FourTuple, type VerdictSources } from '../src/host/archive-verdict.ts'
+import { computeFourTuple, createVerdictSources, debtScanArgs, foldFourTuple, fourTupleRefOf, saveHashesOf, type FourTuple, type VerdictSources } from '../src/host/archive-verdict.ts'
 import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService } from '../src/host/janitor.ts'
 import { analyzeSeal, clearSealMemo } from '../src/host/seal.ts'
@@ -422,7 +424,7 @@ describe('per-request source dedup — one fetch/scan per request, never across'
       },
     })
     const fsmSpy = vi.fn(() => inner.fsmTasks())
-    const debtSpy = vi.fn(() => inner.debtScan(FIXTURE_ROOT))
+    const debtSpy = vi.fn(() => inner.debtScan(FIXTURE_ROOT, []))
     const bindingSpy = vi.fn((id: string) => inner.binding(id))
     const service = new ArchiveService(fakeContext(host) as never, {
       dshHome: host.home,
@@ -503,5 +505,292 @@ describe('machine check A-2 — 判定锚在结构化信号，不在转录哨兵
     expect(archived.body.results).toEqual([{ id: SID, status: 'ok' }])
     expect(service.ledgerSnapshot().entries[SID]).toEqual(expect.objectContaining({ source: 'manual' }))
     await service.stop()
+  })
+})
+
+describe('third source — neither source knows ⇒ grep transcript + git commits for a taskRef (archive-gate-fakegreen-1203 裁定 C)', () => {
+  it('operator walks the four dims when the transcript carries a taskRef (双源皆无不判 nonTask)', async () => {
+    // Given a session both authoritative sources forget, whose transcript
+    // still names its task (读数: 近 100 次归档双源皆无 = 49，转录现存 20 例
+    // 20/20 含 taskRef — the population this fixture pins).
+    const sources = fixtureSources({
+      bindings: { [SID]: undefined },
+      fsm: {},
+      taskRefEvidence: { transcript: REF },
+    })
+    // When the verdict is computed
+    const result = await verdict(sources)
+    // Then it is NOT a non-task pass: contract reads the third source and the
+    // four dims judge it normally (the FSM has no record → task-missing red).
+    expect(result.detail).not.toBe('4t-non-task')
+    expect(result.readings.contract).toEqual({ state: 'pass', source: 'transcript+git-log taskRef grep', note: 'transcript-taskref' })
+    expect(result).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-e8' }))
+    expect(result.readings.e8.note).toBe('task-missing')
+    expect(result.readings.pushed.note).not.toBe('not-applicable')
+    expect(result.readings.debt.note).not.toBe('not-applicable')
+  })
+
+  it('operator falls back to the git-commit leg when the transcript reads clean', async () => {
+    // Given a lost transcript but a commit message that names the task
+    const result = await verdict(fixtureSources({
+      bindings: { [SID]: undefined },
+      fsm: {},
+      taskRefEvidence: { commits: REF },
+    }))
+    // Then the git leg's hit walks the same four dims
+    expect(result.readings.contract).toEqual({ state: 'pass', source: 'transcript+git-log taskRef grep', note: 'commit-taskref' })
+    expect(result).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-e8' }))
+  })
+
+  it('operator declares non-task only when both third-source legs read clean and find nothing (三源皆无)', async () => {
+    // Given both legs definitively answer `none` (fixture default)
+    const result = await verdict(fixtureSources({ bindings: { [SID]: undefined }, fsm: {}, taskRefEvidence: {} }))
+    // Then the A-3 vacuous pass still lands — the fix narrows, never widens
+    expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-non-task' }))
+    expect(result.readings.contract.note).toBe('non-task-session')
+  })
+
+  it('operator fails closed to UNKNOWN when any third-source leg cannot be read (查不清即拦)', async () => {
+    // Given an unreadable transcript
+    const transcriptDown = await verdict(fixtureSources({
+      bindings: { [SID]: undefined },
+      fsm: {},
+      taskRefEvidence: { transcript: null },
+    }))
+    // Then the contract dim folds to UNKNOWN, never a pass
+    expect(transcriptDown).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-contract' }))
+    expect(transcriptDown.readings.contract.note).toBe('third-source-unreadable')
+
+    // Transcript clean, but the git leg cannot answer (not a repo / spawn failure)
+    const commitsDown = await verdict(fixtureSources({
+      bindings: { [SID]: undefined },
+      fsm: {},
+      taskRefEvidence: { commits: null },
+    }))
+    expect(commitsDown).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-contract' }))
+    expect(commitsDown.readings.contract.note).toBe('third-source-unreadable')
+
+    // …and with no workspace root the git leg cannot even run → same fail-closed
+    const noRoot = await verdict(fixtureSources({ bindings: { [SID]: undefined }, fsm: {}, owner: null }))
+    expect(noRoot).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-contract' }))
+    expect(noRoot.readings.contract.note).toBe('third-source-unreadable')
+  })
+})
+
+describe('debt dim rides the save line hashes= commit axis (archive-gate-fakegreen-1203 ④)', () => {
+  it('operator passes the declared commits to debt-scan; markers in that range fold red (暂存区空也拦)', async () => {
+    // Given a save line whose hashes= names the batch commits (背书行形态)
+    const inner = fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } } })
+    const seen: Array<readonly string[]> = []
+    const sources: VerdictSources = {
+      ...inner,
+      debtScan: (_root: string, commits: readonly string[]): Promise<{ readonly count: number } | { readonly error: string }> => {
+        seen.push(commits)
+        // The staged leg is always empty at archive time; the COMMIT RANGE
+        // carries the marker words — the old staged-only call read this as
+        // `diff 为空` pass and scanned nothing.
+        return Promise.resolve(commits.length > 0 ? { count: 2 } : { error: 'diff 为空（无可扫 md 改动）' })
+      },
+    }
+    // When the verdict is computed
+    const result = await verdict(sources)
+    // Then debt-scan was wired the declared commits…
+    expect(seen).toEqual([['abc1234']])
+    // …and the reading is red, not the old empty-diff pass.
+    expect(result.readings.debt).toEqual({ state: 'fail', source: 'scripts/dsh/debt-scan.py --json', note: 'debt-markers-2' })
+    expect(result).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-debt' }))
+  })
+
+  it('operator keeps the staged leg when hashes= is empty (真·无提交 → 不误拦)', async () => {
+    // Given a save line that declares no commit (nothing to scan)
+    const inner = fixtureSources({
+      bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } },
+      save: 'SAVE_STATUS=DONE repo=/x repos=0/0 hashes=',
+    })
+    const seen: Array<readonly string[]> = []
+    const sources: VerdictSources = {
+      ...inner,
+      debtScan: (_root: string, commits: readonly string[]): Promise<{ readonly count: number } | { readonly error: string }> => {
+        seen.push(commits)
+        return Promise.resolve({ error: 'diff 为空（无可扫 md 改动）' })
+      },
+    }
+    const result = await verdict(sources)
+    // Then the scan runs the staged leg (no --commits) and its documented
+    // empty-diff reading stays a pass — no false block.
+    expect(seen).toEqual([[]])
+    expect(result.readings.debt).toEqual({ state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'no-diff-to-scan' })
+    expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-pass' }))
+  })
+
+  it('operator builds the exact debt-scan argv for each commit axis (debtScanArgs 纯函数)', () => {
+    expect(debtScanArgs('C:/r/scripts/dsh/debt-scan.py', 'C:/r', ['a1', 'b2']))
+      .toEqual(['C:/r/scripts/dsh/debt-scan.py', '--json', '--root', 'C:/r', '--commits', 'a1,b2'])
+    expect(debtScanArgs('s.py', 'C:/r', [])).toEqual(['s.py', '--json', '--root', 'C:/r'])
+  })
+
+  it('operator parses the save line hashes= cell into the commit axis (saveHashesOf 纯函数)', () => {
+    expect(saveHashesOf(FIXTURE_SAVE_GREEN)).toEqual(['abc1234'])
+    expect(saveHashesOf('SAVE_STATUS=DONE repo=/x repos=0/0 hashes=')).toEqual([])
+    expect(saveHashesOf('SAVE_STATUS=DONE repo=/x repos=1/1 hashes=h1,h2 other=1')).toEqual(['h1', 'h2'])
+    expect(saveHashesOf('garbage with no cell')).toEqual([])
+    expect(saveHashesOf(null)).toEqual([])
+    expect(saveHashesOf(undefined)).toEqual([])
+  })
+})
+
+// -- real legs: production sources against real files, transcripts and git --
+
+const REAL_VERDICT_SOURCES = () => createVerdictSources({
+  origin: () => undefined,
+  workspacePath: () => undefined,
+  workspaceOwner: () => undefined,
+  sessionDir: () => undefined,
+})
+
+function gitIn(args: readonly string[], cwd: string): string {
+  return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim()
+}
+
+function tempRepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'verdict-repo-'))
+  gitIn(['init', '-q'], dir)
+  gitIn(['config', 'user.email', 'test@example.com'], dir)
+  gitIn(['config', 'user.name', 'test'], dir)
+  return dir
+}
+
+function sessionDirOf(host: FakeHost, id: string): string {
+  return join(host.home, 'sessions', '--Users-demo--', id.startsWith('session-') ? id.slice('session-'.length) : id)
+}
+
+describe('production third-source legs — real transcript files and real git repos', () => {
+  it('operator greps a real zstd transcript for a taskRef (leg 1, 真转录)', async () => {
+    // Given a real on-disk transcript that names its task
+    const host = createFakeHost({ feedItems: [{ sessionId: SID, updatedAt: 1 }], persistedIds: [SID] })
+    writeTranscript(host, SID, [
+      userMsg('按 content/tech/ai/dsh/tasks.md#transcript-task 推进'),
+      assistantMsg('已核落点头'),
+    ])
+    const prod = createVerdictSources({
+      origin: () => undefined,
+      workspacePath: () => undefined,
+      workspaceOwner: () => undefined,
+      sessionDir: (id) => (id === SID ? sessionDirOf(host, id) : undefined),
+    })
+    // When the leg reads the file
+    const evidence = await prod.transcriptTaskRef(SID)
+    // Then the taskRef is grepped out of the decoded frames
+    expect(evidence).toEqual({ kind: 'found', taskRef: 'content/tech/ai/dsh/tasks.md#transcript-task' })
+    // …a session with no transcript dir is a definitive `none`…
+    expect(await prod.transcriptTaskRef('session-absent')).toEqual({ kind: 'none' })
+    // …and a transcript without any taskRef is a definitive `none` too.
+    const plainHost = createFakeHost({ feedItems: [{ sessionId: SID, updatedAt: 1 }], persistedIds: [SID] })
+    writeTranscript(plainHost, SID, [userMsg('今天天气怎么样'), assistantMsg('晴')])
+    const plain = createVerdictSources({
+      origin: () => undefined,
+      workspacePath: () => undefined,
+      workspaceOwner: () => undefined,
+      sessionDir: (id) => (id === SID ? sessionDirOf(plainHost, id) : undefined),
+    })
+    expect(await plain.transcriptTaskRef(SID)).toEqual({ kind: 'none' })
+    // The gate composed on that clean `none` still lands the A-3 non-task pass.
+    const gated = await computeFourTuple(SID, {
+      ...fixtureSources({ bindings: { [SID]: undefined }, fsm: {} }),
+      transcriptTaskRef: plain.transcriptTaskRef,
+    })
+    expect(gated).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-non-task' }))
+  })
+
+  it('operator fails closed when the transcript file cannot be read (leg 1 读不到 → UNKNOWN)', async () => {
+    // Given a session dir whose transcript NAME is a directory — readdir
+    // finds it, readFileSync throws EISDIR (the unreadable face, not `none`).
+    const host = createFakeHost({ feedItems: [{ sessionId: SID, updatedAt: 1 }], persistedIds: [SID] })
+    const dir = sessionDirOf(host, SID)
+    mkdirSync(join(dir, 'session.jsonl.zstd'), { recursive: true })
+    const prod = createVerdictSources({
+      origin: () => undefined,
+      workspacePath: () => undefined,
+      workspaceOwner: () => undefined,
+      sessionDir: (id) => (id === SID ? dir : undefined),
+    })
+    expect(await prod.transcriptTaskRef(SID)).toBeNull()
+    // Through the gate: contract folds to UNKNOWN (查不清即拦).
+    const result = await computeFourTuple(SID, {
+      ...fixtureSources({ bindings: { [SID]: undefined }, fsm: {} }),
+      transcriptTaskRef: prod.transcriptTaskRef,
+    })
+    expect(result).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-contract' }))
+    expect(result.readings.contract.note).toBe('third-source-unreadable')
+  })
+
+  it('operator greps real git commit messages for a taskRef (leg 2, 真 git)', async () => {
+    // Given a repository whose commit message names a task
+    const repo = tempRepo()
+    writeFileSync(join(repo, 'a.md'), 'x\n')
+    gitIn(['add', '.'], repo)
+    gitIn(['commit', '-q', '-m', 'chore(tasks): content/tech/ai/dsh/tasks.md#real-git-task 落账'], repo)
+    const prod = REAL_VERDICT_SOURCES()
+    // When the leg reads the log
+    // Then the taskRef is found…
+    expect(await prod.commitTaskRef(repo)).toEqual({ kind: 'found', taskRef: 'content/tech/ai/dsh/tasks.md#real-git-task' })
+    // …a repository without any commit is a definitive `none`…
+    expect(await prod.commitTaskRef(tempRepo())).toEqual({ kind: 'none' })
+    // …and a directory that is not a repository could not be read → null.
+    expect(await prod.commitTaskRef(mkdtempSync(join(tmpdir(), 'verdict-nogit-')))).toBeNull()
+  })
+})
+
+const MNOTE = 'D:/tech/m-note'
+const REAL_DEBT_SCAN = join(MNOTE, 'scripts', 'dsh', 'debt-scan.py')
+
+/** A clean repo whose HEAD commit adds an md line carrying a debt marker word. */
+function debtRepo(): { dir: string; hash: string } {
+  const dir = tempRepo()
+  mkdirSync(join(dir, 'scripts', 'dsh'), { recursive: true })
+  copyFileSync(REAL_DEBT_SCAN, join(dir, 'scripts', 'dsh', 'debt-scan.py'))
+  writeFileSync(join(dir, 'base.md'), '# base\n')
+  gitIn(['add', '.'], dir)
+  gitIn(['commit', '-q', '-m', 'base'], dir)
+  writeFileSync(join(dir, 'notes.md'), '排期里那条 待施工 还没立单。\n')
+  gitIn(['add', 'notes.md'], dir)
+  gitIn(['commit', '-q', '-m', 'notes: carry a debt marker'], dir)
+  // Staging is empty after the commit — exactly the archive-time state.
+  return { dir, hash: gitIn(['rev-parse', 'HEAD'], dir) }
+}
+
+/** The gate's sources for one real repo: fixture dims everywhere except the debt leg, which runs the production subprocess. */
+function gateOn(dir: string, save: string): VerdictSources {
+  const prod = createVerdictSources({
+    origin: () => undefined,
+    workspacePath: () => dir,
+    workspaceOwner: () => 'ws-real',
+    sessionDir: () => undefined,
+  })
+  return {
+    ...fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-real' } }, root: dir, save }),
+    debtScan: (root, commits) => prod.debtScan(root, commits),
+  }
+}
+
+describe.runIf(existsSync(REAL_DEBT_SCAN))('real debt-scan.py end-to-end — acceptance ③④ (m-note 真脚本 + 临时 git 仓)', () => {
+  it('operator reads RED from a commit-range marker while the staging area is empty (验收③)', async () => {
+    // Given a repo whose HEAD commit adds `待施工` and an empty staging area
+    const { dir, hash } = debtRepo()
+    // When the gate runs the real script on the save line's commit axis
+    const result = await verdict(gateOn(dir, `SAVE_STATUS=DONE repo=/x repos=1/1 hashes=${hash}`))
+    // Then the debt dim is red — the old staged-only call read `diff 为空` pass here.
+    expect(result.readings.debt).toEqual({ state: 'fail', source: 'scripts/dsh/debt-scan.py --json', note: 'debt-markers-1' })
+    expect(result).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-debt' }))
+  })
+
+  it('operator reads PASS when the save chain declared no commit (验收④ 真·无提交 → 不误拦)', async () => {
+    // Given the same clean repo but a save line with hashes= empty
+    const { dir } = debtRepo()
+    // When the gate runs the real script with no --commits (staged leg)
+    const result = await verdict(gateOn(dir, 'SAVE_STATUS=DONE repo=/x repos=0/0 hashes='))
+    // Then the documented empty-diff reading passes — no false block.
+    expect(result.readings.debt).toEqual({ state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'no-diff-to-scan' })
+    expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-pass' }))
   })
 })

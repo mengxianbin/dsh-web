@@ -4,13 +4,15 @@
  * + freeze-gear-placement-1203 分期 3 判据 2): the 2026-11-29 split (trailing
  * lamp + hover-strip dropdown) merged into ONE 常驻 button in
  * `sidebar.session.row.trailing` — 3 处冻结展示 → 2 处 (行首 ❄/🔒 现态角标 +
- * 行尾档位按钮), and the interaction splits in two:
+ * 行尾档位按钮 — ONE icon-slot box since 2026-12-03 (用户返工「只占一个图标位」)
+ * — and the interaction keeps its two hot zones:
  *
  *  · 点字形 = 唤醒 (wake, 解冻永可用 §6.2): the SAME human-thaw chain the
  *    menu's 人解 item runs — freeze-control `human-thaw` FIRST (exemption live
  *    before the thaw), then wake with the record's own trigger; call order
  *    and semantics untouched (⛔ 冻结语义零改). An awake row: zero network.
- *  · 点箭头 = 打开档位菜单 (portaled 三态 menu; 动作即置态 unchanged).
+ *  · 点角落箭头 (同盒 data-tri-caret 热区) = 打开档位菜单 (portaled 三态 menu;
+ *    动作即置态 unchanged).
  *
  * Glyphs per §九④: ☀ 人解 / ⚙ 托管 / 🔒 人冻 — 托管 now wears ⚙ (the
  * 「托管不放图标」 quiet-absence rule is overturned on this seat). Failures
@@ -148,14 +150,16 @@ function bodyOf(url: string): Record<string, unknown> {
   return JSON.parse(String(call[1].body)) as Record<string, unknown>
 }
 
-/** The glyph half (点字形 = 唤醒); the caret's label never matches this. */
+/** The one icon-slot button (点字形区 = 唤醒). */
 function glyph(): HTMLElement {
   return screen.getByRole('button', { name: /^冻结三态控制/ })
 }
 
-/** The caret half (点箭头 = 档位菜单). */
+/** The corner caret hot-zone inside the same button (点箭头 = 档位菜单). */
 function caret(): HTMLElement {
-  return screen.getByRole('button', { name: /^档位菜单/ })
+  const span = document.querySelector('[data-tri-caret]')
+  expect(span).not.toBeNull()
+  return span as HTMLElement
 }
 
 /** Open the dropdown through the CARET half and return its menu items. */
@@ -188,7 +192,7 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     expect(button.textContent).not.toContain('🔒')
     expect(button.getAttribute('aria-label')).toContain('自动托管')
     expect(button.textContent).not.toContain('自动托管') // aria-label carries the word, the face is an icon
-    // Both halves sit in ONE root pill.
+    // Glyph and corner caret share ONE icon-slot box (2026-12-03 收窄).
     expect(caret().textContent).toContain('▾')
     expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
   })
@@ -197,7 +201,7 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     routeFetch({ control: 'human-freeze', mode: 'frozen', state: 'deferred' })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
-    expect(glyph().textContent).toBe('🔒')
+    expect(glyph().textContent).toContain('🔒')
     expect(glyph().getAttribute('title')).toContain('永久冻结')
     expect(glyph().getAttribute('title')).toContain('点此唤醒') // wake hint rides the frozen state only
     expect(glyph().closest('[data-fsm-tri]')?.getAttribute('data-fsm-tri')).toBe('human-freeze')
@@ -207,7 +211,7 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     routeFetch({ control: 'human-thaw', mode: 'active' })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
-    expect(glyph().textContent).toBe('☀️')
+    expect(glyph().textContent).toContain('☀️')
     expect(glyph().getAttribute('title')).not.toContain('点此唤醒') // awake row: nothing to wake
   })
 
@@ -262,7 +266,7 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
   })
 })
 
-describe('分体交互 (§七: 点字形=唤醒, 点箭头=菜单)', () => {
+describe('双热区单盒交互 (§七: 点字形=唤醒, 点角落箭头=菜单 · 一个图标位)', () => {
   it('the caret opens the 三态菜单; the glyph never opens it', async () => {
     routeFetch({ control: 'auto' })
     render(<FsmTriStateButton sessionId="session-1" />)
@@ -561,7 +565,7 @@ describe('新鲜度与关闭范围 (2026-11-30 实测返修)', () => {
     })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
-    expect(glyph().textContent).toBe('☀️')
+    expect(glyph().textContent).toContain('☀️')
 
     const items = await openMenu()
     await act(async () => {
@@ -572,7 +576,7 @@ describe('新鲜度与关闭范围 (2026-11-30 实测返修)', () => {
     expect(screen.queryByRole('menu')).toBeNull()
     // Button shows the fresh state (自动托管 / ⚙️), not the stale 人解.
     await screen.findByRole('button', { name: /^冻结三态控制/ })
-    expect(glyph().textContent).toBe('⚙️')
+    expect(glyph().textContent).toContain('⚙️')
     expect(glyph().getAttribute('aria-label')).toContain('自动托管')
   })
 
@@ -610,7 +614,7 @@ describe('行级两件套 (3 处冻结展示 → 2 处; 验收⑤-2)', () => {
     expect(mark.textContent).toBe('❄️')
     expect(mark.getAttribute('title')).toContain('内存让路')
     // 行尾常驻三态按钮 — the merged, single tri-state display.
-    expect(glyph().textContent).toBe('🔒')
+    expect(glyph().textContent).toContain('🔒')
     expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
     // 双份注入退役: the retired lamp seat renders no second display.
     expect(container.querySelector('[data-fsm-tri-lamp]')).toBeNull()

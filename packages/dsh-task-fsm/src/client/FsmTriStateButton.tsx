@@ -6,7 +6,8 @@
  * a single 常驻 button — 3 freeze displays → 2 (行首 ❄/🔒 现态角标 + 行尾档位
  * 按钮), no empty slot, no conditional seat.
  *
- * 分体交互 (§七 明确要求):
+ * 双热区交互 (§七 语义不变; 2026-12-03 用户返工收成**单图标位一盒** — 原分体
+ * 两颗按钮各占一个图标宽, 现 glyph 区 + 角落箭头热区同盒):
  *   · **点字形 = 唤醒 (wake, 解冻永可用 §6.2)** — on a frozen/locked row it runs
  *     the SAME human-thaw chain the menu's 人解 item runs: `freeze-control
  *     human-thaw` FIRST (the exemption is live before the thaw, so no watcher
@@ -15,7 +16,8 @@
  *     and semantics are untouched (⛔ 冻结语义零改 — presentation layer only).
  *     On an awake row there is nothing to wake: the glyph is a no-op (zero
  *     network, never a silent gear flip).
- *   · **点箭头 = 打开档位菜单** — the portaled 三态 menu (动作即置态 unchanged).
+ *   · **点角落箭头 (data-tri-caret 热区) = 打开档位菜单** — the portaled 三态
+ *     menu (动作即置态 unchanged).
  *
  * Glyphs per §九④ 拍板: ☀ 人解 / ⚙ 托管 / 🔒 人冻 — 托管 now WEARS ⚙ (this
  * seat overturns the 2026-11-27 「托管不放图标」 quiet-absence rule); the
@@ -81,7 +83,7 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   const [error, setError] = useState<string | null>(null)
   const rootRef = useRef<HTMLSpanElement | null>(null)
   const glyphRef = useRef<HTMLButtonElement | null>(null)
-  const carRef = useRef<HTMLButtonElement | null>(null)
+  const carRef = useRef<HTMLSpanElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
@@ -234,40 +236,37 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   }
 
   const label = `${t('fsm.tri.label')}: ${nameOf(current)}`
-  const menuLabel = `${t('fsm.tri.menuLabel')}: ${nameOf(current)}`
   const wakeHint = frozen ? ` · ${t('fsm.tri.wake')}` : ''
   const openCls = open ? ` ${css.triBtnOpen}` : ''
 
-  const glyph = (
+  // ONE icon-slot box, two hot zones (用户 2026-12-03 返工「只占一个图标位」):
+  // the glyph area wakes (§七 分体语义不变), the corner caret routes to the
+  // 档位菜单 — 原两颗按钮各占一个图标宽就此收掉.
+  const button = (
     <button
       ref={glyphRef}
       type="button"
       className={`${css.triBtn}${openCls}`}
       aria-label={label}
+      aria-haspopup="menu"
+      aria-expanded={open}
       title={`${label} — ${descOf(current)}${wakeHint}`}
       disabled={pending !== null}
-      onClick={() => { void wakeFromGlyph() }}
+      onClick={(event) => {
+        const onCaret = (event.target as Element | null)?.closest('[data-tri-caret]') !== null
+        if (onCaret) {
+          if (open) setAnchor(null)
+          else openMenu()
+          return
+        }
+        void wakeFromGlyph()
+      }}
+      onKeyDown={(event: ReactKeyboardEvent) => { if (event.key === 'ArrowDown' && !open) openMenu() }}
     >
       {/* 三态皆图标 (用户 2026-11-30 直令 + §九④ 拍板 ⚙): 人解/人冻/托管 all
           wear their glyph on this seat — 托管不放图标 口径就此退役. */}
       <span className={css.triStateIcon} aria-hidden="true">{iconOf(current)}</span>
-    </button>
-  )
-
-  const caret = (
-    <button
-      ref={carRef}
-      type="button"
-      className={`${css.triCarBtn}${openCls}`}
-      aria-haspopup="menu"
-      aria-expanded={open}
-      aria-label={menuLabel}
-      title={menuLabel}
-      disabled={pending !== null}
-      onClick={() => { if (open) setAnchor(null); else openMenu() }}
-      onKeyDown={(event: ReactKeyboardEvent) => { if (event.key === 'ArrowDown' && !open) openMenu() }}
-    >
-      <span className={css.triCar} aria-hidden="true">▾</span>
+      <span ref={carRef} className={css.triCar} data-tri-caret aria-hidden="true">▾</span>
     </button>
   )
 
@@ -316,8 +315,7 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
 
   return (
     <span ref={rootRef} className={css.triRoot} data-fsm-tri={current}>
-      {glyph}
-      {caret}
+      {button}
       {menu}
     </span>
   )

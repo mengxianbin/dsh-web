@@ -174,24 +174,27 @@
 }
 
 /* ---- 行尾常驻三态按钮 (session-row-build-1202 §四/§七: 3 处冻结展示 → 2 处) ----
- * One pill split in two clickable halves: glyph = wake (解冻永可用 §6.2),
- * caret = 档位菜单. 托管 wears ⚙ (§九④ 拍板) — no quiet absence on this seat. */
+ * ONE icon-slot pill, two hot zones (用户 2026-12-03 返工「只占一个图标位」):
+ * glyph area = wake (解冻永可用 §6.2), corner caret = 档位菜单.
+ * 托管 wears ⚙ (§九④ 拍板) — no quiet absence on this seat. */
 
 .triRoot {
   display: inline-flex;
   align-items: center;
 }
 
-/* Glyph half (☀️/⚙️/🔒) — left segment of the pill. */
+/* The ONE icon-slot box (☀️/⚙️/🔒 glyph + corner caret hot-zone):
+ * 一个图标位宽, 两热区语义不变 (2026-12-03 收窄). */
 .triBtn {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  justify-content: center;
   height: 20px;
-  padding: 0 4px 0 6px;
+  min-width: 22px;
+  padding: 0 7px 0 5px;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.5));
-  border-right: none;
-  border-radius: 6px 0 0 6px;
+  border-radius: 6px;
   background: var(--dsw-alias-bg-base, rgba(128, 128, 128, 0.06));
   color: var(--dsw-alias-label-secondary, #9a9a9a);
   font-size: 12px;
@@ -200,24 +203,7 @@
   white-space: nowrap;
 }
 
-/* Caret half (▾) — right segment; opens the portaled menu. */
-.triCarBtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 20px;
-  padding: 0 5px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.5));
-  border-radius: 0 6px 6px 0;
-  background: var(--dsw-alias-bg-base, rgba(128, 128, 128, 0.06));
-  color: var(--dsw-alias-label-secondary, #9a9a9a);
-  font-size: 12px;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.triBtn:hover:not(:disabled),
-.triCarBtn:hover:not(:disabled) {
+.triBtn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--dsw-alias-label-primary, #e6e6e6) 12%, transparent);
   color: var(--dsw-alias-label-primary, #e6e6e6);
 }
@@ -227,8 +213,7 @@
   color: var(--dsw-alias-label-primary, #e6e6e6);
 }
 
-.triBtn:disabled,
-.triCarBtn:disabled {
+.triBtn:disabled {
   opacity: 0.55;
   cursor: default;
 }
@@ -238,8 +223,14 @@
   line-height: 1;
 }
 
+/* Corner caret: the menu hot-zone inside the same box — its click routes to
+ * the portaled menu, the rest of the box wakes. */
 .triCar {
-  font-size: 9px;
+  position: absolute;
+  right: 2px;
+  bottom: 1px;
+  font-size: 7px;
+  line-height: 1;
   opacity: 0.75;
 }
 

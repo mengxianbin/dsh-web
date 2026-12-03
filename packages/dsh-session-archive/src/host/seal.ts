@@ -148,7 +148,8 @@ function frames(buffer: Buffer): Array<[number, number]> {
   return magic.map((start, frame) => [start, frame + 1 < magic.length ? magic[frame + 1] : buffer.length])
 }
 
-function decodeBuffer(file: string, buffer: Buffer): string {
+/** Decode one transcript file's bytes to text (multi-frame zstd; torn tail frames skipped). Exported for the archive-verdict third source (archive-gate-fakegreen-1203). */
+export function decodeBuffer(file: string, buffer: Buffer): string {
   if (!file.endsWith('.zstd')) return buffer.toString('utf8')
   let text = ''
   for (const [start, end] of frames(buffer)) {
