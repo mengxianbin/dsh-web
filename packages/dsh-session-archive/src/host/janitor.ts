@@ -379,6 +379,17 @@ export class ArchiveService {
       origin: () => this.origin(),
       workspacePath: (workspaceId) => this.workspacePath(workspaceId),
       workspaceOwner: (sessionId) => this.workspaceOwner(sessionId),
+      // Third source leg 1 (archive-gate-fakegreen-1203 裁定 C): the dir index
+      // face answers where a session's transcript lives; an index scan that
+      // throws reads `null` (unreadable → fail-closed), a missing dir reads
+      // `undefined` (definitive: nothing to grep).
+      sessionDir: async (sessionId) => {
+        try {
+          return (await this.dirIndex.get()).byId.get(sessionId)
+        } catch {
+          return null
+        }
+      },
     })
     this.ledgerPath = join(this.dshHome, 'dsh-session-archive', 'archive-ledger.json')
     this.statePath = join(this.dshHome, 'dsh-session-archive', 'state.json')

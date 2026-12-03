@@ -27,11 +27,21 @@
  *    (`#bindings-retire-1126`, append-only with EPERM write misses), so a
  *    session with NO record falls back to the **FSM binding authority** (a
  *    record whose `session.id` matches — `m-note task-status.py tri_source`
- *    「活」改由 FSM 记录自答); and a session neither source knows (pure
- *    query/test chat, never dispatched) is a **non-task session**: it carries
- *    no contract, no task and no save chain to verify, so all four dims read
- *    vacuous-pass (`4t-non-task`) instead of demanding a sentinel it can
- *    never produce. The activity half of 回合约态（无 active turn/job）stays
+ *    「活」改由 FSM 记录自答); and a session neither source knows is checked
+ *    against the **third source** before any non-task verdict
+ *    (archive-gate-fakegreen-1203, 裁定 C): the long-lived evidence is grepped
+ *    for a taskRef — the session transcript first, then the workspace's git
+ *    commit messages. Either leg unreadable ⇒ contract `unreadable` (UNKNOWN
+ *    拦, 宁误拦不误放); a hit ⇒ the session IS a task (keyed on that taskRef)
+ *    and walks the normal four dims; only when BOTH legs read clean and find
+ *    nothing is it a **non-task session** (pure query/test chat, never
+ *    dispatched): it carries no contract, no task and no save chain to verify,
+ *    so all four dims read vacuous-pass (`4t-non-task`) instead of demanding a
+ *    sentinel it can never produce (子任务A ③, 机检 A-3). The whole point of
+ *    the third source: absence of the half-retired quick-ledger
+ *    (#bindings-retire-1126) or the rotating FSM (#fsm-retention-1202) proves
+ *    nothing — 「有任务但双源记录丢了」must not be archived away as a
+ *    non-task (handoff-design-1202 §2 铁律1 投影禁独立置绿). The activity half of 回合约态（无 active turn/job）stays
  *    on its existing legs, which the task book lists as this dimension's
  *    sources too: the `janitor.ts:913-918` running skip (auto cycles), the
  *    C′ activity waterfall + harness `archiveOne` 活动性拒 (archive time),
@@ -50,10 +60,16 @@
  *    退役改 taskRef 单轨）, and passing it made argparse exit 2 with empty
  *    stdout → this leg read `null` → `save-status-unreadable` → UNKNOWN
  *    永续（ledger 首条 UNKNOWN override = 11-27 23:31，退役后 9 分钟）。
- * 4. 欠账显式化 — m-note `scripts/dsh/debt-scan.py --json`: `count === 0`
- *    pass; `count > 0` fail (markers hidden in prose); the script's fail-open
- *    `error` shape maps `diff 为空` → pass (nothing to scan) and any git
- *    error → unreadable (the gate never inherits the save chain's fail-open).
+ * 4. 欠账显式化 — m-note `scripts/dsh/debt-scan.py --json`, wired with the
+ *    save line's `hashes=` cell as `--commits <hash,…>` (archive-gate-
+ *    fakegreen-1203 ④): with declared commits the script scans that commit
+ *    range — at archive time the staging area is always empty, so the old
+ *    staged-only call scanned nothing and every committed debt slipped by;
+ *    `hashes=` empty = truly no commit to scan → the staged leg's documented
+ *    `diff 为空` → pass. `count === 0` pass; `count > 0` fail (markers hidden
+ *    in prose); the script's fail-open `error` shape maps `diff 为空` → pass
+ *    (nothing to scan) and any other git error → unreadable (the gate never
+ *    inherits the save chain's fail-open).
  *
  * Both python legs run with the workspace root as cwd (the session's
  * registry path); a missing script or an unresolvable root reads
@@ -62,9 +78,10 @@
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { SealCheckResult, SealRef, SealVerdict } from '../core/types.ts'
+import { decodeBuffer, latestTranscriptPath } from './seal.ts'
 import { canonicalSessionId } from './session-files.ts'
 
 /** Machine state of one dimension. */
@@ -108,6 +125,18 @@ export type BindingOutcome =
   | (AliveBinding & { readonly kind: 'dead' })
   | { readonly kind: 'none' }
 
+/**
+ * Third-source answer (archive-gate-fakegreen-1203 裁定 C): `found` = a
+ * taskRef-shaped reference (`<path>.md#<slug>`) was grepped in the leg's
+ * evidence; `none` = the leg read clean and found nothing (a definitive
+ * answer — a session with no transcript file is `none`, there is simply
+ * nothing to grep). The read-failure convention stays `null` (unreadable →
+ * fail-closed UNKNOWN).
+ */
+export type TaskRefEvidence =
+  | { readonly kind: 'found'; readonly taskRef: string }
+  | { readonly kind: 'none' }
+
 /** Structural view of one FSM task record (only the fields the E8 dim and the binding fallback read). */
 export interface FsmTaskLike {
   readonly state?: unknown
@@ -125,7 +154,8 @@ export interface FsmTaskLike {
  * (unreadable → fail-closed); `{kind:'none'}` from {@link VerdictSources.binding}
  * = read fine, the quick-ledger has no record (a definitive answer, not a
  * read failure — the FSM authority decides next whether the session is
- * non-task or fsm-bound).
+ * fsm-bound, and the third source (`transcriptTaskRef` / `commitTaskRef`)
+ * decides whether a session neither source knows is really non-task).
  */
 export interface VerdictSources {
   /** Dispatch binding for a session: `null` unreadable, `none` no record. */
@@ -141,10 +171,26 @@ export interface VerdictSources {
   workspaceRoot(workspaceId: string): string | undefined
   /** FSM task records keyed by taskRef; `null` unreadable. */
   fsmTasks(): Promise<Readonly<Record<string, FsmTaskLike>> | null>
+  /**
+   * Third source leg 1 (裁定 C): first taskRef in the session transcript.
+   * `null` = the transcript could not be read (unreadable → fail-closed).
+   */
+  transcriptTaskRef(sessionId: string): Promise<TaskRefEvidence | null>
+  /**
+   * Third source leg 2: first taskRef in the workspace's git commit messages.
+   * `null` = git could not answer (not a repository / spawn failure / timeout)
+   * → unreadable; a readable log without a hit is a definitive `none`.
+   */
+  commitTaskRef(root: string): Promise<TaskRefEvidence | null>
   /** `save-status.py` stdout for one (root, taskRef); `null` unreadable. */
   saveStatus(root: string, taskRef: string): Promise<string | null>
-  /** `debt-scan.py --json` reading: normal `{count}`, script fail-open `{error}`, or `null` unreadable. */
-  debtScan(root: string): Promise<{ readonly count: number } | { readonly error: string } | null>
+  /**
+   * `debt-scan.py --json` reading on one commit axis: `commits` non-empty =
+   * scan that commit range (`--commits A,B,C`, the save line's `hashes=`);
+   * empty = the staged-diff leg. Normal `{count}`, script fail-open `{error}`,
+   * or `null` unreadable.
+   */
+  debtScan(root: string, commits: readonly string[]): Promise<{ readonly count: number } | { readonly error: string } | null>
 }
 
 /** One session's four-tuple verdict: the C1 row plus the per-dim readings. */
@@ -171,6 +217,42 @@ const SRC_BINDINGS = 'GET /api/session-dispatch/bindings'
 const SRC_FSM = 'GET /api/task-fsm/state'
 const SRC_SAVE = 'scripts/git/save-status.py (repos= cell)'
 const SRC_DEBT = 'scripts/dsh/debt-scan.py --json'
+const SRC_THIRD = 'transcript+git-log taskRef grep'
+
+/**
+ * A taskRef-shaped reference: a `.md` path immediately followed by
+ * `#<ascii-slug>` — the board row anchor form (`content/…/tasks.md#slug-1126`,
+ * bare `tasks.md#slug`, worktree `.wt/…/x.md#anchor`). The ASCII slug keeps
+ * markdown heading anchors with CJK text out; ASCII headings can still match,
+ * which errs toward 宁误拦不误放 (a false task hit only walks the four dims).
+ * Non-global: `exec` always searches from the start, first match wins.
+ */
+const TASK_REF_RE = /[A-Za-z0-9_.][A-Za-z0-9_.:/\\-]*\.md#[A-Za-z0-9][A-Za-z0-9_-]*/
+
+/**
+ * The save line's declared `hashes=` list — the debt dim's commit axis
+ * (声明-核验同源: save-status.py builds the cell from its `--hashes` input).
+ * Absent/empty cell = no declared commit → `[]` (the staged leg decides).
+ */
+export function saveHashesOf(line: string | null | undefined): readonly string[] {
+  if (line === null || line === undefined) return []
+  const cell = /(?:^|\s)hashes=([^\s]*)/.exec(line)?.[1]
+  if (cell === undefined) return []
+  return cell.split(',').map((hash) => hash.trim()).filter((hash) => hash !== '')
+}
+
+/**
+ * The exact `debt-scan.py` argv for one root and commit axis (exported so
+ * the `--commits` wiring of archive-gate-fakegreen-1203 ④ is unit-testable
+ * without spawning python): declared commits → `--commits A,B,C`, none →
+ * the staged-diff default (debt-scan's own `--commits 需至少一个提交` guard
+ * is never reachable from the gate).
+ */
+export function debtScanArgs(script: string, root: string, commits: readonly string[]): string[] {
+  const args = [script, '--json', '--root', root]
+  if (commits.length > 0) args.push('--commits', commits.join(','))
+  return args
+}
 
 /** Memoize one source load for the duration of one request; failures stay inside the promise. */
 function memoized<T>(memo: VerdictMemo | undefined, key: string, load: () => Promise<T>): Promise<T> {
@@ -281,12 +363,57 @@ export async function computeFourTuple(
         workspaceId = undefined
       }
     } else {
-      // Both authoritative sources readable and neither knows this session:
-      // a non-task session (pure query/test chat, never dispatched) carries
-      // no contract, no task and no save chain — vacuous pass, never a
-      // sentinel demand it can never produce (子任务A ③, 机检 A-3).
-      nonTask = true
-      contract = dim('pass', SRC_BINDINGS, 'non-task-session')
+      // Both authoritative sources readable and neither knows this session —
+      // NOT yet a non-task verdict. The quick-ledger is half-retired
+      // (#bindings-retire-1126) and the FSM rotates (#fsm-retention-1202), so
+      // their absence proves nothing: the third source (裁定 C,
+      // archive-gate-fakegreen-1203) greps the long-lived evidence for a
+      // taskRef — the session transcript first, then the workspace's git
+      // commit messages. Either leg unreadable ⇒ fail-closed UNKNOWN (查不清
+      // 即拦, 宁误拦不误放 — availability④); a hit ⇒ the session IS a task,
+      // keyed on that taskRef, and falls through to the normal four dims;
+      // only both legs read clean AND empty ⇒ definitive non-task (pure
+      // query/test chat, never dispatched) — vacuous pass, never a sentinel
+      // demand it can never produce (子任务A ③, 机检 A-3).
+      const transcript = await guarded(() =>
+        memoized(memo, `taskref-transcript:${id}`, () => sources.transcriptTaskRef(id)))
+      let evidence: { readonly taskRef: string; readonly note: string } | undefined
+      let unreadable = transcript === null
+      if (transcript !== null && transcript.kind === 'found') {
+        evidence = { taskRef: transcript.taskRef, note: 'transcript-taskref' }
+      } else if (transcript !== null) {
+        // Transcript leg read clean with no hit: the git-commit leg decides.
+        let thirdRoot: string | undefined
+        try {
+          const owner = sources.workspaceOf(id)
+          thirdRoot = owner === undefined || owner === null ? undefined : sources.workspaceRoot(owner)
+        } catch {
+          thirdRoot = undefined
+        }
+        if (thirdRoot === undefined) {
+          // No root = the git leg cannot run: absence is unprovable.
+          unreadable = true
+        } else {
+          const commits = await guarded(() =>
+            memoized(memo, `taskref-commits:${thirdRoot as string}`, () => sources.commitTaskRef(thirdRoot as string)))
+          if (commits === null) unreadable = true
+          else if (commits.kind === 'found') evidence = { taskRef: commits.taskRef, note: 'commit-taskref' }
+        }
+      }
+      if (unreadable) {
+        contract = dim('unreadable', SRC_THIRD, 'third-source-unreadable')
+      } else if (evidence !== undefined) {
+        taskRef = evidence.taskRef
+        contract = dim('pass', SRC_THIRD, evidence.note)
+        try {
+          workspaceId = sources.workspaceOf(id) ?? undefined
+        } catch {
+          workspaceId = undefined
+        }
+      } else {
+        nonTask = true
+        contract = dim('pass', SRC_BINDINGS, 'non-task-session')
+      }
     }
   }
 
@@ -332,46 +459,57 @@ export async function computeFourTuple(
     }
   }
 
+  // -- shared save-status line: dim 3 parses its `repos=` cell, dim 4 takes --
+  // -- its `hashes=` as the debt-scan commit axis (one run per root|taskRef)
+  let saveLine: string | null | undefined
+  if (taskRef !== undefined && root !== undefined) {
+    saveLine = await guarded(() =>
+      // Keyed root|taskRef (NOT the session): the leg reads the task's save
+      // chain, so one run per distinct task per request — several sessions
+      // bound to the same task share the reading.
+      memoized(memo, `save:${root as string}|${taskRef as string}`, () => sources.saveStatus(root as string, taskRef as string)))
+  }
+
   // -- dim 3: 产出入仓 — save-status repos= cell ---------------------------
   let pushed: DimReading
   if (taskRef === undefined) {
     pushed = dim('unreadable', SRC_SAVE, 'no-taskref')
   } else if (root === undefined) {
     pushed = dim('unreadable', SRC_SAVE, 'no-root')
+  } else if (saveLine === null || saveLine === undefined || saveLine === '') {
+    pushed = dim('unreadable', SRC_SAVE, 'save-status-unreadable')
   } else {
-    const line = await guarded(() =>
-      // Keyed root|taskRef (NOT the session): the leg reads the task's save
-      // chain, so one run per distinct task per request — several sessions
-      // bound to the same task share the reading.
-      memoized(memo, `save:${root as string}|${taskRef as string}`, () => sources.saveStatus(root as string, taskRef as string)))
-    if (line === null || line === '') {
-      pushed = dim('unreadable', SRC_SAVE, 'save-status-unreadable')
+    const cell = /(?:^|\s)repos=([^\s]+)/.exec(saveLine)?.[1]
+    if (cell === undefined) {
+      pushed = dim('unreadable', SRC_SAVE, 'save-status-unparseable')
+    } else if (cell === '0/0') {
+      // No changed repo on either axis ⇒ nothing that could be unpushed.
+      pushed = dim('pass', SRC_SAVE, 'no-changed-repos')
+    } else if (/^\d+\/\d+$/.test(cell)) {
+      const [reached, changed] = cell.split('/').map(Number)
+      pushed = changed > 0 && reached === changed
+        ? dim('pass', SRC_SAVE, 'reached-push-lines')
+        : dim('fail', SRC_SAVE, `not-reached-${reached}of${changed}`)
     } else {
-      const cell = /(?:^|\s)repos=([^\s]+)/.exec(line)?.[1]
-      if (cell === undefined) {
-        pushed = dim('unreadable', SRC_SAVE, 'save-status-unparseable')
-      } else if (cell === '0/0') {
-        // No changed repo on either axis ⇒ nothing that could be unpushed.
-        pushed = dim('pass', SRC_SAVE, 'no-changed-repos')
-      } else if (/^\d+\/\d+$/.test(cell)) {
-        const [reached, changed] = cell.split('/').map(Number)
-        pushed = changed > 0 && reached === changed
-          ? dim('pass', SRC_SAVE, 'reached-push-lines')
-          : dim('fail', SRC_SAVE, `not-reached-${reached}of${changed}`)
-      } else {
-        // `n/a`, `n/a:registry-unavailable`, `n/a:cannot-derive` — the script
-        // could not judge; the gate never inherits that as a pass.
-        pushed = dim('unreadable', SRC_SAVE, 'registry-unavailable')
-      }
+      // `n/a`, `n/a:registry-unavailable`, `n/a:cannot-derive` — the script
+      // could not judge; the gate never inherits that as a pass.
+      pushed = dim('unreadable', SRC_SAVE, 'registry-unavailable')
     }
   }
 
-  // -- dim 4: 欠账显式化 — debt-scan count --------------------------------
+  // -- dim 4: 欠账显式化 — debt-scan count on the save line's commit axis ---
   let debt: DimReading
   if (root === undefined) {
     debt = dim('unreadable', SRC_DEBT, 'no-root')
   } else {
-    const reading = await guarded(() => memoized(memo, `debt:${root as string}`, () => sources.debtScan(root as string)))
+    // The archive-time staging area is always empty, so the scan rides the
+    // save line's declared `hashes=` commits (④ 接线, archive-gate-fakegreen-
+    // 1203): declared commits → `--commits A,B,C` (committed debt gets read
+    // for once); `hashes=` empty = truly nothing to scan → the staged leg's
+    // documented `diff 为空` → pass.
+    const commits = saveHashesOf(saveLine)
+    const reading = await guarded(() =>
+      memoized(memo, `debt:${root as string}|${commits.join(',')}`, () => sources.debtScan(root as string, commits)))
     if (reading === null) {
       debt = dim('unreadable', SRC_DEBT, 'debt-scan-unreadable')
     } else if ('error' in reading) {
@@ -437,18 +575,32 @@ export interface VerdictSourceOptions {
    * `undefined` = no owner, `null` = the registry face could not be read.
    */
   workspaceOwner(sessionId: string): string | undefined | null
+  /**
+   * Directory holding a session's transcript files (sessions-root dir index
+   * face); `undefined` = no such directory (definitive: nothing to grep —
+   * a never-written or already-reaped transcript counts here), `null` = the
+   * index face could not be read (unreadable → fail-closed).
+   */
+  sessionDir(sessionId: string): string | undefined | null | Promise<string | undefined | null>
 }
 
 /** Subprocess budget: longer than the measured ~2.9 s save-status run, short enough to fail visible. */
 const RUN_TIMEOUT_MS = 20_000
 const FETCH_TIMEOUT_MS = 5_000
 
+/** One completed subprocess: exit code plus both streams (`out` = stdout, `err` = stderr). */
+interface RunResult {
+  readonly code: number
+  readonly out: string
+  readonly err: string
+}
+
 /**
- * Run one command for its stdout. A non-zero exit still yields the stdout
+ * Run one command for its streams. A non-zero exit still yields the result
  * (`save-status.py` exits 1 on PENDING while its line carries the cell the
- * gate parses); only a spawn failure, timeout or empty output reads `null`.
+ * gate parses); only a spawn failure or timeout reads `null`.
  */
-function run(cmd: string, args: readonly string[], cwd: string): Promise<string | null> {
+function runLogged(cmd: string, args: readonly string[], cwd: string): Promise<RunResult | null> {
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>
     try {
@@ -463,6 +615,7 @@ function run(cmd: string, args: readonly string[], cwd: string): Promise<string 
       return
     }
     let out = ''
+    let err = ''
     const timer = setTimeout(() => {
       child.kill()
       resolve(null)
@@ -470,15 +623,22 @@ function run(cmd: string, args: readonly string[], cwd: string): Promise<string 
     child.stdout?.setEncoding('utf8')
     child.stderr?.setEncoding('utf8')
     child.stdout?.on('data', (chunk: string) => { out += chunk })
+    child.stderr?.on('data', (chunk: string) => { err += chunk })
     child.on('error', () => {
       clearTimeout(timer)
       resolve(null)
     })
-    child.on('close', () => {
+    child.on('close', (code) => {
       clearTimeout(timer)
-      resolve(out)
+      resolve({ code: code ?? -1, out, err })
     })
   })
+}
+
+/** Run one command for its stdout (exit code ignored — see {@link runLogged}). */
+async function run(cmd: string, args: readonly string[], cwd: string): Promise<string | null> {
+  const result = await runLogged(cmd, args, cwd)
+  return result?.out ?? null
 }
 
 async function fetchJson(url: string): Promise<unknown | null> {
@@ -550,6 +710,42 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       return tasks as Readonly<Record<string, FsmTaskLike>>
     },
 
+    // -- third source, leg 1: the session transcript (裁定 C) ---------------
+    async transcriptTaskRef(sessionId: string): Promise<TaskRefEvidence | null> {
+      let dir: string | undefined | null
+      try {
+        dir = await options.sessionDir(sessionId)
+      } catch {
+        return null
+      }
+      if (dir === null) return null
+      if (dir === undefined) return { kind: 'none' }
+      const file = latestTranscriptPath(dir)
+      if (file === undefined) return { kind: 'none' }
+      let text: string
+      try {
+        text = decodeBuffer(file, readFileSync(file))
+      } catch {
+        return null
+      }
+      const hit = TASK_REF_RE.exec(text)
+      return hit === null ? { kind: 'none' } : { kind: 'found', taskRef: hit[0] }
+    },
+
+    // -- third source, leg 2: the workspace's git commit messages (裁定 C) --
+    async commitTaskRef(root: string): Promise<TaskRefEvidence | null> {
+      const result = await runLogged('git', ['-C', root, 'log', '--format=%B'], root)
+      if (result === null) return null
+      if (result.code !== 0) {
+        // A repository without any commit is a definitive "no commit carries
+        // a taskRef"; every other git failure (not a repository, corrupt
+        // object) could not be read → fail-closed.
+        return /does not have any commits/i.test(result.err) ? { kind: 'none' } : null
+      }
+      const hit = TASK_REF_RE.exec(result.out)
+      return hit === null ? { kind: 'none' } : { kind: 'found', taskRef: hit[0] }
+    },
+
     async saveStatus(root: string, taskRef: string): Promise<string | null> {
       const script = join(root, 'scripts', 'git', 'save-status.py')
       if (!existsSync(script)) return null
@@ -568,10 +764,10 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       return out === null || out.trim() === '' ? null : out
     },
 
-    async debtScan(root: string): Promise<{ readonly count: number } | { readonly error: string } | null> {
+    async debtScan(root: string, commits: readonly string[]): Promise<{ readonly count: number } | { readonly error: string } | null> {
       const script = join(root, 'scripts', 'dsh', 'debt-scan.py')
       if (!existsSync(script)) return null
-      const out = await run('python', [script, '--json', '--root', root], root)
+      const out = await run('python', debtScanArgs(script, root, commits), root)
       if (out === null || out.trim() === '') return null
       try {
         const parsed = JSON.parse(out) as { count?: unknown; error?: unknown }

@@ -388,6 +388,14 @@ export function fixtureSources(spec: {
   save?: string | null
   /** debt-scan reading; `null` = unreadable; omitted = zero markers. */
   debt?: { readonly count: number } | { readonly error: string } | null
+  /**
+   * Third-source taskRef evidence (archive-gate-fakegreen-1203 裁定 C):
+   * `transcript` = the session transcript leg, `commits` = the workspace
+   * git-log leg. A string = that leg grepped the taskRef, `null` = the leg
+   * could not be read (unreadable), omitted = definitive none (read clean,
+   * nothing found — mirrors a session with no transcript / no commit hit).
+   */
+  taskRefEvidence?: { readonly transcript?: string | null; readonly commits?: string | null }
   /** workspace root; `null` = unresolvable; omitted = {@link FIXTURE_ROOT}. */
   root?: string | null
   /** Workspace owner of a session (FSM-fallback root key); omitted = `ws-fixture`. */
@@ -424,6 +432,18 @@ export function fixtureSources(spec: {
     },
     async fsmTasks() {
       return spec.fsm === undefined ? defaultTasks : spec.fsm
+    },
+    async transcriptTaskRef() {
+      const found = spec.taskRefEvidence?.transcript
+      if (found === undefined) return { kind: 'none' } as const
+      if (found === null) return null
+      return { kind: 'found', taskRef: found } as const
+    },
+    async commitTaskRef() {
+      const found = spec.taskRefEvidence?.commits
+      if (found === undefined) return { kind: 'none' } as const
+      if (found === null) return null
+      return { kind: 'found', taskRef: found } as const
     },
     async saveStatus() {
       return save
