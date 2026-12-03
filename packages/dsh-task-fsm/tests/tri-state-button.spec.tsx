@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 /**
- * 行尾常驻三态按钮 acceptance (session-row-build-1202 §四/§七 + §九④ 拍板 ⚙):
- * the 2026-11-29 split (trailing lamp + hover-strip dropdown) merged into ONE
- * 常驻 button in `sidebar.session.row.trailing` — 3 处冻结展示 → 2 处 (行首
- * ❄/🔒 现态角标 + 行尾档位按钮 — ONE icon-slot box since 2026-12-03 (用户返工
- * 「只占一个图标位」) — and the interaction keeps its two hot zones:
+ * 行尾常驻三态按钮 acceptance (session-row-build-1202 §四/§七 + §九④ 拍板 ⚙
+ * + freeze-gear-placement-1203 分期 3 判据 2): the 2026-11-29 split (trailing
+ * lamp + hover-strip dropdown) merged into ONE 常驻 button in
+ * `sidebar.session.row.trailing` — 3 处冻结展示 → 2 处 (行首 ❄/🔒 现态角标 +
+ * 行尾档位按钮 — ONE icon-slot box since 2026-12-03 (用户返工「只占一个图标位」)
+ * — and the interaction keeps its two hot zones:
  *
  *  · 点字形 = 唤醒 (wake, 解冻永可用 §6.2): the SAME human-thaw chain the
  *    menu's 人解 item runs — freeze-control `human-thaw` FIRST (exemption live
@@ -16,13 +17,25 @@
  * Glyphs per §九④: ☀ 人解 / ⚙ 托管 / 🔒 人冻 — 托管 now wears ⚙ (the
  * 「托管不放图标」 quiet-absence rule is overturned on this seat). Failures
  * render loud inside the menu; the master switch off hides the whole button
- * (关态三面同关); quiet absence without a record.
+ * (关态三面同关).
+ *
+ * A案 (freeze-gear-placement-1203) 判据 2: a session with NO FSM record gets
+ * the SERVER-synthesized full-shape view over the REAL routes — the button
+ * renders non-null, and a menu pick lands in `sessionControls[sessionId]`
+ * (真服务端端到端, 非 mock 视图).
  */
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { FsmTriStateButton } from '../src/client/FsmTriStateButton.tsx'
 import { FsmFreezeMark } from '../src/client/FsmFreezeMark.tsx'
 import { resetFsmLookup } from '../src/client/api.ts'
+import { makeTaskFsmRoutes } from '../src/host/routes.ts'
+import { FsmStore } from '../src/host/store.ts'
 
 const fetchMock = vi.fn()
 
@@ -71,6 +84,59 @@ async function flush(): Promise<void> {
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
   })
+}
+
+interface RealServer {
+  statePath: string
+  cleanup: () => void
+}
+
+/**
+ * Wire the global fetch to the REAL route handlers over a REAL FsmStore on a
+ * scratch file (判据 2 端到端: 合成视图不是 mock 出来的，是服务端答出来的).
+ * An unexpected endpoint throws loudly.
+ */
+function serveReal(): RealServer {
+  const dir = mkdtempSync(join(tmpdir(), 'fsm-tri-e2e-'))
+  const statePath = join(dir, 'task-fsm-state.json')
+  const store = new FsmStore(statePath)
+  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true })
+  fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
+    const u = String(url)
+    const path = u.split('?')[0] ?? u
+    const route = routes.find((r) => r.path === path)
+    if (route === undefined) throw new Error(`unexpected fetch ${u}`)
+    const body = typeof init?.body === 'string' ? Buffer.from(init.body, 'utf8') : undefined
+    const req = Object.assign(body === undefined ? Readable.from([]) : Readable.from([body]), {
+      method: init?.method ?? 'GET',
+      url: u,
+      headers: {
+        host: '127.0.0.1:3080',
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      socket: { remoteAddress: '127.0.0.1' },
+    }) as unknown as IncomingMessage
+    let status = 0
+    let payload = ''
+    const res = {
+      status: 0,
+      body: '',
+      writeHead(code: number) {
+        status = code
+        this.status = code
+      },
+      end(text?: string | Buffer) {
+        if (text !== undefined) payload = text.toString()
+      },
+    }
+    await route.handler(req, res as unknown as ServerResponse)
+    const parsed = payload === '' ? {} : JSON.parse(payload)
+    return { ok: status >= 200 && status < 300, status, json: async () => parsed } as Response
+  })
+  return {
+    statePath,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  }
 }
 
 function urls(): string[] {
@@ -149,12 +215,46 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     expect(glyph().getAttribute('title')).not.toContain('点此唤醒') // awake row: nothing to wake
   })
 
-  it('quiet absence: no record → the button renders nothing', async () => {
+  it('server found:false (record 腿/防御分支) → the button renders nothing', async () => {
+    // 行腿在 A案后恒 200 合成；found:false 只剩 record=1 腿与防御分支——组件对
+    // 显式 found:false 仍安静退场（不猜、不造视图）。
     fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ok: false, found: false }) } as Response)
     const { container } = render(<FsmTriStateButton sessionId="session-x" />)
     await flush()
     expect(container.innerHTML).toBe('')
     expect(screen.queryByRole('button')).toBeNull()
+  })
+
+  it('判据 2: 无 FSM 记录的会话行 → FsmTriStateButton 非 null（真服务端合成视图端到端）', async () => {
+    const server = serveReal() // 空账: 零记录 → 服务端合成 full-shape 视图
+    try {
+      const NORECORD = 'session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+      const { container } = render(<FsmTriStateButton sessionId={NORECORD} />)
+      await flush()
+      // 通道③「静息行尾恒有且仅有一个常驻三态档位按钮」: 按钮在场。
+      const button = screen.getByRole('button', { name: /^冻结三态控制/ })
+      expect(button).not.toBeNull()
+      expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
+      expect(button.textContent).toContain('⚙️') // 未置档 = 自动托管缺省
+      expect(button.getAttribute('aria-label')).toContain('自动托管')
+
+      // 写面端到端: 人解（active 行只写位）→ 真 POST → 会话键单源落盘。
+      const items = await openMenu()
+      await act(async () => {
+        fireEvent.click(items[0] as HTMLElement) // 人解
+      })
+      await flush()
+      const onDisk = JSON.parse(readFileSync(server.statePath, 'utf8')) as {
+        sessionControls?: Record<string, { freezeControl?: string }>
+        tasks?: Record<string, unknown>
+      }
+      expect(onDisk.sessionControls?.[NORECORD]?.freezeControl).toBe('human-thaw')
+      // ⛔ 反伪记录: 合成回路只写会话册，绝不造 FSM 记录。
+      expect(onDisk.tasks?.[NORECORD]).toBeUndefined()
+      expect(screen.queryByRole('menu')).toBeNull() // 成功关菜单
+    } finally {
+      server.cleanup()
+    }
   })
 
   it('关态 freezeEnabled:false hides the whole button (关态三面同关, 机检③)', async () => {

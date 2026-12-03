@@ -41,6 +41,22 @@ export interface ControlAuditEntry {
 }
 
 /**
+ * 会话维度档位条目（freeze-gear-placement-1203 A案，裁定回执 2026-12-03：
+ * 「A · 档位记到会话身上」+ ②语义契约读、落点归④）: the ONE home of the §6.4
+ * control state after the cutover — keyed by session id (`session-<uuid>`),
+ * "每会话一个控制态"（freeze-reclaim-design-1127 §6.4）的字面落法。
+ * `freezeControl` 必填（条目存在 = 显式改过档；缺位会话 = 从未改过 = 自动托管）；
+ * `controlAudit` = 分期④ 审计留痕随迁（同值重写不追加语义不变）。
+ * 记录侧 `freezeControl`/`controlAudit` 自此为**迁移只读残值**：
+ * `migrateSessionScopedControls` 首读搬迁并清除记录侧 —— ⛔ 代码不再向记录侧
+ * 写档位（验收反例：档位改挂会话却留 FSM 旧字段双写 = 两本账）。
+ */
+export interface SessionControlEntry {
+  freezeControl: FreezeControl
+  controlAudit?: ControlAuditEntry[]
+}
+
+/**
  * Rebind pseudo-events (fsm-rebind-1126, 设计 §3.1 换绑原子事件): history-only
  * marks — NOT transition-table events. The six-state matrix stays
  * closed (⛔ 非 E22), and these never join `EVENTS` / `EVENT_LABELS`.
@@ -123,11 +139,16 @@ export interface TaskRecord {
   /** `[x] 待查收` 子注（E18/E19, §5）。 */
   pendingAck?: boolean
   /**
-   * 冻结控制态（§6.4 三态，裁定 #16）；缺省 = 自动托管。人面写入 =
-   * `POST /api/task-fsm/freeze-control`（结构字段，不写 history）。
+   * 冻结控制态（§6.4 三态，裁定 #16）；缺省 = 自动托管。
+   *
+   * ⚠️ 迁移只读残值（freeze-gear-placement-1203 A案 cutover）：活值已迁
+   * `file.sessionControls[session.id]`（会话维度单源），本字段仅保留 schema
+   * 位让**迁移前的老账**照常解析 —— `migrateSessionScopedControls` 首读把
+   * 会话绑定记录的值搬走并清除；⛔ 任何写面不再置位本字段（两本账反例）。
+   * 会话未绑定记录的残值不可迁（本地 0 案例）、迁后无读者，保留供回滚可读。
    */
   freezeControl?: FreezeControl
-  /** 档位变更审计（分期④ 审计留痕）：who/when/from→to，逐次追加（同值不记）。 */
+  /** 档位变更审计（分期④ 审计留痕）：随 `freezeControl` 同批迁 `sessionControls` 条目（同值不记语义不变）；记录侧同为迁移只读残值。 */
   controlAudit?: ControlAuditEntry[]
   session?: SessionNode
   attempts: { redisp: number; autofix: number }
@@ -147,6 +168,13 @@ export interface FsmFile {
   version: 1
   scopes: Record<string, ScopeDecl>
   tasks: Record<string, TaskRecord>
+  /**
+   * 会话维度档位单源（freeze-gear-placement-1203 A案）: session id
+   * (`session-<uuid>`) → §6.4 control state。缺位 = 该会话从未改过档 =
+   * 自动托管（与记录侧缺省语义同读法）。解析层 `.default({})` 补空表，
+   * 手写字面量可省（消费侧 `?? {}`）。
+   */
+  sessionControls?: Record<string, SessionControlEntry>
 }
 
 const StateSchema = z.union(STATES.map((s) => z.const(s)) as [ReturnType<typeof z.const>, ...ReturnType<typeof z.const>[]])
@@ -182,6 +210,16 @@ const ControlAuditSchema = z.object({
   when: z.string(),
   from: z.union([z.const('auto'), z.const('human-freeze'), z.const('human-thaw')]),
   to: z.union([z.const('auto'), z.const('human-freeze'), z.const('human-thaw')]),
+})
+
+/**
+ * 会话维度档位条目 schema（A案单源）：在位坏形（freezeControl 三值域外）
+ * fail-closed 拒整账 —— 与记录侧字段同纪律；`controlAudit` 缺位补 `[]`
+ * （老账解析同款 `.default([])`）。
+ */
+const SessionControlEntrySchema = z.object({
+  freezeControl: z.union([z.const('auto'), z.const('human-freeze'), z.const('human-thaw')]),
+  controlAudit: z.array(ControlAuditSchema).default([]),
 })
 
 const SessionSchema = z.object({
@@ -229,6 +267,8 @@ export interface FsmFileShape {
   version: 1
   scopes: Record<string, ScopeDecl>
   tasks: Record<string, TaskRecord>
+  /** A案会话维度档位（缺位解析补 `{}；手写字面量可省）。 */
+  sessionControls?: Record<string, SessionControlEntry>
 }
 
 /** Schema-level parse (structure + enum domains). Throws on violation. */
@@ -236,6 +276,7 @@ export const FsmFileSchema: z<FsmFileShape> = z.object({
   version: z.const(1),
   scopes: z.dict(ScopeSchema, z.string()).default({}),
   tasks: z.dict(RecordSchema, z.string()).default({}),
+  sessionControls: z.dict(SessionControlEntrySchema, z.string()).default({}),
 }) as z<FsmFileShape>
 
 /**
@@ -288,8 +329,58 @@ export function parseFsmFile(raw: unknown): FsmFile {
 
 /**
  * An empty file document (store creation default).
- * @returns `{ version: 1, scopes: {}, tasks: {} }`.
+ * @returns `{ version: 1, scopes: {}, tasks: {}, sessionControls: {} }`.
  */
 export function emptyFsmFile(): FsmFile {
-  return { version: 1, scopes: {}, tasks: {} }
+  return { version: 1, scopes: {}, tasks: {}, sessionControls: {} }
+}
+
+/**
+ * Cutover migration（freeze-gear-placement-1203 A案，裁定 2026-12-03）:
+ * move every **session-bound** record-level `freezeControl` / `controlAudit`
+ * into `sessionControls[session.id]` and CLEAR the record side —— 单源落定：
+ * 记录侧字段必须「不再存在」而不只是「不再被读」（验收反例：改挂会话却留
+ * FSM 旧字段双写 = 两本账）。
+ *
+ * 规则（幂等；`changed: false` = 干净文档零写）：
+ *  · 会话绑定记录 → 播种 `sessionControls[sid]`（**已存在条目胜** —— 会话侧
+ *    单源，冲突值按裁定丢弃不回写），随后删除记录侧两字段；
+ *  · 会话**未**绑定记录 → 原样保留（本地 0 案例；迁后无读者，保留供回滚可读，
+ *    不播种也不清除）；
+ *  · 无值可迁的记录零触碰（`changed` 不置位 → 不触发落盘）。
+ *
+ * @param file - 已过 `parseFsmFile` 的文档（原地变换）。
+ * @returns whether anything changed（store.load 据此决定是否落盘）。
+ */
+export function migrateSessionScopedControls(file: FsmFile): { changed: boolean } {
+  let changed = false
+  for (const record of Object.values(file.tasks)) {
+    const hadControl = record.freezeControl !== undefined
+    const hadAudit = record.controlAudit !== undefined && record.controlAudit.length > 0
+    if (!hadControl && !hadAudit) continue
+    const sid = record.session?.id ?? ''
+    if (sid === '' || sid === 'session-') continue // session-less residue: keep, never migrate
+    const controls = file.sessionControls ?? (file.sessionControls = {})
+    if (controls[sid] === undefined) {
+      const entry: SessionControlEntry = { freezeControl: record.freezeControl ?? 'auto' }
+      if (hadAudit) entry.controlAudit = record.controlAudit
+      controls[sid] = entry
+    }
+    if (hadControl) delete record.freezeControl
+    if (hadAudit) delete record.controlAudit
+    changed = true
+  }
+  return { changed }
+}
+
+/**
+ * 会话维度档位读口（A案单源）—— routes 读面 / mem-floor-watcher 门控 /
+ * 归档推导共用同一入口，杜绝第二处直读记录侧字段。
+ * @param file - the loaded ledger.
+ * @param sessionId - `session-<uuid>`；缺位 / 空 / 半截前缀 = 无档位（undefined = 自动托管）。
+ * @returns the control state, or undefined when the session never set one.
+ */
+export function sessionControlOf(file: FsmFile, sessionId: string | undefined): FreezeControl | undefined {
+  if (sessionId === undefined || sessionId === '' || sessionId === 'session-') return undefined
+  return file.sessionControls?.[sessionId]?.freezeControl
 }

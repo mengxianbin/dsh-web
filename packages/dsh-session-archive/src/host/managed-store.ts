@@ -153,11 +153,16 @@ export type FreezeControl = 'human-thaw' | 'human-freeze' | 'auto'
 export type FreezeControlMap = ReadonlyMap<string, FreezeControl>
 
 /**
- * Read `$DSH_HOME/task-fsm-state.json` and map every session-bound record to
- * its freeze control — the derivation input for the archive default (§九②).
- * READ-ONLY: dsh-task-fsm owns that file (先例 = reconcile.ts `fsmStatePath` /
- * `readFsmDoneRows`); this plugin never writes it. A record without a
- * `freezeControl` field reads as `auto` (the FSM schema default).
+ * Read `$DSH_HOME/task-fsm-state.json` and map every session to its freeze
+ * control — the derivation input for the archive default (§九②). READ-ONLY:
+ * dsh-task-fsm owns that file (先例 = reconcile.ts `fsmStatePath` /
+ * `readFsmDoneRows`); this plugin never writes it. Two legs, **会话维度单源
+ * 覆盖记录维度**（freeze-gear-placement-1203 A案 cutover）:
+ *   · `file.sessionControls[session.id]` — 活值（迁移来的记录侧值 + 无记录会话
+ *     行上人改的档），按会话 id 键、最后写入者胜；
+ *   · record `session.id → freezeControl` — cutover 前的旧脸，未迁移的账照旧
+ *     推导（双态兼容，与落地知会给 session-ae71cbf5 的读法同式）。A record without a
+ *     `freezeControl` field reads as `auto` (the FSM schema default).
  *
  * Fail-safe / fail-closed split (可用性门 ④):
  *   · ENOENT → EMPTY map — the FSM plugin may simply be off; every session
@@ -176,7 +181,7 @@ export async function readFreezeControls(dshHome: string): Promise<FreezeControl
     return null
   }
   try {
-    const parsed = JSON.parse(raw) as { tasks?: unknown }
+    const parsed = JSON.parse(raw) as { tasks?: unknown; sessionControls?: unknown }
     const tasks = typeof parsed === 'object' && parsed !== null && typeof parsed.tasks === 'object' && parsed.tasks !== null
       ? parsed.tasks as Record<string, unknown>
       : null
@@ -191,6 +196,19 @@ export async function readFreezeControls(dshHome: string): Promise<FreezeControl
       if (id === '' || id === 'session-') continue // session-less record: no row to derive for
       const control = (record as { freezeControl?: unknown }).freezeControl
       map.set(canonicalSessionId(id), control === 'human-thaw' || control === 'human-freeze' ? control : 'auto')
+    }
+    // A案会话维度腿（freeze-gear-placement-1203）：`sessionControls` 逐条覆盖，
+    // 会话维度单源最后写者胜 —— cutover 后记录侧字段已被迁移清除（上面 record
+    // 腿读出的全是 `auto` 兜底），活值与「无记录会话行上人改的档」都只在这里；
+    // 坏形容器照旧 fail-closed（与 tasks 容器同纪律）。
+    const sessionControls = parsed.sessionControls
+    if (sessionControls !== undefined && sessionControls !== null) {
+      if (typeof sessionControls !== 'object' || Array.isArray(sessionControls)) return null
+      for (const [rawKey, entry] of Object.entries(sessionControls as Record<string, unknown>)) {
+        if (typeof entry !== 'object' || entry === null) return null
+        const control = (entry as { freezeControl?: unknown }).freezeControl
+        map.set(canonicalSessionId(rawKey), control === 'human-thaw' || control === 'human-freeze' ? control : 'auto')
+      }
     }
     return map
   } catch {
