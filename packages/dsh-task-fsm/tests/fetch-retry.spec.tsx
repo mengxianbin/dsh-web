@@ -245,10 +245,9 @@ describe('⑤ 订阅刷新带重试 (动作路径 refresh → 同一退避 → �
     routeHealthy()
     render(<FsmTriStateButton sessionId="session-menu" />)
     await advance(1)
-    // 单盒双热区 (2026-12-03 收窄): the corner caret hot-zone opens the menu —
-    // the glyph area of the same button wakes.
+    // 整钮下拉 (2026-12-03 第二轮收窄, 去倒三角): the box itself opens the menu.
     const box = screen.getByRole('button', { name: /冻结三态控制/ })
-    fireEvent.click(box.querySelector('[data-tri-caret]') as Element)
+    fireEvent.click(box)
     await advance(1)
     expect(screen.getAllByRole('menuitemradio')).toHaveLength(3)
   })

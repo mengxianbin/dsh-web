@@ -8,7 +8,8 @@
  * entries on this card; the 2026-11-29 行尾三态返工 (user four-point order,
  * 判据源 = session-fd4344b5 L3468 + 2026-11-29 重申) MOVED every human state
  * action to the row-end three-state control (FsmTriStateButton since
- * session-row-build-1202: glyph = wake, caret = 档位菜单; 动作即置态)
+ * session-row-build-1202, 整钮下拉 since 2026-12-03: click = 档位菜单, wake =
+ * 菜单「人解」/ 行首角标; 动作即置态)
  * — the card keeps only a pointer line to it, so one question has exactly
  * one control surface. The election itself hides the
  * resident input bar (chain overlay keeps it mounted, display:none) and

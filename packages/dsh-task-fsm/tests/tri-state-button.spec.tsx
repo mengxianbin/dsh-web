@@ -7,12 +7,15 @@
  * 行尾档位按钮 — ONE icon-slot box since 2026-12-03 (用户返工「只占一个图标位」)
  * — and the interaction keeps its two hot zones:
  *
- *  · 点字形 = 唤醒 (wake, 解冻永可用 §6.2): the SAME human-thaw chain the
- *    menu's 人解 item runs — freeze-control `human-thaw` FIRST (exemption live
- *    before the thaw), then wake with the record's own trigger; call order
- *    and semantics untouched (⛔ 冻结语义零改). An awake row: zero network.
- *  · 点角落箭头 (同盒 data-tri-caret 热区) = 打开档位菜单 (portaled 三态 menu;
- *    动作即置态 unchanged).
+ *  · 整钮 = 下拉 (2026-12-03 第二轮用户返工「去掉倒三角 + 更窄」): click
+ *    anywhere on the box toggles the portaled 三态 menu (动作即置态 unchanged);
+ *    the click stops propagation, so the row root's onOpen never fires under
+ *    the control (层次即交互). The caret ▾ / data-tri-caret hot-zone retires
+ *    with the split halves, and the box narrows to its glyph.
+ *  · 唤醒 (wake, 解冻永可用 §6.2) 走菜单「人解」— the SAME human-thaw chain:
+ *    freeze-control `human-thaw` FIRST (exemption live before the thaw), then
+ *    wake with the record's own trigger; call order and semantics untouched
+ *    (⛔ 冻结语义零改). 行首 ❄/🔒 角标 remains the one-tap wake face.
  *
  * Glyphs per §九④: ☀ 人解 / ⚙ 托管 / 🔒 人冻 — 托管 now wears ⚙ (the
  * 「托管不放图标」 quiet-absence rule is overturned on this seat). Failures
@@ -150,21 +153,14 @@ function bodyOf(url: string): Record<string, unknown> {
   return JSON.parse(String(call[1].body)) as Record<string, unknown>
 }
 
-/** The one icon-slot button (点字形区 = 唤醒). */
+/** The one icon-slot dropdown button (整钮热区, 2026-12-03 去倒三角). */
 function glyph(): HTMLElement {
   return screen.getByRole('button', { name: /^冻结三态控制/ })
 }
 
-/** The corner caret hot-zone inside the same button (点箭头 = 档位菜单). */
-function caret(): HTMLElement {
-  const span = document.querySelector('[data-tri-caret]')
-  expect(span).not.toBeNull()
-  return span as HTMLElement
-}
-
-/** Open the dropdown through the CARET half and return its menu items. */
+/** Open the dropdown by clicking the BUTTON itself and return its menu items. */
 async function openMenu(): Promise<HTMLElement[]> {
-  fireEvent.click(caret())
+  fireEvent.click(glyph())
   await flush()
   return screen.getAllByRole('menuitemradio')
 }
@@ -192,8 +188,8 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     expect(button.textContent).not.toContain('🔒')
     expect(button.getAttribute('aria-label')).toContain('自动托管')
     expect(button.textContent).not.toContain('自动托管') // aria-label carries the word, the face is an icon
-    // Glyph and corner caret share ONE icon-slot box (2026-12-03 收窄).
-    expect(caret().textContent).toContain('▾')
+    // ONE narrow icon-slot box; the corner caret ▾ is retired (2026-12-03).
+    expect(document.querySelector('[data-tri-caret]')).toBeNull()
     expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
   })
 
@@ -203,7 +199,7 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     await flush()
     expect(glyph().textContent).toContain('🔒')
     expect(glyph().getAttribute('title')).toContain('永久冻结')
-    expect(glyph().getAttribute('title')).toContain('点此唤醒') // wake hint rides the frozen state only
+    expect(glyph().getAttribute('title')).toContain('菜单选「人解」唤醒') // wake hint rides the frozen state only
     expect(glyph().closest('[data-fsm-tri]')?.getAttribute('data-fsm-tri')).toBe('human-freeze')
   })
 
@@ -212,7 +208,7 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
     expect(glyph().textContent).toContain('☀️')
-    expect(glyph().getAttribute('title')).not.toContain('点此唤醒') // awake row: nothing to wake
+    expect(glyph().getAttribute('title')).not.toContain('菜单选「人解」唤醒') // awake row: nothing to wake
   })
 
   it('server found:false (record 腿/防御分支) → the button renders nothing', async () => {
@@ -266,82 +262,48 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
   })
 })
 
-describe('双热区单盒交互 (§七: 点字形=唤醒, 点角落箭头=菜单 · 一个图标位)', () => {
-  it('the caret opens the 三态菜单; the glyph never opens it', async () => {
+describe('整钮下拉单盒交互 (2026-12-03 去倒三角: 点按钮=菜单 · 层次即交互)', () => {
+  it('clicking the box opens the 三态菜单; a second click closes it (整钮热区)', async () => {
     routeFetch({ control: 'auto' })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
     fireEvent.click(glyph())
     await flush()
+    expect(screen.getAllByRole('menuitemradio')).toHaveLength(3)
+    fireEvent.click(glyph())
+    await flush()
     expect(screen.queryByRole('menu')).toBeNull()
-    const items = await openMenu()
-    expect(items).toHaveLength(3)
   })
 
-  it('glyph on a deferred frozen auto row: freeze-control human-thaw FIRST (actor=row-glyph), then wake prereq-terminal; menu stays closed', async () => {
-    routeFetch({ control: 'auto', mode: 'frozen', state: 'deferred' })
-    render(<FsmTriStateButton sessionId="session-1" />)
+  it('the button click never reaches the row root (层次即交互: 档位钮不顺带打开会话行)', async () => {
+    routeFetch({ control: 'auto' })
+    const onOpen = vi.fn()
+    render(
+      <div onClick={onOpen}>
+        <FsmTriStateButton sessionId="session-1" />
+      </div>,
+    )
     await flush()
     fireEvent.click(glyph())
     await flush()
-    const seen = urls()
-    const bit = seen.indexOf('/api/task-fsm/freeze-control')
-    const wake = seen.indexOf('/api/task-fsm/wake')
-    expect(bit).toBeGreaterThan(-1)
-    expect(wake).toBeGreaterThan(bit) // exemption live BEFORE the thaw
-    expect(bodyOf('/api/task-fsm/freeze-control')).toEqual({
-      taskRef: 'content/tech/ai/dsh/tasks.md#demo',
-      control: 'human-thaw',
-      actor: 'row-glyph', // 分期④ 审计留痕: who = the calling face
-    })
-    expect(bodyOf('/api/task-fsm/wake')).toEqual({
-      taskRef: 'content/tech/ai/dsh/tasks.md#demo',
-      trigger: 'prereq-terminal',
-    })
-    expect(screen.queryByRole('menu')).toBeNull()
-    // Success refreshes the row view in place (mount read + action refresh).
-    expect(seen.filter((u) => u.startsWith('/api/task-fsm/session?id='))).toHaveLength(2)
+    expect(onOpen).not.toHaveBeenCalled()
+    expect(screen.queryByRole('menu')).not.toBeNull() // the menu still opened
   })
 
-  it('glyph on a frozen human-thaw row: wake only (exemption already live — no redundant bit write)', async () => {
-    routeFetch({ control: 'human-thaw', mode: 'frozen', state: 'active' })
-    render(<FsmTriStateButton sessionId="session-1" />)
-    await flush()
-    fireEvent.click(glyph())
-    await flush()
-    expect(bodyOf('/api/task-fsm/wake')).toMatchObject({ trigger: 'quota-free' })
-    expect(urls()).not.toContain('/api/task-fsm/freeze-control')
-    expect(urls()).not.toContain('/api/task-fsm/transition')
-  })
-
-  it('glyph on a frozen human-freeze row: bit human-thaw first, then wake (解冻永可用 covers 人冻 too)', async () => {
-    routeFetch({ control: 'human-freeze', mode: 'frozen', state: 'deferred' })
-    render(<FsmTriStateButton sessionId="session-1" />)
-    await flush()
-    fireEvent.click(glyph())
-    await flush()
-    const seen = urls()
-    const bit = seen.indexOf('/api/task-fsm/freeze-control')
-    const wake = seen.indexOf('/api/task-fsm/wake')
-    expect(bit).toBeGreaterThan(-1)
-    expect(wake).toBeGreaterThan(bit)
-    expect(bodyOf('/api/task-fsm/freeze-control')).toMatchObject({ control: 'human-thaw', actor: 'row-glyph' })
-    expect(urls()).not.toContain('/api/task-fsm/transition') // wake never chains E7
-  })
-
-  it('glyph on an awake row: zero network — nothing to wake, no silent gear flip', async () => {
+  it('opening the menu costs zero network — no silent state flip (awake row)', async () => {
     routeFetch({ control: 'auto' })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
-    const before = urls().length
+    const before = urls().length // the mount GET already landed
     fireEvent.click(glyph())
     await flush()
+    expect(screen.queryByRole('menu')).not.toBeNull()
     expect(urls()).toHaveLength(before)
     expect(urls()).not.toContain('/api/task-fsm/freeze-control')
     expect(urls()).not.toContain('/api/task-fsm/wake')
   })
 
-  it('a refused glyph wake surfaces LOUD in the opened menu (失败必须响亮)', async () => {
+  it('a refused wake surfaces LOUD in the opened menu (失败必须响亮)', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     fetchMock.mockImplementation(async (url: unknown) => {
       const u = String(url)
@@ -354,8 +316,10 @@ describe('双热区单盒交互 (§七: 点字形=唤醒, 点角落箭头=菜单
     })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
-    fireEvent.click(glyph())
-    await flush()
+    const items = await openMenu()
+    await act(async () => {
+      fireEvent.click(items[0] as HTMLElement) // 人解 — the wake chain runs here now
+    })
     const alert = screen.getByRole('alert')
     expect(alert.textContent).toContain('操作失败')
     expect(alert.textContent).toContain('not frozen')

@@ -34,7 +34,7 @@ export const zh = {
   'fsm.tri.hint': '本卡只读 · 切态请用会话行右侧的三态下拉',
   // 分体交互 (session-row-build-1202 §七): 点字形=唤醒、点箭头=菜单。
   'fsm.tri.menuLabel': '档位菜单',
-  'fsm.tri.wake': '点此唤醒',
+  'fsm.tri.wake': '菜单选「人解」唤醒',
   'fsm.frozen.fail': '操作失败',
 } as const
 
@@ -60,9 +60,9 @@ export const en = {
   'fsm.tri.humanFreezeDesc': 'Frozen permanently; no auto-thaw until a human switches it',
   'fsm.tri.humanThawDesc': 'Thawed and exempt from freezing until a human switches it',
   'fsm.tri.hint': 'Read-only card · switch state from the row-end three-state dropdown',
-  // 分体交互 (session-row-build-1202 §七): glyph = wake, caret = menu.
+  // 整钮下拉 (2026-12-03 第二轮返工, §七 分体热区退役): click = menu; wake lives in the menu's Human-thaw item.
   'fsm.tri.menuLabel': 'Gear menu',
-  'fsm.tri.wake': 'Click to wake',
+  'fsm.tri.wake': 'Pick Human-thaw in the menu to wake',
   'fsm.frozen.fail': 'Action failed',
 } as const
 
