@@ -64,16 +64,19 @@ Body (JSON, at most 1 MiB):
 | `title` | string | no | Session title, applied via the rename command |
 | `mode` | string | no | Agent preset id passed to session create |
 | `permission` | string | no | One of `read-only`, `workspace-write`, `danger-full-access`; pinned with `/permission` before the prompt |
-| `taskRef` | string | no | Opaque caller-chosen task reference (recommended shape `<board path>#<item anchor>`); gates re-dispatch — the live-session check reads FSM state plus the quick ledger's live-binding regression gate, and writes no ledger row |
+| `taskRef` | string | no | Opaque caller-chosen task reference (recommended shape `<board path>#<item anchor>`); gates re-dispatch — the live-session check reads FSM state plus the quick ledger's live-binding regression gate, and writes no ledger row. A `bot-worker` dispatch must carry it (worker bottom line, no-ticket-scan-1203②): missing = `400 TICKET_REQUIRED`, and an anchored ref whose board row does not exist = `400 BOARD_ROW_BLOCKED` (fail-closed, refused before any session work) |
 | `sessionClass` | string | no | `human`, `bot-boss`, or `bot-worker` (default `human` when absent; legacy `bot` accepted as `bot-worker`): the Session's attention class — `human` and `bot-boss` take the default pin (human-dispatched work, bot duty sessions), `bot-worker` stays unpinned (bot-dispatched task work) |
 
-Responses: `200 { ok, sessionId }`, `400` invalid body or rejected Host
-command, `403` non-loopback, `404` unknown workspace, `405` wrong method,
+Responses: `200 { ok, sessionId }`, `400` invalid body, rejected Host
+command, or a refused worker ticket (`TICKET_REQUIRED` / `BOARD_ROW_BLOCKED`),
+`403` non-loopback, `404` unknown workspace, `405` wrong method,
 `409 { ok, taskRef, sessionId }` when the taskRef still has a live session
 (dead bindings — archived or removed sessions — do not gate). The
 gate-to-dispatch section runs one request at a time per taskRef in-process, so
 of two concurrent dispatches of one taskRef exactly one answers `200` and the
-other answers `409`. Dispatch without `taskRef` behaves exactly as before. The
+other answers `409`. For `human` and `bot-boss` classes a dispatch without
+`taskRef` behaves exactly as before; a `bot-worker` dispatch without one is
+refused `400`. The
 quick-ledger writer is gone (bindings-writer-drop-1203): a dispatch appends no
 ledger row, the response carries neither `bindingRecorded` nor `bindingError`,
 and the failed-binding-write branch left with the writer — one `200` shape

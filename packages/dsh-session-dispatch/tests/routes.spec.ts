@@ -1,5 +1,8 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { DispatchFsmSeam } from '../src/host/fsm-seam.ts'
 import {
@@ -1031,7 +1034,9 @@ describe('dispatch sessionClass (attention ledger)', () => {
       },
     })
     const handler = makeDispatchRoutes(services)[0].handler!
-    const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: 'do it', sessionClass: 'bot' }))
+    // 载体带 taskRef：worker 有单底线（no-ticket-scan-1203②）拦无单派发——本测试
+    // 的主体是 legacy `bot` 折叠面，补单保原意（happyServices 无 path → 板行核跳过）。
+    const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: 'do it', sessionClass: 'bot', taskRef: 'board.md#x' }))
     expect(captured.status).toBe(200)
     expect(order).toEqual(['create', 'declare:bot-worker', 'prompt'])
   })
@@ -1079,5 +1084,122 @@ describe('dispatch sessionClass (attention ledger)', () => {
     const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: 'do it' }))
     expect(captured.status).toBe(200)
     expect(captured.body).toEqual({ ok: true, sessionId: 'session-abc' })
+  })
+})
+
+describe('worker 有单底线 (no-ticket-scan-1203 ②)', () => {
+  const BOARD = 'content/tech/ai/dsh/tasks.md'
+  const HIT = `${BOARD}#worker-row-hit`
+  let root = ''
+
+  const pathfulWorkspaces = (): DispatchServices['workspaces'] => ({
+    get: (id: string) => (id === 'ws-1' ? { id: 'ws-1', path: root } : undefined),
+  })
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), 'dispatch-board-gate-'))
+    mkdirSync(join(root, 'content/tech/ai/dsh'), { recursive: true })
+    writeFileSync(
+      join(root, BOARD),
+      [
+        '# 任务看板',
+        '',
+        `- [x] 已落地的行 \`${HIT}\` 收口于 2026-12-04`,
+        '- [ ] 无锚行（行内不含反引号引用）',
+        '```',
+        `- [ ] 围栏里的伪行 \`${BOARD}#worker-row-fenced\` 不算数`,
+        '```',
+        '- [ ] 行头无引用的行（引用只在续行）',
+        `  续行写着 \`${BOARD}#worker-row-continuation\``,
+        `- [ ] 首引用在前的行 \`${BOARD}#worker-row-first\`，自身引用 \`${BOARD}#worker-row-second\``,
+        '',
+      ].join('\n'),
+    )
+  })
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const dispatch = async (services: DispatchServices, payload: Record<string, unknown>): Promise<Captured> => {
+    const handler = makeDispatchRoutes(services)[0].handler!
+    return run(handler, fakeReq('POST', { workspaceId: 'ws-1', ...payload }))
+  }
+
+  it('判据③夹具: bot-worker 不带 taskRef 派发被拒 (400 TICKET_REQUIRED, 零会话)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const create = vi.fn(async () => ({ sessionId: 'session-abc' }))
+    const services = happyServices({
+      workspaces: pathfulWorkspaces(),
+      sessions: {
+        create,
+        async rename() {},
+        async prompt() { return { accepted: true as const } },
+        async cancel() {},
+      },
+    })
+    const captured = await dispatch(services, { prompt: '开工', sessionClass: 'bot-worker' })
+    expect(captured.status).toBe(400)
+    expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('TICKET_REQUIRED') })
+    expect(create).not.toHaveBeenCalled() // 拒在建会话之前 —— 无单不得开工
+  })
+
+  it('legacy `bot` 无 taskRef 同样被拒 (parse 已折叠为 bot-worker)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot' })
+    expect(captured.status).toBe(400)
+    expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('TICKET_REQUIRED') })
+  })
+
+  it('bot-worker 带命中板行 → 200 放行', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: HIT })
+    expect(captured.status).toBe(200)
+    expect(captured.body).toEqual({ ok: true, sessionId: 'session-abc' })
+  })
+
+  it('bot-worker 引用的板行不存在 → 400 BOARD_ROW_BLOCKED', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#no-such-row` })
+    expect(captured.status).toBe(400)
+    expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED'), taskRef: `${BOARD}#no-such-row` })
+  })
+
+  it('bot-worker 板文件读不到 → 400 (fail-closed)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: 'content/nowhere/tasks.md#x' })
+    expect(captured.status).toBe(400)
+    expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED') })
+  })
+
+  it('围栏伪行与续行引用都不算板行 (与 task-block-parse 行首行同构)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    for (const taskRef of [`${BOARD}#worker-row-fenced`, `${BOARD}#worker-row-continuation`]) {
+      const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef })
+      expect(captured.status).toBe(400)
+      expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED'), taskRef })
+    }
+  })
+
+  it('行首条反引号引用才是该行的 task_ref (首引用在前, 自身引用不计)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#worker-row-second` })
+    expect(captured.status).toBe(400)
+    const first = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#worker-row-first` })
+    expect(first.status).toBe(200)
+  })
+
+  it('缺锚 / 路径逃逸 / 绝对路径一律拒 (worker 带 path 时)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const services = happyServices({ workspaces: pathfulWorkspaces() })
+    for (const taskRef of ['bare-slug-no-anchor', 'content/../../../etc/tasks.md#x', '/etc/tasks.md#x']) {
+      const captured = await dispatch(services, { prompt: '开工', sessionClass: 'bot-worker', taskRef })
+      expect(captured.status).toBe(400)
+      expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED') })
+    }
+  })
+
+  it('human / bot-boss 不受 worker 底线约束 (无 taskRef 照常 200)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    for (const sessionClass of ['human', 'bot-boss']) {
+      const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: 'hi', sessionClass })
+      expect(captured.status).toBe(200)
+    }
+  })
+
+  it('registry 不带 path → 板行核跳过放行 (可选面口径; 生产 Workspace.path 恒在)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices(), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#anything` })
+    expect(captured.status).toBe(200)
   })
 })

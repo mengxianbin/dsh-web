@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
+import { checkWorkerBoardRow } from './board-gate.ts'
 import { decideBossGate, type BossGateDecision, type DispatchBossGate } from './boss-gate.ts'
 import {
   fsmLiveGateOf,
@@ -133,7 +134,13 @@ export interface DispatchSessionApi {
 
 /** Neutral workspace lookup the dispatch route consumes. */
 export interface DispatchWorkspaceRegistry {
-  get(id: string): { readonly id: string } | undefined
+  /**
+   * `path` (workspace root) is optional on the surface so a bare `{ id }`
+   * registry still type-checks; the production registry returns the full
+   * Workspace, which always carries it. The worker board-row gate needs the
+   * root to read the board file (no-ticket-scan-1203 ②).
+   */
+  get(id: string): { readonly id: string; readonly path?: string } | undefined
 }
 
 /** Neutral agent lookup consumed by the optional permission pin. */
@@ -324,7 +331,8 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
         return
       }
       const { workspaceId, prompt, title, mode, permission, taskRef, sessionClass } = parsed.value
-      if (services.workspaces.get(workspaceId) === undefined) {
+      const workspace = services.workspaces.get(workspaceId)
+      if (workspace === undefined) {
         writeJson(res, 404, { ok: false, error: `workspace not found: ${workspaceId}` })
         return
       }
@@ -361,6 +369,35 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
           console.warn(`[dispatch-gate] degraded reason=${gate.reason} — allowing dispatch without a boss verdict (fail-open with trace)`)
         } else {
           console.log(`[dispatch-gate] allow reason=${gate.reason} class=${sessionClass ?? 'human'} taskRef=${taskRef ?? '-'}`)
+        }
+      }
+      // worker 有单底线 (no-ticket-scan-1203 ②, AGENTS #15 无单线 / worker SKILL
+      // 撞车核「板行行存在」查表面): bot-worker 派发必须带 taskRef; 带锚时板行
+      // 必须存在 —— fail-closed 拒派 400 响亮带因, 不静默放行 (反例 ③ 夹具 =
+      // 不带 taskRef 派发被拒)。挂点 = boss 闸之后 (428/wake 语义原样: 被拒派发
+      // 仍算「新工作到达」)、S1 封缝之前 (零副作用段, 此刻还没建会话/写 FSM)。
+      // human / bot-boss 豁免 (人派发与 boss 轮换不受 worker 底线约束); legacy
+      // `bot` 已在 parseDispatchBody 折叠为 bot-worker, 此处一并拦。
+      if ((sessionClass ?? 'human') === 'bot-worker') {
+        if (taskRef === undefined) {
+          console.warn('[dispatch-gate] worker ticket REFUSED status=400 (no taskRef) class=bot-worker')
+          writeJson(res, 400, {
+            ok: false,
+            error: 'TICKET_REQUIRED bot-worker 派发必须带 taskRef（worker 有单底线：无板行不得开工；no-ticket-scan-1203②）',
+          })
+          return
+        }
+        if (workspace.path === undefined) {
+          // 可选面口径 (与 bindings 未组成 = 跳过同向): 裸 { id } 注册表无从读板,
+          // 跳过板行核并响亮留痕; 生产 Workspace.path 恒在, 该分支只活在夹具里。
+          console.warn(`[dispatch-gate] worker board check SKIPPED (workspace registry exposes no path) taskRef=${taskRef}`)
+        } else {
+          const verdict = checkWorkerBoardRow(workspace.path, taskRef)
+          if (!verdict.ok) {
+            console.warn(`[dispatch-gate] worker board REFUSED status=400 taskRef=${taskRef} detail=${verdict.error}`)
+            writeJson(res, 400, { ok: false, error: `BOARD_ROW_BLOCKED ${verdict.error}`, taskRef })
+            return
+          }
         }
       }
       // S1 封缝 (fsm-seam-archive-build-1125 方案 A, 挂点 = allow 之后): E1 段的
