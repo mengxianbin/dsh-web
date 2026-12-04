@@ -218,12 +218,12 @@ afterEach(() => {
 })
 
 describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人冻)', () => {
-  it('auto: the glyph wears ⚙️ — 托管 no longer quiet-absent on this seat', async () => {
+  it('auto: the glyph wears the text-form gear — 托管 no longer quiet-absent on this seat', async () => {
     routeFetch({ control: 'auto' })
     const { container } = render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
     const button = glyph()
-    expect(button.textContent).toContain('⚙️')
+    expect(button.textContent).toBe('⚙') // 方案C: 文字形, 无 VS16
     expect(button.textContent).not.toContain('☀')
     expect(button.textContent).not.toContain('🔒')
     expect(button.getAttribute('aria-label')).toContain('自动托管')
@@ -233,11 +233,14 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
   })
 
-  it('human-freeze: glyph 🔒 with the 人冻 title', async () => {
+  it('human-freeze: SVG 细线锁 glyph (方案C V6) with the 人冻 title', async () => {
     routeFetch({ control: 'human-freeze', mode: 'frozen', state: 'deferred' })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
-    expect(glyph().textContent).toContain('🔒')
+    const svg = glyph().querySelector('svg')
+    expect(svg?.getAttribute('viewBox')).toBe('0 0 24 24') // V6: 锁 = 内联 SVG 细线, 非 emoji 字形
+    expect(svg?.getAttribute('stroke')).toBe('currentColor') // 单色走 currentColor — 同色同滤前提
+    expect(glyph().textContent).toBe('') // 零 emoji 文字回退
     expect(glyph().getAttribute('title')).toContain('永久冻结')
     expect(glyph().getAttribute('title')).toContain('菜单选「人解」唤醒') // wake hint rides the frozen state only
     expect(glyph().closest('[data-fsm-tri]')?.getAttribute('data-fsm-tri')).toBe('human-freeze')
@@ -287,6 +290,7 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
       // 服务端答出的真视图（记录腿 200）: 按钮在场, 控制态 = 会话侧缺省分档。
       const button = screen.getByRole('button', { name: /^冻结三态控制/ })
       expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
+      expect(button.textContent).toBe('☀') // 会话侧缺省分档 = 人解 → 方案C 文字形太阳
       expect(button.getAttribute('aria-label')).toContain('人解') // 会话侧缺省分档 = 人解档
 
       const items = await openMenu()
@@ -621,9 +625,9 @@ describe('新鲜度与关闭范围 (2026-11-30 实测返修)', () => {
     await flush()
 
     expect(screen.queryByRole('menu')).toBeNull()
-    // Button shows the fresh state (自动托管 / ⚙️), not the stale 人解.
+    // Button shows the fresh state (自动托管 / ⚙ 文字形), not the stale 人解.
     await screen.findByRole('button', { name: /^冻结三态控制/ })
-    expect(glyph().textContent).toContain('⚙️')
+    expect(glyph().textContent).toBe('⚙')
     expect(glyph().getAttribute('aria-label')).toContain('自动托管')
   })
 
@@ -660,8 +664,8 @@ describe('行级两件套 (3 处冻结展示 → 2 处; 验收⑤-2)', () => {
     const mark = screen.getByRole('img')
     expect(mark.textContent).toBe('❄️')
     expect(mark.getAttribute('title')).toContain('内存让路')
-    // 行尾常驻三态按钮 — the merged, single tri-state display.
-    expect(glyph().textContent).toContain('🔒')
+    // 行尾常驻三态按钮 — the merged, single tri-state display (V6 SVG 锁).
+    expect(glyph().querySelector('svg')?.getAttribute('viewBox')).toBe('0 0 24 24')
     expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
     // 双份注入退役: the retired lamp seat renders no second display.
     expect(container.querySelector('[data-fsm-tri-lamp]')).toBeNull()
@@ -687,7 +691,7 @@ describe('读面换源 (freezeControl / frozen / freezeEnabled 读会话侧 summ
     await act(async () => {
       store.set('session-1', { freezeControl: 'human-freeze', frozen: { mode: 'frozen', reason: '内存让路' }, freezeEnabled: true })
     })
-    expect(glyph().textContent).toContain('🔒')
+    expect(glyph().querySelector('svg')?.getAttribute('viewBox')).toBe('0 0 24 24') // 方案C V6: 人冻 = SVG 锁
     expect(urls()).toHaveLength(before) // a catalog push costs zero requests
   })
 
@@ -753,7 +757,7 @@ describe('读面换源 (freezeControl / frozen / freezeEnabled 读会话侧 summ
     await flush()
     expect(fetchMock).toHaveBeenCalled() // the fallback still fetches the record leg
     expect(screen.getByRole('img').textContent).toBe('❄️')
-    expect(glyph().textContent).toContain('🔒')
+    expect(glyph().querySelector('svg')?.getAttribute('viewBox')).toBe('0 0 24 24') // 方案C V6: 人冻 = SVG 锁
   })
 })
 

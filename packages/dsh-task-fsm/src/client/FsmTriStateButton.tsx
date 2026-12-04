@@ -60,12 +60,35 @@ function descOf(control: Control): string {
   return t('fsm.tri.autoDesc')
 }
 
-function iconOf(control: Control): string {
-  // 去 VS16 文字形太阳 (tri-sun-dim-1203, 2026-12-04 回执 sun-dim-confirm:
-  // 「A 的亮度 + C 的 新太阳图标」) — C 案字面; ⚙️🔒 零碰.
+/** 人冻 SVG 细线锁 (方案C V6, 2026-12-04 拍板): stroke 2.6 对齐文字形笔画粗细,
+ * 单色走 currentColor — 锁无可靠文字形 (V1 VS15 / V2 字体前置本机均回退彩色
+ * emoji, V3 灰度丢色相), 故手绘矢量, 零字体回退风险. */
+function LockGlyph(): ReactNode {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="12"
+      height="12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="4.5" y="10.5" width="15" height="10" rx="2" />
+      <path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7" />
+    </svg>
+  )
+}
+
+function iconOf(control: Control): ReactNode {
+  // 方案C 三态单色字形 (2026-12-04 拍板 C + V6, 承接 tri-sun-dim-1203 的 A 亮度):
+  // 人解/托管用去 VS16 的文字形 (避彩色 emoji 回退), 人冻锁 = SVG 细线 (V6).
+  // 同色同滤由 .triStateIcon 统一施加 (fsm.module.css), 盒宽固定槽与字形步进解耦.
   if (control === 'human-thaw') return '☀'
-  if (control === 'human-freeze') return '🔒'
-  return '⚙️'
+  if (control === 'human-freeze') return <LockGlyph />
+  return '⚙'
 }
 
 /** Menu width used for viewport clamping (matches .triMenu min-width). */
