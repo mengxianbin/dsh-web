@@ -5,10 +5,14 @@ English | [中文](README.zh.md)
 Pure-REST session dispatch for DSH Web: `POST /api/session-dispatch` creates a
 Session pinned to a named Workspace through the Host's own session service and
 queues its first prompt, answering `{ ok: true, sessionId }`. A dispatch may
-carry an opaque `taskRef` to record a durable task-to-session binding in the
-quick ledger (`$DSH_HOME/dispatch-bindings.json`); while that taskRef still
-has a live session the same dispatch is refused with `409`, and
-`GET /api/session-dispatch/bindings` serves the ledger with live aliveness.
+carry an opaque `taskRef` for collision gating: while that taskRef still
+has a live session the same dispatch is refused with `409`. The quick ledger
+(`$DSH_HOME/dispatch-bindings.json`) has lost its writer
+(bindings-writer-drop-1203): a dispatch appends nothing, so the file no
+longer grows with dispatches. The ledger keeps only its read faces — the
+re-dispatch regression gate reads live bindings, and
+`GET /api/session-dispatch/bindings` serves the append-only history with live
+aliveness.
 `POST /api/session-send` delivers one prompt onto an existing Session
 (queue by default; an optional `mode` field steers into the running turn's
 next step boundary).
@@ -60,20 +64,24 @@ Body (JSON, at most 1 MiB):
 | `title` | string | no | Session title, applied via the rename command |
 | `mode` | string | no | Agent preset id passed to session create |
 | `permission` | string | no | One of `read-only`, `workspace-write`, `danger-full-access`; pinned with `/permission` before the prompt |
-| `taskRef` | string | no | Opaque caller-chosen task reference (recommended shape `<board path>#<item anchor>`); records a binding and gates re-dispatch |
+| `taskRef` | string | no | Opaque caller-chosen task reference (recommended shape `<board path>#<item anchor>`); gates re-dispatch — the live-session check reads FSM state plus the quick ledger's live-binding regression gate, and writes no ledger row. A `bot-worker` dispatch must carry it (worker bottom line, no-ticket-scan-1203②): missing = `400 TICKET_REQUIRED`, and an anchored ref whose board row does not exist = `400 BOARD_ROW_BLOCKED` (fail-closed, refused before any session work) |
 | `sessionClass` | string | no | `human`, `bot-boss`, or `bot-worker` (default `human` when absent; legacy `bot` accepted as `bot-worker`): the Session's attention class — `human` and `bot-boss` take the default pin (human-dispatched work, bot duty sessions), `bot-worker` stays unpinned (bot-dispatched task work) |
 
-Responses: `200 { ok, sessionId }`, `400` invalid body or rejected Host
-command, `403` non-loopback, `404` unknown workspace, `405` wrong method,
+Responses: `200 { ok, sessionId }`, `400` invalid body, rejected Host
+command, or a refused worker ticket (`TICKET_REQUIRED` / `BOARD_ROW_BLOCKED`),
+`403` non-loopback, `404` unknown workspace, `405` wrong method,
 `409 { ok, taskRef, sessionId }` when the taskRef still has a live session
 (dead bindings — archived or removed sessions — do not gate). The
-gate-to-append section runs one request at a time per taskRef in-process, so
+gate-to-dispatch section runs one request at a time per taskRef in-process, so
 of two concurrent dispatches of one taskRef exactly one answers `200` and the
-other answers `409`; racing ledger appends queue behind each other without
-dropping a row. Dispatch without `taskRef` behaves exactly as before. A
-failed binding write answers `200` with `bindingRecorded: false`: the session
-is live, so the dispatch itself did not fail. A failed attention-ledger write
-answers `200` with `attentionRecorded: false` for the same reason.
+other answers `409`. For `human` and `bot-boss` classes a dispatch without
+`taskRef` behaves exactly as before; a `bot-worker` dispatch without one is
+refused `400`. The
+quick-ledger writer is gone (bindings-writer-drop-1203): a dispatch appends no
+ledger row, the response carries neither `bindingRecorded` nor `bindingError`,
+and the failed-binding-write branch left with the writer — one `200` shape
+only. A failed attention-ledger write answers `200` with
+`attentionRecorded: false` for the same session-is-live reason.
 
 #### Attention defaults
 
@@ -123,7 +131,12 @@ Session reads it inside the turn it is already running; an idle or stopped
 Session keeps the wake-turn path (the prompt opens a new turn). Each
 delivered `steer` is ACK-tracked from delivery to the model's first response
 that read it, emitted as one structured `[steer-ack]` line.
-Responses: `200 { ok, sessionId }`, `400` invalid body (including an unknown
+Responses: `200 { ok, sessionId }` — plus, when the target Session still has
+an unsettled ask card, `parked: "user-question"` and
+`hint: "已入队，待 ask 结清"`: the message sits in the durable inbox but the
+ask gate holds it until the card settles (session-send-park-visibility-1201;
+both fields absent otherwise, byte-identical to the pre-field body), `400`
+invalid body (including an unknown
 `mode`) or `session/*` Host rejection (missing, archived, or disposed
 session), `403` non-loopback, `405` wrong method. Pointer discipline for long
 bodies: commit the text to git first and send only the path plus a one-line

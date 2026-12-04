@@ -1,5 +1,5 @@
 # Bilingual-pair consistency record (docs/i18n.md): the git blob hash of each
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with git hash-object.
-2026-10-19-dispatch-quick-ledger.md: 64bd618c7d99b21c361a9d6302731b95e43a6d81
-2026-10-19-dispatch-quick-ledger.zh.md: 98372aa18554c72fd5eedcb4aa15824fffda2524
+2026-10-19-dispatch-quick-ledger.md: 717914fc0bed124b1bbe5184fcea347cee07917a
+2026-10-19-dispatch-quick-ledger.zh.md: 39a7b1a04bbbd0c46fbffbca6fb64805f484da58

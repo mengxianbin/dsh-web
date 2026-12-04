@@ -1,5 +1,8 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { DispatchFsmSeam } from '../src/host/fsm-seam.ts'
 import {
@@ -302,7 +305,7 @@ function fakeFsm(record?: { state: string; session?: { id: string } }): Dispatch
 }
 
 describe('dispatch route taskRef bindings', () => {
-  it('records a binding with taskRef, sessionId, workspaceId, title, and createdAt', async () => {
+  it('writes no quick-ledger row for a taskRef dispatch (writer removed: bindings-writer-drop-1203)', async () => {
     const bindings = fakeBindings()
     const services = happyServices({ bindings })
     const handler = makeDispatchRoutes(services)[0].handler!
@@ -314,13 +317,7 @@ describe('dispatch route taskRef bindings', () => {
     }))
     expect(captured.status).toBe(200)
     expect(captured.body).toEqual({ ok: true, sessionId: 'session-abc' })
-    expect(bindings.recorded).toHaveLength(1)
-    const binding = bindings.recorded[0]!
-    expect(binding.taskRef).toBe('content/tasks/todo-series.md#L144')
-    expect(binding.sessionId).toBe('session-abc')
-    expect(binding.workspaceId).toBe('ws-1')
-    expect(binding.title).toBe('Batch item')
-    expect(Number.isFinite(Date.parse(binding.createdAt))).toBe(true)
+    expect(bindings.recorded).toHaveLength(0)
   })
 
   it('operator gets 409 with the existing sessionId when the FSM record holds a live session', async () => {
@@ -395,7 +392,9 @@ describe('dispatch route taskRef bindings', () => {
     expect(captured.body).toEqual({ ok: true, sessionId: 'session-abc' })
   })
 
-  it('reports a binding write failure without failing the dispatch', async () => {
+  it('answers one single 200 shape with no bindingRecorded field (the failure branch left with the writer)', async () => {
+    // bindings-writer-drop-1203: the writer is never called, so a store whose
+    // record() would throw cannot produce a second response shape any more.
     const bindings = fakeBindings({
       async record() { throw new Error('disk full') },
     })
@@ -403,7 +402,8 @@ describe('dispatch route taskRef bindings', () => {
     const handler = makeDispatchRoutes(services)[0].handler!
     const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: 'x', taskRef: 'board.md#item-1' }))
     expect(captured.status).toBe(200)
-    expect(captured.body).toMatchObject({ ok: true, sessionId: 'session-abc', bindingRecorded: false })
+    expect(captured.body).toEqual({ ok: true, sessionId: 'session-abc' })
+    expect(bindings.recorded).toHaveLength(0)
   })
 
   it('双跑回归门：FSM 空洞（active ∧ session.id 空）∧ 快账活绑定 → 重派 409 拒、零建会话（20:48 事故反向门）', async () => {
@@ -560,14 +560,14 @@ describe('bindings route', () => {
 })
 
 /** Send-services double: captures every prompt request for queue-semantics assertions. */
-function fakeSendServices(): SessionSendServices & { requests: Record<string, unknown>[] } {
+function fakeSendServices(receipt: { accepted: true; parked?: 'user-question' } = { accepted: true }): SessionSendServices & { requests: Record<string, unknown>[] } {
   const requests: Record<string, unknown>[] = []
   return {
     requests,
     sessions: {
       async prompt(request) {
         requests.push(request as unknown as Record<string, unknown>)
-        return { accepted: true }
+        return receipt
       },
     },
   }
@@ -639,6 +639,31 @@ describe('session-send route', () => {
     expect(request.sessionId).toBe('session-1')
     expect(request.mode).toBe('queue')
     expect(request.content).toEqual([{ type: 'text', text: 'look at this' }])
+  })
+
+  it('positive park fixture: an unsettled-ask receipt rides through as parked plus the inline hint (session-send-park-visibility-1201)', async () => {
+    const captures = fakeSendServices({ accepted: true, parked: 'user-question' })
+    const handler = makeSessionSendRoute(captures).handler!
+    const captured = await run(handler, sendReq({ sessionId: 'session-1', prompt: 'notice' }))
+    expect(captured.status).toBe(200)
+    // 读数（贴收口）: {"ok":true,"sessionId":"session-1","parked":"user-question","hint":"已入队，待 ask 结清"}
+    console.log(`SESSION_SEND_PARK_BODY=${JSON.stringify(captured.body)}`)
+    expect(captured.body).toEqual({ ok: true, sessionId: 'session-1', parked: 'user-question', hint: '已入队，待 ask 结清' })
+    expect(JSON.stringify(captured.body)).toBe('{"ok":true,"sessionId":"session-1","parked":"user-question","hint":"已入队，待 ask 结清"}')
+    expect(captures.requests).toHaveLength(1)
+  })
+
+  it('negative park fixture: without a card the body is byte-identical to the pre-field shape (A/B)', async () => {
+    const captures = fakeSendServices()
+    const handler = makeSessionSendRoute(captures).handler!
+    const captured = await run(handler, sendReq({ sessionId: 'session-1', prompt: 'notice' }))
+    expect(captured.status).toBe(200)
+    // 读数（贴收口）: {"ok":true,"sessionId":"session-1"} — the exact bytes the
+    // pre-change route wrote; neither parked nor hint appears, not even undefined.
+    console.log(`SESSION_SEND_PLAIN_BODY=${JSON.stringify(captured.body)}`)
+    expect(captured.body).toEqual({ ok: true, sessionId: 'session-1' })
+    expect(JSON.stringify(captured.body)).toBe('{"ok":true,"sessionId":"session-1"}')
+    expect(captures.requests).toHaveLength(1)
   })
 
   it('rejects a non-UTF-8 body with E_CHARSET_INVALID plus guidance, without prompting (bad sample)', async () => {
@@ -1009,7 +1034,9 @@ describe('dispatch sessionClass (attention ledger)', () => {
       },
     })
     const handler = makeDispatchRoutes(services)[0].handler!
-    const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: 'do it', sessionClass: 'bot' }))
+    // 载体带 taskRef：worker 有单底线（no-ticket-scan-1203②）拦无单派发——本测试
+    // 的主体是 legacy `bot` 折叠面，补单保原意（happyServices 无 path → 板行核跳过）。
+    const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: 'do it', sessionClass: 'bot', taskRef: 'board.md#x' }))
     expect(captured.status).toBe(200)
     expect(order).toEqual(['create', 'declare:bot-worker', 'prompt'])
   })
@@ -1057,5 +1084,122 @@ describe('dispatch sessionClass (attention ledger)', () => {
     const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: 'do it' }))
     expect(captured.status).toBe(200)
     expect(captured.body).toEqual({ ok: true, sessionId: 'session-abc' })
+  })
+})
+
+describe('worker 有单底线 (no-ticket-scan-1203 ②)', () => {
+  const BOARD = 'content/tech/ai/dsh/tasks.md'
+  const HIT = `${BOARD}#worker-row-hit`
+  let root = ''
+
+  const pathfulWorkspaces = (): DispatchServices['workspaces'] => ({
+    get: (id: string) => (id === 'ws-1' ? { id: 'ws-1', path: root } : undefined),
+  })
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), 'dispatch-board-gate-'))
+    mkdirSync(join(root, 'content/tech/ai/dsh'), { recursive: true })
+    writeFileSync(
+      join(root, BOARD),
+      [
+        '# 任务看板',
+        '',
+        `- [x] 已落地的行 \`${HIT}\` 收口于 2026-12-04`,
+        '- [ ] 无锚行（行内不含反引号引用）',
+        '```',
+        `- [ ] 围栏里的伪行 \`${BOARD}#worker-row-fenced\` 不算数`,
+        '```',
+        '- [ ] 行头无引用的行（引用只在续行）',
+        `  续行写着 \`${BOARD}#worker-row-continuation\``,
+        `- [ ] 首引用在前的行 \`${BOARD}#worker-row-first\`，自身引用 \`${BOARD}#worker-row-second\``,
+        '',
+      ].join('\n'),
+    )
+  })
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const dispatch = async (services: DispatchServices, payload: Record<string, unknown>): Promise<Captured> => {
+    const handler = makeDispatchRoutes(services)[0].handler!
+    return run(handler, fakeReq('POST', { workspaceId: 'ws-1', ...payload }))
+  }
+
+  it('判据③夹具: bot-worker 不带 taskRef 派发被拒 (400 TICKET_REQUIRED, 零会话)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const create = vi.fn(async () => ({ sessionId: 'session-abc' }))
+    const services = happyServices({
+      workspaces: pathfulWorkspaces(),
+      sessions: {
+        create,
+        async rename() {},
+        async prompt() { return { accepted: true as const } },
+        async cancel() {},
+      },
+    })
+    const captured = await dispatch(services, { prompt: '开工', sessionClass: 'bot-worker' })
+    expect(captured.status).toBe(400)
+    expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('TICKET_REQUIRED') })
+    expect(create).not.toHaveBeenCalled() // 拒在建会话之前 —— 无单不得开工
+  })
+
+  it('legacy `bot` 无 taskRef 同样被拒 (parse 已折叠为 bot-worker)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot' })
+    expect(captured.status).toBe(400)
+    expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('TICKET_REQUIRED') })
+  })
+
+  it('bot-worker 带命中板行 → 200 放行', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: HIT })
+    expect(captured.status).toBe(200)
+    expect(captured.body).toEqual({ ok: true, sessionId: 'session-abc' })
+  })
+
+  it('bot-worker 引用的板行不存在 → 400 BOARD_ROW_BLOCKED', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#no-such-row` })
+    expect(captured.status).toBe(400)
+    expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED'), taskRef: `${BOARD}#no-such-row` })
+  })
+
+  it('bot-worker 板文件读不到 → 400 (fail-closed)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: 'content/nowhere/tasks.md#x' })
+    expect(captured.status).toBe(400)
+    expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED') })
+  })
+
+  it('围栏伪行与续行引用都不算板行 (与 task-block-parse 行首行同构)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    for (const taskRef of [`${BOARD}#worker-row-fenced`, `${BOARD}#worker-row-continuation`]) {
+      const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef })
+      expect(captured.status).toBe(400)
+      expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED'), taskRef })
+    }
+  })
+
+  it('行首条反引号引用才是该行的 task_ref (首引用在前, 自身引用不计)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#worker-row-second` })
+    expect(captured.status).toBe(400)
+    const first = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#worker-row-first` })
+    expect(first.status).toBe(200)
+  })
+
+  it('缺锚 / 路径逃逸 / 绝对路径一律拒 (worker 带 path 时)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const services = happyServices({ workspaces: pathfulWorkspaces() })
+    for (const taskRef of ['bare-slug-no-anchor', 'content/../../../etc/tasks.md#x', '/etc/tasks.md#x']) {
+      const captured = await dispatch(services, { prompt: '开工', sessionClass: 'bot-worker', taskRef })
+      expect(captured.status).toBe(400)
+      expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED') })
+    }
+  })
+
+  it('human / bot-boss 不受 worker 底线约束 (无 taskRef 照常 200)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    for (const sessionClass of ['human', 'bot-boss']) {
+      const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: 'hi', sessionClass })
+      expect(captured.status).toBe(200)
+    }
+  })
+
+  it('registry 不带 path → 板行核跳过放行 (可选面口径; 生产 Workspace.path 恒在)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices(), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#anything` })
+    expect(captured.status).toBe(200)
   })
 })

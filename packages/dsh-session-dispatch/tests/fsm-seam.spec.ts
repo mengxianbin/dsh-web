@@ -181,7 +181,9 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
     expect(record?.session?.mode).toBe('active')
     expect(record?.history.map((h) => h.event)).toEqual(['E1'])
     expect(counters.prompted).toBe(1)
-    expect(counters.bindings).toBe(1)
+    // 快账写者已摘（bindings-writer-drop-1203）：dispatch 不再 append binding，
+    // 派发本体（200 + prompt + E1）不受影响。
+    expect(counters.bindings).toBe(0)
   })
 
   it('synthetic anchors (no #) and bot-boss dispatches are exempt — zero FSM request', async () => {

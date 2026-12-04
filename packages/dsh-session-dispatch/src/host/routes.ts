@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
+import { checkWorkerBoardRow } from './board-gate.ts'
 import { decideBossGate, type BossGateDecision, type DispatchBossGate } from './boss-gate.ts'
 import {
   fsmLiveGateOf,
@@ -23,6 +24,15 @@ export const DISPATCH_API_PREFIX = '/api/session-dispatch'
 
 /** Top-level send endpoint: delivery to an existing Session (not under the dispatch prefix). */
 export const SESSION_SEND_API_PREFIX = '/api/session-send'
+
+/**
+ * Inline receipt line the send route adds when the target Session's unsettled
+ * ask card parks the message in the durable inbox (session-send-park-visibility-1201):
+ * the sender sees "queued but held" instead of a bare ok — the condition clears
+ * when the card settles and the parked message is claimed, so the field is a
+ * per-send reading, never a stored indicator.
+ */
+export const SESSION_SEND_PARK_HINT = '已入队，待 ask 结清'
 
 /** Top-level stop endpoint: cancel a Session's active turn (not under the dispatch prefix). */
 export const SESSION_STOP_API_PREFIX = '/api/session-stop'
@@ -90,7 +100,12 @@ export interface DispatchBindingView extends DispatchBinding {
 export interface DispatchBindingStore {
   /** The newest still-alive binding for a taskRef, or undefined (dead bindings do not gate). */
   findAlive(taskRef: string): Promise<DispatchBinding | undefined>
-  /** Durably append one binding (atomic temp-file + rename). */
+  /**
+   * Durably append one binding (atomic temp-file + rename). The dispatch route
+   * stopped calling it (bindings-writer-drop-1203): the store now only serves
+   * the read faces — findAlive for the re-dispatch gate, list for
+   * GET /bindings append-only history.
+   */
   record(binding: DispatchBinding): Promise<void>
   /** All bindings ever recorded, each annotated with live aliveness. */
   list(): Promise<DispatchBindingView[]>
@@ -106,7 +121,7 @@ export interface DispatchSessionApi {
   prompt(
     request: { requestId: string; sessionId: string; mode: 'queue' | 'steer'; content: readonly { type: 'text'; text: string }[] },
     signal: AbortSignal,
-  ): Promise<{ accepted: true }>
+  ): Promise<{ accepted: true; parked?: 'user-question' }>
   /**
    * Cancel the Session's active turn while keeping its pending inbox, so a
    * stopped Session can be woken again through POST /api/session-send.
@@ -119,7 +134,13 @@ export interface DispatchSessionApi {
 
 /** Neutral workspace lookup the dispatch route consumes. */
 export interface DispatchWorkspaceRegistry {
-  get(id: string): { readonly id: string } | undefined
+  /**
+   * `path` (workspace root) is optional on the surface so a bare `{ id }`
+   * registry still type-checks; the production registry returns the full
+   * Workspace, which always carries it. The worker board-row gate needs the
+   * root to read the board file (no-ticket-scan-1203 ②).
+   */
+  get(id: string): { readonly id: string; readonly path?: string } | undefined
 }
 
 /** Neutral agent lookup consumed by the optional permission pin. */
@@ -310,7 +331,8 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
         return
       }
       const { workspaceId, prompt, title, mode, permission, taskRef, sessionClass } = parsed.value
-      if (services.workspaces.get(workspaceId) === undefined) {
+      const workspace = services.workspaces.get(workspaceId)
+      if (workspace === undefined) {
         writeJson(res, 404, { ok: false, error: `workspace not found: ${workspaceId}` })
         return
       }
@@ -349,6 +371,35 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
           console.log(`[dispatch-gate] allow reason=${gate.reason} class=${sessionClass ?? 'human'} taskRef=${taskRef ?? '-'}`)
         }
       }
+      // worker 有单底线 (no-ticket-scan-1203 ②, AGENTS #15 无单线 / worker SKILL
+      // 撞车核「板行行存在」查表面): bot-worker 派发必须带 taskRef; 带锚时板行
+      // 必须存在 —— fail-closed 拒派 400 响亮带因, 不静默放行 (反例 ③ 夹具 =
+      // 不带 taskRef 派发被拒)。挂点 = boss 闸之后 (428/wake 语义原样: 被拒派发
+      // 仍算「新工作到达」)、S1 封缝之前 (零副作用段, 此刻还没建会话/写 FSM)。
+      // human / bot-boss 豁免 (人派发与 boss 轮换不受 worker 底线约束); legacy
+      // `bot` 已在 parseDispatchBody 折叠为 bot-worker, 此处一并拦。
+      if ((sessionClass ?? 'human') === 'bot-worker') {
+        if (taskRef === undefined) {
+          console.warn('[dispatch-gate] worker ticket REFUSED status=400 (no taskRef) class=bot-worker')
+          writeJson(res, 400, {
+            ok: false,
+            error: 'TICKET_REQUIRED bot-worker 派发必须带 taskRef（worker 有单底线：无板行不得开工；no-ticket-scan-1203②）',
+          })
+          return
+        }
+        if (workspace.path === undefined) {
+          // 可选面口径 (与 bindings 未组成 = 跳过同向): 裸 { id } 注册表无从读板,
+          // 跳过板行核并响亮留痕; 生产 Workspace.path 恒在, 该分支只活在夹具里。
+          console.warn(`[dispatch-gate] worker board check SKIPPED (workspace registry exposes no path) taskRef=${taskRef}`)
+        } else {
+          const verdict = checkWorkerBoardRow(workspace.path, taskRef)
+          if (!verdict.ok) {
+            console.warn(`[dispatch-gate] worker board REFUSED status=400 taskRef=${taskRef} detail=${verdict.error}`)
+            writeJson(res, 400, { ok: false, error: `BOARD_ROW_BLOCKED ${verdict.error}`, taskRef })
+            return
+          }
+        }
+      }
       // S1 封缝 (fsm-seam-archive-build-1125 方案 A, 挂点 = allow 之后): E1 段的
       // 零副作用前段 —— 豁免（taskRef 无 '#' 合成锚 / sessionClass=bot-boss）直接
       // 跳过不入 FSM；带锚派发先抽 scope 键 + G1 任务书 worktree 预案，缺 = 400
@@ -373,8 +424,9 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
         // 闸① 409 防双跑 (fsm-rebind-1126): 改读 FSM state —— 「活」= state 非终态 ∧
         // session.id 非空（与 E1 G2 同口径, 设计 §1P2）, 读面 = GET /state (fsm-seam 通路)。
         // 方向反转: 原快账 findAlive 读失败 = fail-open 放行 → 现 FSM 读失败 = 503 拒
-        // (可用性四问拍定 fail-closed); 无记录 / 非活 → 放行建会话。快账 bindings.record
-        // 仍只写历史（#bindings-retire-1126 先立后破, 本单零改）。409 响应体形状不变。
+        // (可用性四问拍定 fail-closed); 无记录 / 非活 → 放行建会话。快账写者已摘
+        // (bindings-writer-drop-1203: 本路由不再写快账, 写者归零、文件不再长; 快账只余
+        // 读口 findAlive 回归门与 GET /bindings append-only 历史读面)。409 响应体形状不变。
         if (seam !== undefined && taskRef !== undefined && fsmSeam !== undefined && origin !== undefined) {
           const verdict = fsmLiveGateOf(await fsmSeam.get(origin, 'state'), taskRef)
           if (verdict.kind === 'unreadable') {
@@ -562,29 +614,10 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
           writeJson(res, statusForError(error), { ok: false, error: errorDetail(error) })
           return
         }
-        if (taskRef !== undefined && services.bindings !== undefined) {
-          try {
-            await services.bindings.record({
-              taskRef,
-              sessionId,
-              workspaceId,
-              ...(title === undefined ? {} : { title }),
-              createdAt: new Date().toISOString(),
-            })
-          } catch (error) {
-            // The session is live and prompting; a ledger write failure is
-            // reported but does not turn a successful dispatch into a 5xx.
-            writeJson(res, 200, {
-              ok: true,
-              sessionId,
-              bindingRecorded: false,
-              bindingError: errorDetail(error),
-              ...(attentionError === undefined ? {} : { attentionRecorded: false, attentionError }),
-              ...(gate === undefined ? {} : { bossGate: { verdict: gate.verdict, reason: gate.reason, ...(haltCleared ? { haltCleared: true } : {}) } }),
-            }, { 'cache-control': 'no-store' })
-            return
-          }
-        }
+        // Quick-ledger writer removed (bindings-writer-drop-1203): the dispatch
+        // no longer appends to the ledger, so the `bindingRecorded` /
+        // `bindingError` fields and their failure branch leave with it — a
+        // dispatch answers one 200 shape whether or not a ledger exists.
         writeJson(res, 200, {
           ok: true,
           sessionId,
@@ -764,8 +797,9 @@ export function makeSessionSendRoute(services: SessionSendServices, options: Ses
       const { sessionId, prompt, mode } = parsed.value
       const requestId = `session-send-${randomUUID()}`
       const signal = new AbortController().signal
+      let accepted: { accepted: true; parked?: 'user-question' }
       try {
-        await services.sessions.prompt({
+        accepted = await services.sessions.prompt({
           requestId,
           sessionId,
           mode,
@@ -782,7 +816,16 @@ export function makeSessionSendRoute(services: SessionSendServices, options: Ses
           // ACK bookkeeping is observational: never fail the delivery over it.
         }
       }
-      writeJson(res, 200, { ok: true, sessionId }, { 'cache-control': 'no-store' })
+      // session-send-park-visibility-1201: pass the admission pre-check through
+      // — parked + the inline hint only when the ask card holds this message,
+      // absent otherwise so the historical body stays byte-identical.
+      writeJson(res, 200, {
+        ok: true,
+        sessionId,
+        ...(accepted.parked === undefined
+          ? {}
+          : { parked: accepted.parked, hint: SESSION_SEND_PARK_HINT }),
+      }, { 'cache-control': 'no-store' })
     },
   }
 }

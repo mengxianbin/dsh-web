@@ -61,7 +61,9 @@ function descOf(control: Control): string {
 }
 
 function iconOf(control: Control): string {
-  if (control === 'human-thaw') return '☀️'
+  // 去 VS16 文字形太阳 (tri-sun-dim-1203, 2026-12-04 回执 sun-dim-confirm:
+  // 「A 的亮度 + C 的 新太阳图标」) — C 案字面; ⚙️🔒 零碰.
+  if (control === 'human-thaw') return '☀'
   if (control === 'human-freeze') return '🔒'
   return '⚙️'
 }

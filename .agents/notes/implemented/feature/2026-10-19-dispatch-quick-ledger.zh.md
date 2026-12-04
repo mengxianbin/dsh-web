@@ -8,10 +8,10 @@ Status: implemented
 
 ## Decision
 
-- **`POST /api/session-dispatch` 接受可选 `taskRef`**（不透明字符串，推荐形如 `<板路径>#<条目锚>`，至多 2000 字符）。携带它的派发在首条提示词排队后把 `{ taskRef, sessionId, workspaceId, title?, createdAt }` 记入 `$DSH_HOME/dispatch-bindings.json`。不带 `taskRef` 的派发行为与此前完全一致（向后兼容）。
+- **`POST /api/session-dispatch` 接受可选 `taskRef`**（不透明字符串，推荐形如 `<板路径>#<条目锚>`，至多 2000 字符）。自 bindings-writer-drop-1203（2026-12-04）起，派发不再把 `{ taskRef, sessionId, workspaceId, title?, createdAt }` 记入 `$DSH_HOME/dispatch-bindings.json`：台账唯一写者已摘、文件不再增长，其读面（409 各门与 `GET /api/session-dispatch/bindings`）保持不变。不带 `taskRef` 的派发行为与此前完全一致（向后兼容）。
 - **409 拒重派门**：创建会话前，带 `taskRef` 的派发先查台账中该 taskRef 是否有仍活着的绑定；有则回答 `409 { ok, taskRef, sessionId }` 并点名既有会话。活性读 `$DSH_HOME/storages/workspace.json`（会话在某个工作区的 `sessionIds` 中且不在 `global.archivedSessionIds` 中即为活），因此归档会话即解除拦截，无需任何台账清理。
 - **`GET /api/session-dispatch/bindings`** 提供全量台账，每条附实时 `alive` 布尔值。死绑定保留不删：台账记录发生过什么，死绑定的含义由调用方裁决。
-- **台账处处 fail-open**：workspace store 读不通时放开 409 门而不是卡死派发；损坏的台账文件被隔离为 `<path>.corrupt-<epoch>`（留痕）并重建为空；绑定写入失败时回答 `200` 附 `bindingRecorded: false`，而不是把一次成功的派发变成错误。每次写入都走唯一临时文件 + fsync + rename，与 dsh-session-archive 的 ledger 同构。
+- **台账处处 fail-open**：workspace store 读不通时放开 409 门而不是卡死派发；损坏的台账文件被隔离为 `<path>.corrupt-<epoch>`（留痕）并重建为空；绑定写失败分支随写者一并退役（bindings-writer-drop-1203），派发只剩一种 `200` 形状、不再携带 `bindingRecorded`。存储层其余每次写入仍走唯一临时文件 + fsync + rename，与 dsh-session-archive 的 ledger 同构。
 - **台账是占用传感器，不是账本**。它落本地磁盘、绝不入仓；git 板唯一权威。这一边界句已逐字落在 m-note `dsh-session-dispatch` skill 的 2026-10-18 政策块旁。
 
 ## Alternatives considered
@@ -24,9 +24,9 @@ Status: implemented
 ## Consequences
 
 - 409 响应体兼作回收句柄：执意重派的调度方可读出既有 `sessionId`，先归档或接管再派。
-- 绑定只增不减（每个已派 taskRef 一行），每次记录全文件重写。在批量派发量级（几十到几百行）可忽略；若真无界增长，封顶或压实逻辑应落在 `FileBindingStore`。
+- 台账不再增长：自 bindings-writer-drop-1203 起没有任何派发再追加行，既有行作为 append-only 历史留在 `GET /api/session-dispatch/bindings` 之后。若将来再有人写它，封顶或压实逻辑应落在 `FileBindingStore`。
 - 活性计算把台账新鲜度系于 workspace store 的磁盘状态；Host 归档时更新该 store，传播延迟即一次读取。
 
 ## Testing
 
-`tests/routes.spec.ts` 覆盖路由契约（taskRef 校验、绑定记录形态、409 带既有 sessionId、死亡后重派、无 taskRef 向后兼容、门 fail-open 与写入失败）。`tests/bindings.spec.ts` 以真实临时目录覆盖存储层（持久记录、活/死/归档语义、最新活者胜、损坏台账隔离留痕、workspace store 读不通 fail-open、原子写卫生）。46 个用例，加 `pnpm typecheck`、`pnpm build`、`pnpm sync-shared:check`、`pnpm docs:check` 全绿。
+`tests/routes.spec.ts` 覆盖路由契约（taskRef 校验、写者摘除后台账零写入、409 带既有 sessionId、死亡后重派、无 taskRef 向后兼容、门 fail-open）。`tests/bindings.spec.ts` 以真实临时目录覆盖存储层（持久记录、活/死/归档语义、最新活者胜、损坏台账隔离留痕、workspace store 读不通 fail-open、原子写卫生）。46 个用例，加 `pnpm typecheck`、`pnpm build`、`pnpm sync-shared:check`、`pnpm docs:check` 全绿。

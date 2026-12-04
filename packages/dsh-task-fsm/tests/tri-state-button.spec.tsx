@@ -224,7 +224,7 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     await flush()
     const button = glyph()
     expect(button.textContent).toContain('⚙️')
-    expect(button.textContent).not.toContain('☀️')
+    expect(button.textContent).not.toContain('☀')
     expect(button.textContent).not.toContain('🔒')
     expect(button.getAttribute('aria-label')).toContain('自动托管')
     expect(button.textContent).not.toContain('自动托管') // aria-label carries the word, the face is an icon
@@ -243,11 +243,11 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     expect(glyph().closest('[data-fsm-tri]')?.getAttribute('data-fsm-tri')).toBe('human-freeze')
   })
 
-  it('human-thaw: glyph ☀️ (人解)', async () => {
+  it('human-thaw: glyph ☀ 文字形 (人解, 去 VS16 tri-sun-dim-1203)', async () => {
     routeFetch({ control: 'human-thaw', mode: 'active' })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
-    expect(glyph().textContent).toContain('☀️')
+    expect(glyph().textContent).toBe('☀') // C 案判据: 文字形, 无 VS16
     expect(glyph().getAttribute('title')).not.toContain('菜单选「人解」唤醒') // awake row: nothing to wake
   })
 
@@ -612,7 +612,7 @@ describe('新鲜度与关闭范围 (2026-11-30 实测返修)', () => {
     })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
-    expect(glyph().textContent).toContain('☀️')
+    expect(glyph().textContent).toBe('☀')
 
     const items = await openMenu()
     await act(async () => {

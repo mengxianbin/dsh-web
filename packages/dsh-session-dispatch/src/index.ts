@@ -34,10 +34,13 @@ export const Config: z<Config> = z.object({
  * Pure-REST session dispatch: `POST /api/session-dispatch` creates a Session
  * pinned to a named Workspace through the Host's own session service and
  * queues its first prompt, answering `{ ok: true, sessionId }`. A dispatch
- * that carries an opaque `taskRef` additionally records a task-to-session
- * binding in the quick ledger (`$DSH_HOME/dispatch-bindings.json`) and is
- * refused with 409 while that taskRef still has a live session;
- * `GET /api/session-dispatch/bindings` serves the ledger with live aliveness.
+ * that carries an opaque `taskRef` is refused with 409 while that taskRef
+ * still has a live session (FSM state first, then the quick ledger's
+ * live-binding regression gate); the quick ledger
+ * (`$DSH_HOME/dispatch-bindings.json`) lost its writer with
+ * bindings-writer-drop-1203 — dispatch appends no row — while
+ * `GET /api/session-dispatch/bindings` serves its append-only history with
+ * live aliveness.
  * `POST /api/session-send` delivers one prompt onto an existing Session:
  * `queue` (the default, the pre-field wire semantic) waits for the current
  * turn, `steer` injects at the current turn's next step boundary (idle or

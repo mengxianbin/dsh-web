@@ -280,7 +280,9 @@ describe('dispatch route wiring (boss gate + halt wake)', () => {
 
   it('degrades to a traced allow when the checkpoint is unreadable', async () => {
     const gate = { check: vi.fn(async (): Promise<BossGateReading> => ({ kind: 'unreadable', detail: 'boom' })), wakeIfHalted: vi.fn(async () => false) }
-    const captured = await runDispatch(servicesWithGate(gate), { workspaceId: 'ws-1', prompt: 'work', sessionClass: 'bot-worker' })
+    // 载体带 taskRef：worker 有单底线（no-ticket-scan-1203②）拦无单派发——本测试
+    // 的主体是 boss 闸 degraded 面，补单保原意（本夹具 registry 无 path → 板行核跳过）。
+    const captured = await runDispatch(servicesWithGate(gate), { workspaceId: 'ws-1', prompt: 'work', sessionClass: 'bot-worker', taskRef: 'board.md#x' })
     expect(captured.status).toBe(200)
     expect(captured.body.bossGate).toMatchObject({ verdict: 'degraded' })
     expect(gate.wakeIfHalted).not.toHaveBeenCalled() // no halt in an unreadable reading
@@ -290,7 +292,8 @@ describe('dispatch route wiring (boss gate + halt wake)', () => {
     // The route reads the real clock, so this heartbeat must be fresh against it.
     const realFresh = { kind: 'state', state: { ownerSessionId: 'session-boss-1', heartbeatAt: new Date(Date.now() - 60_000).toISOString(), stopFlag: 'none' } } satisfies BossGateReading
     const gate = { check: vi.fn(async () => realFresh), wakeIfHalted: vi.fn(async () => true) }
-    const captured = await runDispatch(servicesWithGate(gate), { workspaceId: 'ws-1', prompt: 'work', sessionClass: 'bot-worker' })
+    // 载体带 taskRef：worker 有单底线（no-ticket-scan-1203②）——同上，保 wake 面原意。
+    const captured = await runDispatch(servicesWithGate(gate), { workspaceId: 'ws-1', prompt: 'work', sessionClass: 'bot-worker', taskRef: 'board.md#x' })
     expect(captured.status).toBe(200)
     expect(captured.body.bossGate).toEqual({ verdict: 'allow', reason: 'in-position' })
     expect(gate.wakeIfHalted).not.toHaveBeenCalled()
