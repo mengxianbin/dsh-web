@@ -223,6 +223,14 @@
   line-height: 1;
 }
 
+/* ☀ 人解字形调暗 (tri-sun-dim-1203, 2026-12-04 确认门回执 sun-dim-confirm:
+ * 「A 的亮度 + C 的 新太阳图标」= 案A filter 整条 + 案C 自着色) —
+ * 只暗 human-thaw 一态, ⚙️🔒 与布局零碰; 字面去 VS16 见 iconOf(). */
+[data-fsm-tri='human-thaw'] .triStateIcon {
+  color: #b8913f;
+  filter: saturate(.5) brightness(.66);
+}
+
 /* Corner caret retired (2026-12-03 第二轮返工「把按钮右侧的倒三角去掉」):
  * the whole box is the dropdown hot-zone now. */
 
