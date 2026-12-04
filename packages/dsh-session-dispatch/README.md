@@ -123,7 +123,12 @@ Session reads it inside the turn it is already running; an idle or stopped
 Session keeps the wake-turn path (the prompt opens a new turn). Each
 delivered `steer` is ACK-tracked from delivery to the model's first response
 that read it, emitted as one structured `[steer-ack]` line.
-Responses: `200 { ok, sessionId }`, `400` invalid body (including an unknown
+Responses: `200 { ok, sessionId }` — plus, when the target Session still has
+an unsettled ask card, `parked: "user-question"` and
+`hint: "已入队，待 ask 结清"`: the message sits in the durable inbox but the
+ask gate holds it until the card settles (session-send-park-visibility-1201;
+both fields absent otherwise, byte-identical to the pre-field body), `400`
+invalid body (including an unknown
 `mode`) or `session/*` Host rejection (missing, archived, or disposed
 session), `403` non-loopback, `405` wrong method. Pointer discipline for long
 bodies: commit the text to git first and send only the path plus a one-line

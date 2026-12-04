@@ -24,6 +24,15 @@ export const DISPATCH_API_PREFIX = '/api/session-dispatch'
 /** Top-level send endpoint: delivery to an existing Session (not under the dispatch prefix). */
 export const SESSION_SEND_API_PREFIX = '/api/session-send'
 
+/**
+ * Inline receipt line the send route adds when the target Session's unsettled
+ * ask card parks the message in the durable inbox (session-send-park-visibility-1201):
+ * the sender sees "queued but held" instead of a bare ok — the condition clears
+ * when the card settles and the parked message is claimed, so the field is a
+ * per-send reading, never a stored indicator.
+ */
+export const SESSION_SEND_PARK_HINT = '已入队，待 ask 结清'
+
 /** Top-level stop endpoint: cancel a Session's active turn (not under the dispatch prefix). */
 export const SESSION_STOP_API_PREFIX = '/api/session-stop'
 
@@ -106,7 +115,7 @@ export interface DispatchSessionApi {
   prompt(
     request: { requestId: string; sessionId: string; mode: 'queue' | 'steer'; content: readonly { type: 'text'; text: string }[] },
     signal: AbortSignal,
-  ): Promise<{ accepted: true }>
+  ): Promise<{ accepted: true; parked?: 'user-question' }>
   /**
    * Cancel the Session's active turn while keeping its pending inbox, so a
    * stopped Session can be woken again through POST /api/session-send.
@@ -764,8 +773,9 @@ export function makeSessionSendRoute(services: SessionSendServices, options: Ses
       const { sessionId, prompt, mode } = parsed.value
       const requestId = `session-send-${randomUUID()}`
       const signal = new AbortController().signal
+      let accepted: { accepted: true; parked?: 'user-question' }
       try {
-        await services.sessions.prompt({
+        accepted = await services.sessions.prompt({
           requestId,
           sessionId,
           mode,
@@ -782,7 +792,16 @@ export function makeSessionSendRoute(services: SessionSendServices, options: Ses
           // ACK bookkeeping is observational: never fail the delivery over it.
         }
       }
-      writeJson(res, 200, { ok: true, sessionId }, { 'cache-control': 'no-store' })
+      // session-send-park-visibility-1201: pass the admission pre-check through
+      // — parked + the inline hint only when the ask card holds this message,
+      // absent otherwise so the historical body stays byte-identical.
+      writeJson(res, 200, {
+        ok: true,
+        sessionId,
+        ...(accepted.parked === undefined
+          ? {}
+          : { parked: accepted.parked, hint: SESSION_SEND_PARK_HINT }),
+      }, { 'cache-control': 'no-store' })
     },
   }
 }

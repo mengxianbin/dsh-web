@@ -560,14 +560,14 @@ describe('bindings route', () => {
 })
 
 /** Send-services double: captures every prompt request for queue-semantics assertions. */
-function fakeSendServices(): SessionSendServices & { requests: Record<string, unknown>[] } {
+function fakeSendServices(receipt: { accepted: true; parked?: 'user-question' } = { accepted: true }): SessionSendServices & { requests: Record<string, unknown>[] } {
   const requests: Record<string, unknown>[] = []
   return {
     requests,
     sessions: {
       async prompt(request) {
         requests.push(request as unknown as Record<string, unknown>)
-        return { accepted: true }
+        return receipt
       },
     },
   }
@@ -639,6 +639,31 @@ describe('session-send route', () => {
     expect(request.sessionId).toBe('session-1')
     expect(request.mode).toBe('queue')
     expect(request.content).toEqual([{ type: 'text', text: 'look at this' }])
+  })
+
+  it('positive park fixture: an unsettled-ask receipt rides through as parked plus the inline hint (session-send-park-visibility-1201)', async () => {
+    const captures = fakeSendServices({ accepted: true, parked: 'user-question' })
+    const handler = makeSessionSendRoute(captures).handler!
+    const captured = await run(handler, sendReq({ sessionId: 'session-1', prompt: 'notice' }))
+    expect(captured.status).toBe(200)
+    // 读数（贴收口）: {"ok":true,"sessionId":"session-1","parked":"user-question","hint":"已入队，待 ask 结清"}
+    console.log(`SESSION_SEND_PARK_BODY=${JSON.stringify(captured.body)}`)
+    expect(captured.body).toEqual({ ok: true, sessionId: 'session-1', parked: 'user-question', hint: '已入队，待 ask 结清' })
+    expect(JSON.stringify(captured.body)).toBe('{"ok":true,"sessionId":"session-1","parked":"user-question","hint":"已入队，待 ask 结清"}')
+    expect(captures.requests).toHaveLength(1)
+  })
+
+  it('negative park fixture: without a card the body is byte-identical to the pre-field shape (A/B)', async () => {
+    const captures = fakeSendServices()
+    const handler = makeSessionSendRoute(captures).handler!
+    const captured = await run(handler, sendReq({ sessionId: 'session-1', prompt: 'notice' }))
+    expect(captured.status).toBe(200)
+    // 读数（贴收口）: {"ok":true,"sessionId":"session-1"} — the exact bytes the
+    // pre-change route wrote; neither parked nor hint appears, not even undefined.
+    console.log(`SESSION_SEND_PLAIN_BODY=${JSON.stringify(captured.body)}`)
+    expect(captured.body).toEqual({ ok: true, sessionId: 'session-1' })
+    expect(JSON.stringify(captured.body)).toBe('{"ok":true,"sessionId":"session-1"}')
+    expect(captures.requests).toHaveLength(1)
   })
 
   it('rejects a non-UTF-8 body with E_CHARSET_INVALID plus guidance, without prompting (bad sample)', async () => {
