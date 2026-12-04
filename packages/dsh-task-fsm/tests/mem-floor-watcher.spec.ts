@@ -26,6 +26,8 @@ import { TIER1_SIGNAL_NAME } from '../src/host/tier1-signal.ts'
 import type { KillState, KillTickInput } from '../src/host/reclaim-kill.ts'
 import type { ScopeDecl, TaskRecord } from '../src/core/schema.ts'
 import type { SessionClass } from '../src/host/freeze-permission.ts'
+import { defaultFreezeControl } from '../src/host/freeze-side.ts'
+import { makeFakeFreezeSide, type FakeFreezeSide } from './freeze-side-fixture.ts'
 import { EVENT_LABELS, EVENTS, cellFor } from '../src/core/table.ts'
 
 const MB = 1024 ** 2
@@ -40,6 +42,10 @@ let dir: string
 let store: FsmStore
 let free: number
 let now: number
+/** Wave 2 读源/写面夹具（freeze-exit-fsm-1203 分期 3）: watcher 唯一的会话侧出口. */
+let freezeSide: FakeFreezeSide
+/** seed() 的 attention 账（session → 类）——分档缺省的类维输入，生产同源. */
+let classOf: Map<string, SessionClass>
 
 function record(taskRef: string, extra: Partial<TaskRecord> = {}): TaskRecord {
   return {
@@ -70,6 +76,7 @@ function seed(tasks: TaskRecord[], opts: SeedOptions = {}): void {
   const classes = opts.classes ?? Object.fromEntries(
     tasks.flatMap((t): [string, SessionClass][] => (t.session?.id ? [[t.session.id, 'bot-worker']] : [])),
   )
+  classOf = new Map(Object.entries(classes)) // 分档缺省的类维（与 attention 账同源）
   writeFileSync(
     join(dir, 'session-attention.json'),
     JSON.stringify({
@@ -86,6 +93,7 @@ function makeWatcher(overrides: Partial<ConstructorParameters<typeof MemFloorWat
     store,
     dshHome: dir,
     maxRedisp: 3,
+    freezeSide,
     floorRatio: 0.1,
     readFreeMem: () => free,
     readTotalMem: () => TOTAL,
@@ -116,6 +124,11 @@ beforeEach(() => {
   store = new FsmStore(join(dir, 'task-fsm-state.json'))
   free = HEALTHY
   now = 1_700_000_000_000
+  freezeSide = makeFakeFreezeSide()
+  classOf = new Map()
+  // 三态读源夹具 = 生产同构：已存档位胜，未设值按 §6.2 分档（类 = seed 的
+  // attention 账）——⛔ 夹具不写第二套缺省（`defaultFreezeControl` 单源）。
+  freezeSide.controlOf = (id) => freezeSide.state.get(id)?.control ?? defaultFreezeControl(classOf.get(id))
 })
 
 afterEach(() => {
@@ -145,8 +158,14 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
     expect(after.session).toMatchObject({ id: 'session-a', mode: 'frozen' })
     expect(after.session?.reason).toContain('内存让路')
     expect(after.cause).toBe('quota-wait')
-    expect(after.history.at(-1)).toMatchObject({ event: 'E7', from: 'active', to: 'active' })
+    expect(after.history).toHaveLength(0) // 分期 3: 冻结腿⛔ 零 E 发射 = 零 history 行
     expect(after.queue).toBe('none') // 配额排队不占红黄位（§4.1 不入）
+    // 写面单源 = 会话侧 freezeSide（机冻不带档位参数 ⇒ 三态不动）。
+    expect(freezeSide.freezeCalls).toHaveLength(1)
+    expect(freezeSide.freezeCalls[0]).toMatchObject({ sessionId: 'session-a', control: undefined, actor: 'mem-reclaim' })
+    expect(freezeSide.freezeCalls[0].reason).toContain('内存让路')
+    expect(freezeSide.frozenOf('session-a')).toMatchObject({ mode: 'frozen' })
+    expect(freezeSide.freezeCalls[0].reason).toBe(after.session?.reason) // 镜像 reason 与会话侧同值
   })
 
   it('中带 keeps the freeze; 唤醒线 held ≥30s fires the quota-free wake (E4)', () => {
@@ -183,10 +202,15 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
 
     const after = store.load().tasks['t-freeze']
     expect(after.session?.mode).toBe('active')
-    expect(after.history.at(-1)).toMatchObject({ event: 'E4', from: 'active', to: 'active' })
+    expect(after.session?.reason).toBe('') // 镜像清两处: mode → active + reason 空
+    expect(after.history).toHaveLength(0) // 分期 3: 唤醒腿⛔ 零 E 发射 = 零 history 行
+    // 写面单源 = 会话侧清冻（一记整值）。
+    expect(freezeSide.setFrozenCalls).toEqual([{ sessionId: 'session-a', frozen: null }])
+    expect(freezeSide.frozenOf('session-a')).toBeNull()
+    expect(freezeSide.freezeCalls).toHaveLength(1) // 早先那一拍的冻结仍在案
   })
 
-  it('freeze is idempotent — a second sustained below-enter tick adds no duplicate history', () => {
+  it('freeze is idempotent — a second sustained below-enter tick writes nothing new', () => {
     seed([record('t-freeze', { session: { id: 'session-a', mode: 'active', reason: '' } })])
     free = BELOW
     const watcher = makeWatcher()
@@ -194,7 +218,9 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
     const second = watcher.tick() // 仍越线且已满轴 → 选行跑过、但已冻行被跳过
     expect(second.verdict).toBe('below-enter')
     expect(second.frozen).toEqual([])
-    expect(store.load().tasks['t-freeze'].history).toHaveLength(1)
+    expect(freezeSide.freezeCalls).toHaveLength(1) // 幂等：会话侧不重冻、记录侧不重镜像
+    expect(freezeSide.state.get('session-a')?.frozen).toMatchObject({ mode: 'frozen' })
+    expect(store.load().tasks['t-freeze'].history).toHaveLength(0)
   })
 
   it('only active session-bearing rows freeze; backlog/deferred/blocked/terminal stay untouched', () => {
@@ -362,9 +388,13 @@ describe('反例机检（spawn 子进程读内存 / 新增 E 事件 → 打回�
     expect(WATCHER_SRC).not.toMatch(/exec(?:Sync|File)?\s*\(/)
   })
 
-  it('the watcher only ever emits the existing E7 and E4 transitions', () => {
+  it('the watcher only ever touches the existing E7 and E4 cells (zero emission)', () => {
     const emitted = [...WATCHER_SRC.matchAll(/'(E\d+)'/g)].map((m) => m[1])
     expect(new Set(emitted)).toEqual(new Set(['E7', 'E4']))
+    // 分期 3 (freeze-exit-fsm-1203) 停发门: 两腿⛔ 不再走状态机转移 —— 只做
+    // 格判 + 会话侧写面 + 零 history 结构镜像。
+    expect(WATCHER_SRC).not.toMatch(/applyTransition\s*\(/)
+    expect(WATCHER_SRC).not.toMatch(/from '\.\.\/core\/fsm\.ts'/)
   })
 
   it('E event set matches the design doc §事件集 exactly (diff = 0)', () => {
@@ -550,7 +580,8 @@ describe('400M 深线全冻阀（§6.6 验收②：D5 纯水位零状态）', ()
     expect(after.tasks['t-1'].session?.mode).toBe('frozen')
     expect(after.tasks['t-2'].session?.mode).toBe('frozen')
     expect(after.tasks['t-1'].cause).toBe('quota-wait')
-    expect(after.tasks['t-1'].history.at(-1)).toMatchObject({ event: 'E7' }) // 仍是既有 E7，事件集 diff = 0
+    expect(after.tasks['t-1'].history).toHaveLength(0) // 仍只镜像冻结标，零 E 发射（事件集 diff = 0）
+    expect(freezeSide.freezeCalls.map((call) => call.sessionId).sort()).toEqual(['s-1', 's-2']) // 深线阀 = 会话侧全冻
   })
 
   it('D5/D9 零状态源 grep：watcher 与排序源无持久写、无阀状态字段', () => {
@@ -608,10 +639,12 @@ describe('§6.6.3 冻结序（§6.6 验收③：D14 认稿三断言 + D10 出生
   it('③ 豁免恒前置于排序：human / human-thaw / grace 足迹再大也不入冻列', () => {
     seed([
       record('t-human', { session: { id: 's-human', mode: 'active', reason: '' } }),
-      record('t-thaw', { session: { id: 's-thaw', mode: 'active', reason: '' }, freezeControl: 'human-thaw' }),
+      record('t-thaw', { session: { id: 's-thaw', mode: 'active', reason: '' } }),
       record('t-grace', { session: { id: 's-grace', mode: 'active', reason: '' } }),
       record('t-ok', { session: { id: 's-ok', mode: 'active', reason: '' } }),
     ], { classes: { 's-human': 'human', 's-thaw': 'bot-worker', 's-grace': 'bot-worker', 's-ok': 'bot-worker' } })
+    // 三态豁免的读源 = 会话侧档位（Wave 2）：`s-thaw` 人解在案 ⇒ 不入冻列。
+    freezeSide.state.set('s-thaw', { control: 'human-thaw', frozen: null })
     free = BELOW
     const watcher = makeWatcher({
       readOrderContext: () => orderContext({

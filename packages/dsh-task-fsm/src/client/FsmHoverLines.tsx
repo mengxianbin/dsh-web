@@ -2,11 +2,17 @@
  * Hover-card lines for one session row (§4.1 queue tier + §4.2 four-piece
  * sub-reasons + §3.1 freeze reason). Renders nothing when the row has no FSM
  * record or the endpoint is unreachable — quiet absence, never a banner.
+ *
+ * B2 读面换源 (freeze-exit-fsm-1203 分期 3): the freeze-reason line reads the
+ * session-list summary row's `frozen` key first (fail-open to the record
+ * view); the tier / four-piece / state answers stay record-dim and keep
+ * their view read.
  * @module @linxin666/dsh-task-fsm/client/FsmHoverLines
  */
 
 import { useEffect, useState } from 'react'
 import { lookupFsmView, type FsmSessionView } from './api.ts'
+import { frozenOfView, useFreezeSummary, type SummaryFrozen } from './freezeSummary.ts'
 import { t } from './locales.ts'
 import css from './fsm.module.css'
 
@@ -27,6 +33,9 @@ function labelFor(view: FsmSessionView): string | undefined {
  * @returns the lines div, or null (quiet absence).
  */
 export function FsmHoverLines({ sessionId }: FsmHoverLinesProps) {
+  // B2 换源: the summary row answers the freeze line first; `undefined`
+  // (store unbound / row absent) falls back to the view mirror below.
+  const summary = useFreezeSummary(sessionId)
   const [view, setView] = useState<FsmSessionView | null | undefined>(undefined)
   useEffect(() => {
     let live = true
@@ -40,9 +49,11 @@ export function FsmHoverLines({ sessionId }: FsmHoverLinesProps) {
   }, [sessionId])
   if (view === undefined || view === null) return null
 
-  const frozen = view.session?.mode === 'frozen' || view.session?.mode === 'locked'
+  const frozenState: SummaryFrozen | undefined = summary !== undefined
+    ? summary.frozen ?? undefined
+    : frozenOfView(view)
   const tier = labelFor(view)
-  if (tier === undefined && !frozen) return null
+  if (tier === undefined && frozenState === undefined) return null
 
   const { what, why, who, next } = view.subreasons
   return (
@@ -53,12 +64,12 @@ export function FsmHoverLines({ sessionId }: FsmHoverLinesProps) {
           <span className={css.tierExample}>{view.queue.example}</span>
         </div>
       )}
-      {frozen && (
-        <div className={css.freezeReason} data-fsm-mode={view.session?.mode}>
-          {t('fsm.freeze.reason')}: {view.session?.reason || '—'}
+      {frozenState !== undefined && (
+        <div className={css.freezeReason} data-fsm-mode={frozenState.mode}>
+          {t('fsm.freeze.reason')}: {frozenState.reason || '—'}
         </div>
       )}
-      {(tier !== undefined || frozen) && (
+      {(tier !== undefined || frozenState !== undefined) && (
         <dl className={css.quad}>
           <dt>{t('fsm.what')}</dt><dd>{what}</dd>
           <dt>{t('fsm.why')}</dt><dd>{why}</dd>

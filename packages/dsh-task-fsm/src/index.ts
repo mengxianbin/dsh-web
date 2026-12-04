@@ -16,6 +16,7 @@ import { resolveDshHome } from './dsh-home.ts'
 import { FsmStore, defaultFsmPath } from './host/store.ts'
 import { makeTaskFsmRoutes } from './host/routes.ts'
 import { ArchiveLeg } from './host/archive-leg.ts'
+import { applyLegacyStrip, createFreezeSide } from './host/freeze-side.ts'
 import {
   DEFAULT_FLOOR_RATIO, DEFAULT_TIME_AXIS_MS, DEFAULT_WATCH_PERIOD_MS,
   MemFloorWatcher,
@@ -79,11 +80,42 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
   ctx.effect(() => {
     const dshHome = resolveDshHome()
     const store = new FsmStore(defaultFsmPath(dshHome))
+    // 分期 3 (freeze-exit-fsm-1203): 会话侧冻结面 —— 三个投影键
+    // （freezeControl 具体值 / frozen 整值 / freezeEnabled 常量）的注册与
+    // 读写单源。mount 先于路由（读面经 face取值），boot 迁移先于回填
+    // （写路径读日志整值，回填读的是 wire 检查点 —— 先迁移才不会把
+    // 「存 null + 分档」误当已设值跳过老账）。
+    const freezeSide = createFreezeSide(ctx, { freezeEnabled: parsed.sessionFreezeEnabled ?? true })
+    void freezeSide.mount()
+    void (async () => {
+      // One-shot 老账迁移（半败不半清）: 顶层档位键 + 记录侧残值 + 记录镜像
+      // 冻结行 → 会话侧；全部写成功才清文件侧（applyLegacyStrip），失败留
+      // 文件下轮重试（loud）。干净账 = 零写零日志。
+      try {
+        const report = await freezeSide.migrateLegacyLedger(store.load(), (plan) => {
+          store.update((f) => { applyLegacyStrip(f, plan); return true })
+        })
+        if (!report.ok) {
+          console.error(`[task-fsm] freeze ledger migration incomplete (file kept, retried next boot): ${report.failures.join('; ')}`)
+        } else if (report.migratedControls > 0 || report.migratedFrozen > 0 || report.deadSkipped > 0 || report.strip.gearKeys.length > 0 || report.strip.recordRefs.length > 0) {
+          console.warn(`[task-fsm] freeze ledger migrated: controls=${report.migratedControls} frozen=${report.migratedFrozen} deadSkipped=${report.deadSkipped} stripped=${report.strip.gearKeys.length + report.strip.recordRefs.length}`)
+        }
+      } catch (error) {
+        console.error(`[task-fsm] freeze ledger migration failed (fail-open, file kept): ${error instanceof Error ? error.message : String(error)}`)
+      }
+      // Boot 回填（fail-open, 每 Session 独立）: 检查点 → live index，
+      // 未回填会话读面 = 缺省分档 / 无冻（读面 fail-open 同义）。
+      try {
+        await freezeSide.backfill()
+      } catch (error) {
+        console.error(`[task-fsm] freeze-side backfill failed (fail-open): ${error instanceof Error ? error.message : String(error)}`)
+      }
+    })()
     // S2 归档执行腿 (fsm-seam-archive-build-1125 §3.2): 事件驱动三触发的 HTTP 半
     // （触发① E18 在 transition 路由内原子补发，触发②③ 走本腿 POST archive；
     // actor = 渠道名 fsm-host、seal 红不 force、失败留痕不回滚）。
     const leg = parsed.archiveLeg === false ? undefined : new ArchiveLeg()
-    const routes = makeTaskFsmRoutes({ store, dshHome, maxRedisp: parsed.maxRedisp ?? 3, freezeEnabled: parsed.sessionFreezeEnabled ?? true, ...(leg === undefined ? {} : { leg }) })
+    const routes = makeTaskFsmRoutes({ store, dshHome, maxRedisp: parsed.maxRedisp ?? 3, freezeEnabled: parsed.sessionFreezeEnabled ?? true, freezeSide, ...(leg === undefined ? {} : { leg }) })
     const disposers = routes.map((route) => ctx.webServer.register({ ...route, auth: 'anonymous' }))
     // §6.4 双阈值扳机 (freeze-reclaim-phase2-1127 + Phase-3 细化批 §6.6):
     // bounded watcher; period clamped ≥10s inside the class (D1 拍频), reads
@@ -96,6 +128,9 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
       store,
       dshHome,
       maxRedisp: parsed.maxRedisp ?? 3,
+      // 分期 3 写/读面单源（freeze-exit-fsm-1203）: 两腿写会话侧 +
+      // 三态读口 controlOf 都走同一个 face（⛔ watcher 内不自立缺省）。
+      freezeSide,
       floorRatio: parsed.memFloorRatio,
       periodMs: parsed.memFloorPeriodMs,
       timeAxisMs: parsed.memFloorTimeAxisMs,
@@ -141,6 +176,7 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
     watcher?.start()
     return () => {
       watcher?.stop()
+      freezeSide.dispose()
       for (const dispose of disposers) {
         try {
           dispose()

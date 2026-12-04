@@ -16,7 +16,7 @@
  * @module tests/managed.spec
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { afterAll, describe, expect, it } from 'vitest'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { AddressInfo } from 'node:net'
@@ -267,67 +267,68 @@ describe('归档档位由冻结档位推导 (session-row-build-1202 §九② 拍
     expect(resolveManaged(null, SID, 'bot-worker', new Map([[SID, 'auto']]))).toEqual({ mode: 'non-managed', source: 'default' })
   })
 
-  it('readFreezeControls: ENOENT → 空表, 按 session 关联读档位, 损坏 → null (fail-closed)', async () => {
+  it('readFreezeControls: 无投影目录 → 空表, 按 checkpoint 档位入表, 目录不可读 → null (fail-closed)', async () => {
     const host = greenHost()
-    // FSM 插件缺席 = 无记录 → 空表 (回退类型默认, 不是激进值).
+    // 冻结投影检查点缺席 = 插件没挂 / 会话都没设过档 → 空表 (回退类型默认, 不是激进值).
     expect(await readFreezeControls(host.home)).toEqual(new Map())
 
-    writeFileSync(join(host.home, 'task-fsm-state.json'), JSON.stringify({
-      version: 1,
-      tasks: {
-        'ref-frozen': { state: 'deferred', freezeControl: 'human-freeze', session: { id: SID, mode: 'frozen' } },
-        'ref-auto': { state: 'active', session: { id: 'session-auto-1', mode: 'active' } }, // 缺省字段 → auto (schema default)
-        'ref-thaw': { state: 'active', freezeControl: 'human-thaw', session: { id: 'session-thaw-1' } },
-        'ref-nosession': { state: 'active', freezeControl: 'human-thaw', session: { id: '' } },
-      },
-    }))
+    const dir = join(host.home, 'storages', 'session_projcache', 'sessions')
+    mkdirSync(dir, { recursive: true })
+    // 检查点 = `rows.freezeControl.val`（单源 = 会话侧投影键, freeze-exit-fsm-1203 分期 3）。
+    const checkpoint = (control: unknown): string => JSON.stringify({
+      record: { rows: { freezeControl: { val: { control, audit: [], class: 'bot-boss' } } } },
+    })
+    writeFileSync(join(dir, `${SID}.json`), checkpoint('human-freeze')) // 光身 id 文件名 → session- 前缀化
+    writeFileSync(join(dir, 'session-auto-1.json'), checkpoint('auto'))
+    writeFileSync(join(dir, 'session-thaw-1.json'), checkpoint('human-thaw'))
+    writeFileSync(join(dir, 'session-class-only-1.json'), JSON.stringify({ record: { rows: { sessionClass: { val: 'human' } } } }))
     const map = await readFreezeControls(host.home)
     expect(map?.get(SID)).toBe('human-freeze')
     expect(map?.get('session-auto-1')).toBe('auto')
     expect(map?.get('session-thaw-1')).toBe('human-thaw')
-    expect(map?.size).toBe(3) // 无 session 的记录不入表
+    expect(map?.has('session-class-only-1')).toBe(false) // 无档位行 → 不入表（缺省归 session-class 腿）
+    expect(map?.size).toBe(3)
 
-    writeFileSync(join(host.home, 'task-fsm-state.json'), 'not json{{')
+    // 目录读不到（占位文件 → readdir 非 ENOENT）→ fail-closed null（读不到 = 保守）。
+    rmSync(dir, { recursive: true, force: true })
+    writeFileSync(dir, 'not a directory', 'utf8')
     expect(await readFreezeControls(host.home)).toBeNull()
   })
 
-  it('readFreezeControls: A案会话维度腿 — sessionControls 覆盖记录侧, 无记录会话也入表, 坏形 fail-closed', async () => {
+  it('readFreezeControls: 未设档位/单文件坏 → 不入表, 走 session-class 腿（与 §6.2 分档逐字等价）', async () => {
     const host = greenHost()
-    // 双态同文件（freeze-gear-placement-1203 A案 cutover）: 记录侧旧值 + 会话键
-    // 活值 → 会话维度单源胜（与落地知会给 session-ae71cbf5 的读法同式）。
-    writeFileSync(join(host.home, 'task-fsm-state.json'), JSON.stringify({
-      version: 1,
-      tasks: {
-        'ref-legacy': { state: 'deferred', freezeControl: 'human-thaw', session: { id: SID, mode: 'active' } },
-      },
-      sessionControls: {
-        [SID]: { freezeControl: 'human-freeze', controlAudit: [] },
-        'session-norecord-1': { freezeControl: 'human-thaw' }, // 无记录会话行上人改的档
-        'session-auto-1': { freezeControl: 'auto' },
-      },
+    const dir = join(host.home, 'storages', 'session_projcache', 'sessions')
+    mkdirSync(dir, { recursive: true })
+    // 四种「没有已存档位」的形态：存 null（从未设过）/ 无档位行 / 单文件坏 / 会话缺席。
+    writeFileSync(join(dir, 'session-null.json'), JSON.stringify({
+      record: { rows: { freezeControl: { val: { control: null, audit: [], class: 'human' } } } },
     }))
+    writeFileSync(join(dir, 'session-nogear.json'), JSON.stringify({ record: { rows: { seal: { val: 'x' } } } }))
+    writeFileSync(join(dir, 'session-broken.json'), '{not json')
     const map = await readFreezeControls(host.home)
-    expect(map?.get(SID)).toBe('human-freeze') // 会话维度单源胜过记录侧旧值
-    expect(map?.get('session-norecord-1')).toBe('human-thaw')
-    expect(map?.get('session-auto-1')).toBe('auto')
-    expect(map?.size).toBe(3)
-
-    // 坏形容器 / 坏条目 → null（fail-closed, 与 tasks 容器同纪律）。
-    writeFileSync(join(host.home, 'task-fsm-state.json'), JSON.stringify({
-      version: 1, tasks: {}, sessionControls: 'nope',
-    }))
-    expect(await readFreezeControls(host.home)).toBeNull()
-    writeFileSync(join(host.home, 'task-fsm-state.json'), JSON.stringify({
-      version: 1, tasks: {}, sessionControls: { 'session-x': 'human-thaw' },
-    }))
-    expect(await readFreezeControls(host.home)).toBeNull()
+    expect(map).toEqual(new Map())
+    // 这些会话在 resolveManaged 里走既有 session-class 腿；因 IdentityClass 与分档
+    // 同为三值域，该腿结果与 §6.2 分档（human·未知 → human-thaw、bot* → auto）一致。
+    const doc = { version: 1 as const, entries: {} }
+    expect(resolveManaged(doc, 'session-null', 'human', map)).toEqual({ mode: 'non-managed', source: 'default' })
+    expect(resolveManaged(doc, 'session-null', 'bot-boss', map)).toEqual({ mode: 'managed', source: 'default' })
+    expect(resolveManaged(doc, 'session-nogear', undefined, map)).toEqual({ mode: 'non-managed', source: 'default' })
+    expect(resolveManaged(doc, 'session-broken', 'bot-worker', map)).toEqual({ mode: 'managed', source: 'default' })
+    // 等价性背书：缺省腿与分档腿分别走，结果逐字相同（三值域映射）。
+    expect(defaultManagedMode('human', undefined)).toBe(defaultManagedMode('human', 'human-thaw'))
+    expect(defaultManagedMode('bot-boss', undefined)).toBe(defaultManagedMode('bot-boss', 'auto'))
+    expect(defaultManagedMode(undefined, undefined)).toBe(defaultManagedMode(undefined, 'human-thaw'))
+    // 镜像整体读不到 → null → fail-closed 非托管（语义逐字不变）。
+    expect(resolveManaged(doc, 'session-null', 'bot-boss', null)).toEqual({ mode: 'non-managed', source: 'default' })
   })
 
   it('POST /managed derives from the freeze control on disk (integration: bot + 人解 → 非托管)', async () => {
     const host = greenHost({ attention: { [SID]: { class: 'bot-worker' } } })
-    writeFileSync(join(host.home, 'task-fsm-state.json'), JSON.stringify({
-      version: 1,
-      tasks: { ref: { state: 'active', freezeControl: 'human-thaw', session: { id: SID, mode: 'active' } } },
+    // 类型默认本会是 managed (bot-worker); 会话侧已存档位 human-thaw ⇒ 收编为非托管.
+    const dir = join(host.home, 'storages', 'session_projcache', 'sessions')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, `${SID}.json`), JSON.stringify({
+      record: { rows: { freezeControl: { val: { control: 'human-thaw', audit: [], class: 'bot-worker' } } } },
     }))
     const service = greenService(host)
     const { server, url } = await startServer(makeArchiveRoutes(service))

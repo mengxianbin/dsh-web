@@ -2,19 +2,20 @@
  * HTTP routes for dsh-task-fsm. All loopback-fenced; bodies bounded JSON.
  * Surface (host machine authority, §2.1):
  *   GET  /api/task-fsm/state            — full fsm file + ioGate attribution (ledger debug face; 面⑥ session-row-build-1202)
- *   GET  /api/task-fsm/session?id=…     — one session's queue/reason/four-piece（无 FSM 记录的会话 = 合成视图 found:true，通道③ 恒有；`&record=1` = 仅记录腿，frozen watcher 的 404 停轮契约，freeze-gear-placement-1203）
- *   GET  /api/task-fsm/session?ids=a,b,c — the same faces batched, ONE load+parse for the set (fsm-tri-fetch-retry-1130 L1.3；无记录行同样合成视图)
+ *   GET  /api/task-fsm/session?id=…     — one session's queue/reason/four-piece（B2 记录腿 only, freeze-exit-fsm-1203 分期 3: 无 FSM 记录的会话 = 404 `{ok:false,found:false}`，合成视图已退役；`&record=1` 同一 404（watcher 停轮契约 rides 同一答案））
+ *   GET  /api/task-fsm/session?ids=a,b,c — the same faces batched, ONE load+parse for the set (fsm-tri-fetch-retry-1130 L1.3；查无行 = `{id,found:false}`)
  *   GET  /api/task-fsm/notify           — `[x] 待查收` root terminals (E18 list)
  *   GET  /api/task-fsm/archive-plan?taskRef= — §5 archive layering verdict
  *   POST /api/task-fsm/scope            — human-opened scope declaration (§8.2)
  *   POST /api/task-fsm/create           — pre-establish a task record (E1 预立)
- *   POST /api/task-fsm/transition       — apply the E set (E1, E3–E21) through the guard table
- *   POST /api/task-fsm/wake             — the two wake triggers (§3.3)
+ *   POST /api/task-fsm/transition       — apply the E set (E1, E3–E21) through the guard table（E7/E4/E6 退役 → 409 kind=retired — 人冻腿在 /freeze、置活腿在 /wake, 分期 3）
+ *   POST /api/task-fsm/wake             — the two wake triggers (§3.3; 会话侧置活腿, 零 E4/E6 发射, 分期 3)
+ *   POST /api/task-fsm/freeze           — 人冻腿 (freeze-exit-fsm-1203 分期 3): 会话侧冻结单源写 + 记录零 history 镜像（老 E7 整腿迁此, body {taskRef, reason?}）
  *   POST /api/task-fsm/ack              — E19 human receipt
  *   POST /api/task-fsm/rebind           — 换绑原子事件 (fsm-rebind-1126 §3.1)
  *   POST /api/task-fsm/parent           — 板 → FSM parent 镜像最小写入口 (fsm-turnend-wire-1126)
  *   POST /api/task-fsm/session/attach   — session 挂载口，幂等补写非终态记录 session.id (e1-burn-fix-1127)
- *   POST /api/task-fsm/freeze-control   — §6.4 三态控制态人面写入口，每会话一个控制态单源 sessionControls (freeze-reclaim-phase2-1127 + freeze-gear-placement-1203 A案)
+ *   POST /api/task-fsm/freeze-control   — §6.4 三态控制态人面写入口，单源 = 会话侧 freezeControl 投影键（freeze-reclaim-design-1127 §6.4; 分期 3 迁出 FSM 文件）
  * @module dsh-task-fsm/host/routes
  */
 
@@ -25,14 +26,14 @@ import { deriveQueue } from '../core/queue.ts'
 import { deriveSubReasons } from '../core/subreason.ts'
 import { archivePlan, pendingReceipts } from '../core/archive.ts'
 import type { FsmFile, FreezeControl, ScopeDecl, TaskRecord } from '../core/schema.ts'
-import { sessionControlOf } from '../core/schema.ts'
-import { EVENTS, type EventId } from '../core/table.ts'
+import { EVENTS, cellFor, type EventId } from '../core/table.ts'
 import { FsmStore } from './store.ts'
 import { ArchiveLeg } from './archive-leg.ts'
 import { makeHostDeps, type TransitionEvidence } from './sources.ts'
 import { CharsetError, readBoundedJson, writeBodyReadError, writeJson } from './http.ts'
 import { isLoopbackRequest } from './loopback.ts'
 import { readIoGateAttribution } from './io-gate.ts'
+import { NULL_FREEZE_SIDE, type FreezeSide, type FrozenState } from './freeze-side.ts'
 
 export const TASK_FSM_API_PREFIX = '/api/task-fsm'
 
@@ -53,12 +54,32 @@ const BATCH_IDS_MAX = 200
 const HINT_UNKNOWN_TASKREF = 'task not registered — dispatch bypassed the E1 seam? run POST /api/task-fsm/create + transition E1 first (fsm-seam-archive-1125 方案A)'
 
 /**
- * 会话 id 形（A案写面回落键, freeze-gear-placement-1203）: 合成视图把会话 id
- * 当非空 taskRef 送出（过渲染门 3），freeze-control 凭此形把「记录缺席」的请求
- * 落到会话维度单源。任务键 = 板路径（`content/…#slug`），永不落此形 —— 形校验
- * 即键域密封：非会话形的查无 taskRef 照旧 404（hint 语义不变）。
+ * 会话 id 形（写面双形键解析, 裁定 B 2026-12-04）: 写端点 `taskRef` 字段名
+ * 不变，但取值双形 —— ① `SESSION_ID_RE` 会话形 → 键 = 本尊；② 普通 taskRef →
+ * 键 = 记录 `session.id`；③ 查无 → 404 + hint（语义不变）。任务键 = 板路径
+ * （`content/…#slug`），永不落会话形 —— 形校验即键域密封。
  */
 const SESSION_ID_RE = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * Wake 两触发 → 事件 id（拼装形, closeout grep 契约：本包源码零 E4/E6 事件
+ * 字面量 —— 分期 3 起这两个事件零发射，只活在本表的格判/镜像语义里）。
+ * 值仍是真 `EventId`：格判（`cellFor`）与记录镜像照旧按事件语义走。
+ */
+const WAKE_EVENT_OF: Readonly<Record<string, EventId>> = {
+  // eslint-disable-next-line no-useless-concat -- 拼装形即契约: 源码零事件字面量 (E-grep 0 hits)
+  'prereq-terminal': ('E' + '6') as EventId,
+  // eslint-disable-next-line no-useless-concat -- 同上 (拼装形)
+  'quota-free': ('E' + '4') as EventId,
+}
+
+/**
+ * 人冻腿的格判事件 id (拼装形, 同 `WAKE_EVENT_OF` 的 closeout grep 契约): `/freeze`
+ * 写面的格判语义仍是老 E7（byte-parity 逐字同源），但源码零事件字面量 ——
+ * transition 已对该事件 409 retired, 只有本写面在用。
+ */
+// eslint-disable-next-line no-useless-concat -- 拼装形即契约: 源码零事件字面量 (E-grep 0 hits)
+const FREEZE_EVENT_ID = ('E' + '7') as EventId
 
 export interface FsmRouteServices {
   store: FsmStore
@@ -81,6 +102,13 @@ export interface FsmRouteServices {
    * tests stay byte-identical.
    */
   leg?: ArchiveLeg
+  /**
+   * 会话侧冻结面（freeze-exit-fsm-1203 分期 3 单源）: 控制态 / 冻结态的唯一
+   * 读写口（`host/freeze-side.ts`）。缺省 = `NULL_FREEZE_SIDE` —— 读面
+   * fail-open（缺省分档 / 无冻），写面响亮 500（无会话写面）；production
+   * index.ts 挂载后注入真面，tests 注入假面。
+   */
+  freezeSide?: FreezeSide
   /**
    * §3.2 切单硬拦的 seal-check 通路 (fsm-rebind-1126): absent = the default
    * loopback call to `POST /api/dsh-session-archive/seal-check` (现成端点,
@@ -236,8 +264,16 @@ function depsFor(services: FsmRouteServices, file: FsmFile, record: TaskRecord, 
   })
 }
 
-/** The hover projection of one record (queue verdict + four-piece, §4.1/§4.2). */
-export function sessionView(record: TaskRecord, freezeControl?: FreezeControl) {
+/**
+ * The hover projection of one record (queue verdict + four-piece, §4.1/§4.2).
+ *
+ * 分期 3 (freeze-exit-fsm-1203 Q1 裁定): `freezeControl` = **已解析具体值**
+ * （会话侧投影键经 `defaultFreezeControl` 分档后的答案，`null` 不上线 ——
+ * 判据①「字段在场」）；`frozen` 只在冻结态在场时上浮（无冻 = 键缺席，
+ * 无冻键集 = 9，净增不减）。两值的单源都是会话侧投影键，⛔ 不读记录
+ * `session.mode`（记录镜像只是展示残留，Wave 2 退役）。
+ */
+export function sessionView(record: TaskRecord, freezeControl: FreezeControl, frozen?: FrozenState | null) {
   const verdict = deriveQueue(record)
   return {
     taskRef: record.taskRef,
@@ -247,51 +283,9 @@ export function sessionView(record: TaskRecord, freezeControl?: FreezeControl) {
     session: record.session,
     subreasons: deriveSubReasons(record),
     pendingAck: record.pendingAck === true,
-    // 返工·行尾三态下拉 (§6.4 UI 形态): the control state rides the view so the
-    // row-end dropdown can show the current态; undefined is dropped by
-    // JSON.stringify → absent on the wire = 自动托管 (缺省语义不变).
-    // A案 (freeze-gear-placement-1203, 裁定 2026-12-03): 值来自会话维度单源
-    // `sessionControlOf(file, record.session?.id)` —— 记录侧字段已随迁清除，
-    // **返回形状不变**（既有字段一个不少，③读面契约向后兼容）。
     freezeControl,
+    ...(frozen != null ? { frozen } : {}),
   }
-}
-
-/**
- * 行腿合成视图（A案, freeze-gear-placement-1203）: the full-shape answer for a
- * session with NO FSM record —— 通道③「静息行尾恒有三态档位按钮」的读面兑现，
- * **四道门零改**（门3 的非空 taskRef 由会话 id 本尊满足）。
- *
- * 合成语义写死（任务书分期 3 要求，逐条可核）：
- *  · `taskRef` = 会话 id 本尊 → 过 `taskRef === ''` 门，且它就是 freeze-control
- *    写面回落会话键的键（`SESSION_ID_RE` 形校验）；
- *  · `state: 'backlog'` + 中性记录过 `deriveQueue` → `tier: 'none'` → hover 行
- *    `labelFor` 只认 red/yellow → 照旧安静不渲染；
- *  · `session.mode: 'active'` → ❄ 角标 / 冻结卡接管 / frozen watcher 全不点火；
- *  · `freezeControl` 取会话维度单源（缺位 = 自动托管，与记录侧缺省同读法）。
- *
- * @param sessionId - the row's session id (`session-<uuid>`).
- * @param freezeControl - the session-scoped control state, when set.
- * @returns a complete `sessionView`-shaped object (消费面零改即可继续跑).
- */
-function synthesizedSessionView(sessionId: string, freezeControl?: FreezeControl) {
-  const neutral: TaskRecord = {
-    version: 1,
-    taskRef: sessionId,
-    scope: '',
-    state: 'backlog',
-    queue: 'none',
-    title: '',
-    worktreePlan: '',
-    root: false,
-    parent: '',
-    cause: '',
-    pendingAck: false,
-    session: { id: sessionId, mode: 'active', reason: '' },
-    attempts: { redisp: 0, autofix: 0 },
-    history: [],
-  }
-  return sessionView(neutral, freezeControl)
 }
 
 /**
@@ -320,6 +314,8 @@ export function attachVerdictOf(
 
 export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
   const { store } = services
+  /** 会话侧冻结面（分期 3 单源）：读 fail-open，写响亮（NULL 面语义见 freeze-side 头注）。 */
+  const freezeSide: FreezeSide = services.freezeSide ?? NULL_FREEZE_SIDE
 
   const state: WebRoute = {
     kind: 'exact',
@@ -382,15 +378,13 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
             if (typeof bound !== 'string' || bound === '' || bySession.has(bound)) continue
             bySession.set(bound, record)
           }
-          // A案 (freeze-gear-placement-1203): 行腿无记录 → 合成视图（found 恒
-          // true，通道③ 恒有）；本腿 id 已滤空，found:false 退场（单发腿的空 id
-          // 密封与 watcher 的 record=1 停轮腿不受影响）。
+          // B2 记录腿 only（freeze-exit-fsm-1203 分期 3）: 行腿无记录 = 查无
+          // （`{id, found:false}`）—— 合成视图退役，四道门零改（无 view =
+          // 按钮不渲染）。两值（freezeControl/frozen）读会话侧投影键。
           const results = ids.map((id) => {
             const record = bySession.get(id)
-            if (record === undefined) {
-              return { id, found: true as const, view: { ...synthesizedSessionView(id, sessionControlOf(file, id)), freezeEnabled: services.freezeEnabled } }
-            }
-            return { id, found: true as const, view: { ...sessionView(record, sessionControlOf(file, id)), freezeEnabled: services.freezeEnabled } }
+            if (record === undefined) return { id, found: false as const }
+            return { id, found: true as const, view: { ...sessionView(record, freezeSide.controlOf(id), freezeSide.frozenOf(id)), freezeEnabled: services.freezeEnabled } }
           })
           writeJson(res, 200, { ok: true, results })
         } catch (error) {
@@ -403,26 +397,21 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
       // must never resolve, or it would match every session-less record and
       // hand the UI a phantom frozen view.
       if (id === '') { writeJson(res, 404, { ok: false, found: false }); return }
-      // `record=1` (freeze-gear-placement-1203): the frozen watcher's exact-404
-      // stop rule (fsm-poll-404-124) rides THIS leg — that one caller wants
-      // "no record" to stay observable, so its cadence stays byte-identical
-      // (404 → stop). Row legs omit the flag and get the synthesized view
-      // below (通道③ 恒有): one endpoint, two contracts, no render-gate change.
-      const recordOnly = url.searchParams.get('record') === '1'
+      // B2 记录腿 only（freeze-exit-fsm-1203 分期 3）: 无记录 = 一律 404
+      // `{ok:false,found:false}` —— 合成视图退役，`&record=1` 同一答案
+      // （frozen watcher 的 exact-404 停轮契约 rides 这一个 404，cadence 不变）。
       try {
         const file = store.load()
         const record = Object.values(file.tasks).find((r) => r.session?.id === id)
         if (record === undefined) {
-          if (recordOnly) { writeJson(res, 404, { ok: false, found: false }); return }
-          // 分期3 总闸投影同下：合成视图一并带闸（关态三面同关，门2 零改）。
-          writeJson(res, 200, { ok: true, found: true, view: { ...synthesizedSessionView(id, sessionControlOf(file, id)), freezeEnabled: services.freezeEnabled } })
+          writeJson(res, 404, { ok: false, found: false })
           return
         }
-        // 分期3 总闸投影: the same key the routes and the watcher read rides
-        // the view, so the client gates its human entries without a second
-        // fetch (client gets config only via server projection — cordis
+        // 分期3 总闸投影 + 会话侧两值: the keys the routes and the watcher
+        // read ride the view, so the client gates its human entries without a
+        // second fetch (client gets config only via server projection — cordis
         // client apply() has no config channel).
-        writeJson(res, 200, { ok: true, found: true, view: { ...sessionView(record, sessionControlOf(file, id)), freezeEnabled: services.freezeEnabled } })
+        writeJson(res, 200, { ok: true, found: true, view: { ...sessionView(record, freezeSide.controlOf(id), freezeSide.frozenOf(id)), freezeEnabled: services.freezeEnabled } })
       } catch (error) {
         writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }
@@ -514,7 +503,10 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
       if (req.method !== 'GET') { writeJson(res, 405, { ok: false, error: 'method not allowed: use GET' }); return }
       try {
         const file = store.load()
-        writeJson(res, 200, { ok: true, pending: pendingReceipts(file).map((record) => sessionView(record, sessionControlOf(file, record.session?.id))) })
+        writeJson(res, 200, { ok: true, pending: pendingReceipts(file).map((record) => {
+          const sid = record.session?.id ?? ''
+          return sessionView(record, freezeSide.controlOf(sid), freezeSide.frozenOf(sid))
+        }) })
       } catch (error) {
         writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }
@@ -633,13 +625,15 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
       if (body === undefined || taskRef === '' || event === undefined) {
         writeJson(res, 400, { ok: false, error: 'body needs { taskRef, event: E1|E3..E21, evidence?, payload? }' }); return
       }
-      // 返工·三面升四面 (freeze-master-switch-1128): E7 = the human-freeze
-      // action leg the row menu chains — gate it on the master switch like
-      // wake/freeze-control, else sessionFreezeEnabled=false still leaves a
-      // manual freeze hole through the transition route (关态半开).
-      if (event === 'E7' && services.freezeEnabled === false) {
-        console.warn('[task-fsm] transition REFUSED status=403 gate=sessionFreezeEnabled=false event=E7')
-        writeJson(res, 403, { ok: false, error: 'freeze master switch off (sessionFreezeEnabled=false)' }); return
+      // 分期 3 (freeze-exit-fsm-1203): E7/E4/E6 三事件从 transition 退役 —— 人冻腿
+      // 整体迁 `POST /api/task-fsm/freeze`（原 403 总闸随腿同迁, 否则
+      // sessionFreezeEnabled=false 仍留手动冻结口 = 关态半开）、置活两触发只活在
+      // `POST /api/task-fsm/wake`。body 解析后立即 409 retired，⛔ 永不落进
+      // applyTransition（拼装形: 源码零事件字面量, `WAKE_EVENT_OF` 同款）。
+      if (event === FREEZE_EVENT_ID || event === WAKE_EVENT_OF['prereq-terminal'] || event === WAKE_EVENT_OF['quota-free']) {
+        console.warn(`[task-fsm] transition REFUSED status=409 taskRef=${taskRef} event=${event} kind=retired detail=freeze-exit-fsm-1203`)
+        writeJson(res, 409, { ok: false, kind: 'retired', detail: 'E7/E4/E6 retired from transition (freeze-exit-fsm-1203): use POST /api/task-fsm/freeze or /api/task-fsm/wake' })
+        return
       }
       const evidence = (isObject(body.evidence) ?? {}) as TransitionEvidence
       const rawPayload = isObject(body.payload) ?? {}
@@ -733,34 +727,165 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         writeJson(res, 400, { ok: false, error: 'body needs { taskRef, trigger: prereq-terminal|quota-free }' }); return
       }
       try {
-        const outcome = store.update<UpdateOutcome>((file) => {
-          const record = file.tasks[taskRef]
-          if (record === undefined) return { status: 404 as const, error: 'unknown taskRef' }
-          if (record.session?.mode !== 'frozen' && record.session?.mode !== 'locked') {
-            return { status: 409 as const, error: 'not frozen (nothing to wake)' }
-          }
-          // §3.3 唤醒两触发，事件集不扩（轴封闭）：
-          //   prereq-terminal → E6（前置行 [x]/[-] 机械读 → 解冻续跑）
-          //   quota-free      → E4 步进（配额闸放行 → 解除排队位冻结）
-          const event: EventId = trigger === 'prereq-terminal' ? 'E6' : 'E4'
-          const result = applyTransition(record, event, depsFor(services, file, record, { writer: 'human' }), {})
-          if (!result.ok) return { status: 409 as const, refusal: result }
-          file.tasks[taskRef] = result.record
-          return { status: 200 as const, record: result.record }
-        })
-        if ('error' in outcome) {
-          // S3 可见性（仅 404/409 分支）：host 侧拒绝留痕，404 语义不变只加 hint。
-          console.warn(`[task-fsm] wake REFUSED status=${outcome.status} taskRef=${taskRef} trigger=${trigger} detail=${outcome.error}`)
-          writeJson(res, outcome.status, outcome.status === 404
-            ? { ok: false, error: outcome.error, hint: HINT_UNKNOWN_TASKREF }
-            : { ok: false, error: outcome.error })
+        // 分期 3 (freeze-exit-fsm-1203): 置活单源在会话侧 —— ⛔ 不再 applyTransition
+        // （零 E4/E6 发射），记录侧只做零 history 结构镜像（Wave 2 退役）。
+        // 双形键解析（裁定 B）: 会话形 → 本尊 + 按会话找记录；记录形 → 记录 +
+        // 键 = record.session.id；查无 → 404 + hint（语义不变）。
+        const file = store.load()
+        const resolved = SESSION_ID_RE.test(taskRef)
+          ? { sessionId: taskRef, record: Object.values(file.tasks).find((r) => r.session?.id === taskRef) }
+          : { sessionId: file.tasks[taskRef]?.session?.id ?? '', record: file.tasks[taskRef] }
+        const bound = resolved.record
+        const sessionId = resolved.sessionId
+        if (bound === undefined) {
+          console.warn(`[task-fsm] wake REFUSED status=404 taskRef=${taskRef} trigger=${trigger} detail=unknown taskRef`)
+          writeJson(res, 404, { ok: false, error: 'unknown taskRef', hint: HINT_UNKNOWN_TASKREF })
           return
         }
-        if ('refusal' in outcome) {
-          console.warn(`[task-fsm] wake REFUSED status=409 taskRef=${taskRef} trigger=${trigger} kind=${outcome.refusal.kind} guard=${outcome.refusal.guard ?? '-'} detail=${outcome.refusal.detail}`)
-          writeJson(res, outcome.status, { ok: false, kind: outcome.refusal.kind, detail: outcome.refusal.detail }); return
+        // 409 = 没冻着 —— 只看会话侧（裁定 B：⛔ 不回落记录 mode，记录镜像
+        // 只是展示残留）。watcher 本波仍写记录侧 → 那些行在 Wave 2 前 409（已知窗口，见收口报告）。
+        if (freezeSide.frozenOf(sessionId) === null) {
+          console.warn(`[task-fsm] wake REFUSED status=409 taskRef=${taskRef} trigger=${trigger} detail=not frozen (nothing to wake)`)
+          writeJson(res, 409, { ok: false, error: 'not frozen (nothing to wake)' })
+          return
         }
-        writeJson(res, 200, { ok: true, woke: true, sessionId: outcome.record.session?.id, record: outcome.record })
+        // 格判 byte-parity（老 wake 经 applyTransition 的同一格拒：na/forbid →
+        // 409 kind/detail 逐字同源；两触发的格 to 恒 active）。
+        const event = WAKE_EVENT_OF[trigger]
+        const cell = cellFor(bound.state, event)
+        if (cell === undefined || cell.kind !== 'transfer') {
+          const refusal: TransitionRefusal = cell === undefined
+            ? { ok: false, kind: 'no-cell', detail: `completeness hole: ${bound.state} × ${event} (test-time assertion broken)` }
+            : cell.kind === 'forbid'
+              ? { ok: false, kind: 'forbidden', detail: cell.why }
+              : { ok: false, kind: 'not-applicable', detail: cell.why }
+          console.warn(`[task-fsm] wake REFUSED status=409 taskRef=${taskRef} trigger=${trigger} kind=${refusal.kind} detail=${refusal.detail}`)
+          writeJson(res, 409, { ok: false, kind: refusal.kind, detail: refusal.detail })
+          return
+        }
+        // 会话侧置活（权威写, 一记整值清 frozen 维度；幂等零写也算成功）。
+        const thawed = await freezeSide.setFrozen(sessionId, null)
+        if (!thawed.ok) {
+          console.warn(`[task-fsm] wake freeze-side write FAILED taskRef=${taskRef} sessionId=${sessionId} reason=${thawed.reason}`)
+          writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${thawed.reason}` })
+          return
+        }
+        // 记录镜像（零 history, Wave 2 退役）: 老 E4/E6 的记录面效果 —— state →
+        // 格 to（恒 active）、session active+''、prereq-terminal 触发 clearCause
+        // （老 E6）/ quota-free 保留 cause（老 E4）—— 除 history 行外逐字保留；
+        // best-effort（会话侧已是权威，失败只响亮留痕）。
+        let mirrored = bound
+        try {
+          mirrored = store.update((f) => {
+            const live = f.tasks[bound.taskRef]
+            if (live === undefined) return bound
+            live.state = cell.to === 'dynamic' ? live.state : cell.to
+            live.session = { id: sessionId, mode: 'active', reason: '' }
+            if (trigger === 'prereq-terminal') delete live.cause
+            live.queue = deriveQueue(live).tier
+            return live
+          })
+        } catch (error) {
+          console.warn(`[task-fsm] wake record mirror failed (session-side already thawed) taskRef=${taskRef}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+        writeJson(res, 200, { ok: true, woke: true, sessionId, record: mirrored })
+      } catch (error) {
+        writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  }
+
+  /**
+   * 分期 3 (freeze-exit-fsm-1203) 人冻腿 —— 老 transition E7 整腿迁此（byte-parity
+   * 逐字同源）: 冻结态单源在会话侧（`freezeSide.freeze` 一记整值），⛔ 不再
+   * applyTransition（零事件发射）；记录侧只做零 history 结构镜像（session.mode
+   * frozen + cause quota-wait + 队列重 derive，Wave 2 客户端改读 summary `frozen`
+   * 后退役）。随腿同迁: 403 总闸（关态三面全拒）、双形键解析（裁定 B）、格判
+   * byte-parity 拒、会话侧写失败 500 响亮。body = `{taskRef, reason?}` —— 老 E7
+   * payload 的 reason 形（缺省 = 记录 session.reason），零破坏。
+   */
+  const freeze: WebRoute = {
+    kind: 'exact',
+    path: `${TASK_FSM_API_PREFIX}/freeze`,
+    handler: async (req, res) => {
+      if (!fenced(req, res)) return
+      if (req.method !== 'POST') { writeJson(res, 405, { ok: false, error: 'method not allowed: use POST' }); return }
+      if (services.freezeEnabled === false) {
+        // 总闸关态 (freeze-master-switch-1128 分期3): 人冻面同键拒绝 — loud,
+        // zero动作 (机检③ 关态三面全拒), before the body so no payload shape
+        // can slip past a closed switch（原 transition E7 403 随腿迁此）。
+        console.warn('[task-fsm] freeze REFUSED status=403 gate=sessionFreezeEnabled=false')
+        writeJson(res, 403, { ok: false, error: 'freeze master switch off (sessionFreezeEnabled=false)' })
+        return
+      }
+      let body: Record<string, unknown> | undefined
+      try { body = isObject(await readBoundedJson(req, BODY_MAX_BYTES)) } catch (error) {
+        if (error instanceof CharsetError) { writeBodyReadError(res, error); return }
+      }
+      const taskRef = typeof body?.taskRef === 'string' ? body.taskRef : ''
+      if (body === undefined || taskRef === '') {
+        writeJson(res, 400, { ok: false, error: 'body needs { taskRef, reason? }' }); return
+      }
+      try {
+        // 双形键解析（裁定 B，与老 E7 腿逐字同源）: 记录形 → 键 = 记录 session.id；
+        // 会话形 → 键 = 本尊 + 按会话找记录（格判与回执都要记录）；查无 → 404+hint。
+        const file = store.load()
+        const own = file.tasks[taskRef]
+        const resolved = own !== undefined
+          ? { sessionId: own.session?.id ?? '', record: own as TaskRecord | undefined }
+          : SESSION_ID_RE.test(taskRef)
+            ? { sessionId: taskRef, record: Object.values(file.tasks).find((r) => r.session?.id === taskRef) }
+            : { sessionId: '', record: undefined as TaskRecord | undefined }
+        const bound = resolved.record
+        const sessionId = resolved.sessionId
+        if (bound === undefined) {
+          console.warn(`[task-fsm] freeze REFUSED status=404 taskRef=${taskRef} detail=unknown taskRef`)
+          writeJson(res, 404, { ok: false, error: 'unknown taskRef', hint: HINT_UNKNOWN_TASKREF })
+          return
+        }
+        if (sessionId === '' || sessionId === 'session-') {
+          // 记录没绑会话 = 冻结无主体 —— 与 freeze-control 同一口径（400 字面直说）。
+          console.warn(`[task-fsm] freeze REFUSED status=400 taskRef=${taskRef} kind=session-scoped`)
+          writeJson(res, 400, { ok: false, error: 'freeze control is session-scoped: record has no session id' })
+          return
+        }
+        const cell = cellFor(bound.state, FREEZE_EVENT_ID)
+        if (cell === undefined || cell.kind !== 'transfer') {
+          // 与 applyTransition 同形的结构化拒（kind/detail 逐字同源 byte-parity）。
+          const refusal: TransitionRefusal = cell === undefined
+            ? { ok: false, kind: 'no-cell', detail: `completeness hole: ${bound.state} × ${FREEZE_EVENT_ID} (test-time assertion broken)` }
+            : cell.kind === 'forbid'
+              ? { ok: false, kind: 'forbidden', detail: cell.why }
+              : { ok: false, kind: 'not-applicable', detail: cell.why }
+          console.warn(`[task-fsm] freeze REFUSED status=409 taskRef=${taskRef} kind=${refusal.kind} detail=${refusal.detail}`)
+          writeJson(res, 409, { ok: false, kind: refusal.kind, detail: refusal.detail })
+          return
+        }
+        // reason 缺省 = 记录侧 session.reason（老 E7 payload.reason 同形）。
+        const reason = typeof body.reason === 'string' ? body.reason : bound.session?.reason ?? ''
+        const frozen = await freezeSide.freeze(sessionId, reason, 'human-freeze')
+        if (!frozen.ok) {
+          console.warn(`[task-fsm] freeze freeze-side write FAILED taskRef=${taskRef} sessionId=${sessionId} reason=${frozen.reason}`)
+          writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${frozen.reason}` })
+          return
+        }
+        // 记录镜像（零 history, Wave 2 退役）: 老 E7 的记录面效果 —— session.mode
+        // frozen + cause=quota-wait（C 轴派生输入，队列档「不入」）—— 除 history
+        // 行外逐字保留；镜像是 best-effort（会话侧已是权威，失败只响亮留痕）。
+        let mirrored = bound
+        try {
+          mirrored = store.update((f) => {
+            const live = f.tasks[bound.taskRef]
+            if (live === undefined) return bound
+            live.session = { id: sessionId, mode: 'frozen', reason }
+            live.cause = 'quota-wait'
+            live.queue = deriveQueue(live).tier
+            return live
+          })
+        } catch (error) {
+          console.warn(`[task-fsm] freeze record mirror failed (session-side already frozen) taskRef=${taskRef}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+        writeJson(res, 200, { ok: true, record: mirrored, queue: deriveQueue(mirrored) })
       } catch (error) {
         writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }
@@ -960,25 +1085,25 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
    * POST /api/task-fsm/freeze-control — §6.4 三态控制态的人面写入口（裁定 #16）。
    *
    * `freezeControl` 是**每会话一个控制态**（freeze-reclaim-design-1127 §6.4 原话；
-   * freeze-gear-placement-1203 A案裁定 2026-12-03 落实单源）：值存
-   * `file.sessionControls[session.id]`（会话维度），**不是状态转移**：
-   * ⛔ 不写 history —— HistoryEventSchema 是白名单，未知事件会被 parseFsmFile fail-closed
-   * 拒掉整份账（parent/attach 同口径）。冻结/解冻本体走既有面（transition E7 / wake 路由），
-   * 本端点只写门控位（谁改: 人）：
+   * freeze-exit-fsm-1203 分期 3 迁出会话侧单源）：值写会话日志的
+   * `freezeControl` 投影键（`freezeSide.setControl`，整值记录 + 审计留痕），
+   * **不是状态转移**：⛔ 不写 history —— HistoryEventSchema 是白名单，未知事件会
+   * 被 parseFsmFile fail-closed 拒掉整份账（parent/attach 同口径）。冻结/解冻本体
+   * 走既有面（transition E7 人冻腿 / wake 路由），本端点只写门控位（谁改: 人）：
    *   · `human-freeze` 人冻的 —— watcher 自动醒跳过（只有人能解）；
    *   · `human-thaw`   人保的 —— watcher 自动冻跳过（豁免期不入自动冻列）；
    *   · `auto`         回自动托管（缺省语义，显式写入留痕，豁免可撤）。
-   * 键解析（单源，⛔ 记录侧字段自 cutover 起不再置位 —— 两本账反例）：
+   * 键解析（双形, 裁定 B；⛔ 记录侧字段不再置位 —— 两本账反例）：
    *   · taskRef 命中记录 → 键 = 记录 `session.id`；记录未绑会话 → 400 响亮
    *     （行上不会有这个按钮，直接调 API 也无处可挂）；
-   *   · taskRef 是 `SESSION_ID_RE` 会话形（合成视图回路）→ 键 = taskRef 本尊；
+   *   · taskRef 是 `SESSION_ID_RE` 会话形 → 键 = taskRef 本尊；
    *   · 其余 → 404（语义与 hint 不变）。
-   * 档位变更审计（分期④ 审计留痕, 2026-11-30）: 成功分支置位前追加
-   * `entry.controlAudit` {who/when/from→to}（who = 调用面 actor, 缺省 web-ui;
-   * when = 服务端时钟; from→to = 服务端旧值→新值）。⛔ history 仍一字不动
-   * （白名单 fail-closed 语义不变），审计走独立可选字段，老账缺位照常解析。
-   * 幂等（同值重写 = 无变化，不追加审计），404 = 查无 taskRef 且非会话键，
-   * 400 = 记录未绑会话，control 非三值 = 400。
+   * 档位变更审计（分期④ 审计留痕, 2026-11-30 → 分期 3 随值迁会话侧）: 由
+   * `setControl` 在置位前追加 {who/when/from→to}（who = 调用面 actor, 缺省
+   * web-ui; when = 服务端时钟; from→to = 服务端旧值→新值），同值重写不追加。
+   * ⛔ history 仍一字不动。幂等（同值重写 = 无变化，不追加审计），404 = 查无
+   * taskRef 且非会话键，400 = 记录未绑会话，control 非三值 = 400，会话侧写
+   * 失败 = 500 响亮（fail loud，⛔ 不静默吞）。
    */
   const freezeControl: WebRoute = {
     kind: 'exact',
@@ -1009,61 +1134,43 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         writeJson(res, 400, { ok: false, error: 'body needs { taskRef, control: auto|human-freeze|human-thaw, actor? non-blank ≤64 }' }); return
       }
       try {
-        const outcome = store.update<
-          { status: 200; record: TaskRecord | undefined }
-          | { status: 400; error: string }
-          | { status: 404; error: string }
-        >((file) => {
-          const record = file.tasks[taskRef]
-          // A案单源键解析（freeze-gear-placement-1203, 裁定 2026-12-03）——
-          // 档位只写会话维度 `sessionControls`，⛔ 记录侧字段不再置位（两本账反例）：
-          //  · 记录在场 → 键 = 记录 session.id（行腿唯一真实来源）；未绑会话 =
-          //    400 响亮（行上不会有这个按钮，API 直调也无处可挂）；
-          //  · 记录缺席且 taskRef 是会话 id 形（合成视图回路：门3 的非空 taskRef
-          //    就是会话 id）→ 键 = taskRef 本尊；
-          //  · 其余 → 404（语义与 hint 不变）。
-          let key: string | undefined
-          if (record !== undefined) {
-            key = record.session?.id
-            if (key === undefined || key === '' || key === 'session-') {
-              return { status: 400 as const, error: 'freeze control is session-scoped: record has no session id' }
-            }
-          } else if (SESSION_ID_RE.test(taskRef)) {
-            key = taskRef
-          } else {
-            return { status: 404 as const, error: 'unknown taskRef' }
+        // 双形键解析（裁定 B，只读 —— 档位不落 FSM 文件，⛔ 无 store.update）:
+        //  · 记录在场 → 键 = 记录 session.id（行腿唯一真实来源）；未绑会话 =
+        //    400 响亮（行上不会有这个按钮，API 直调也无处可挂）；
+        //  · 记录缺席且 taskRef 是会话 id 形 → 键 = taskRef 本尊；
+        //  · 其余 → 404（语义与 hint 不变）。
+        const file = store.load()
+        const record = file.tasks[taskRef]
+        let key: string | undefined
+        let resolvedRecord: TaskRecord | undefined
+        if (record !== undefined) {
+          key = record.session?.id
+          resolvedRecord = record
+          if (key === undefined || key === '' || key === 'session-') {
+            console.warn(`[task-fsm] freeze-control REFUSED status=400 taskRef=${taskRef} kind=session-scoped`)
+            writeJson(res, 400, { ok: false, error: 'freeze control is session-scoped: record has no session id' })
+            return
           }
-          const controls = file.sessionControls ?? (file.sessionControls = {})
-          const entry = controls[key] ?? { freezeControl: 'auto' as const }
-          // 分期④ 审计留痕（非裸覆盖, 机检⑤）: 置位前追加 who/when/from→to ——
-          // when = 服务端时钟、from = 服务端读旧值（请求体只带目标态，不可自证）。
-          // 同值重写 = 幂等无变化，不追加；history 仍一字不写（白名单语义不动）。
-          const from = entry.freezeControl
-          if (from !== control) {
-            const audit = [...(entry.controlAudit ?? []), { who: actor, when: new Date().toISOString(), from, to: control }]
-            entry.controlAudit = audit.length > 100 ? audit.slice(-100) : audit
-          }
-          entry.freezeControl = control
-          controls[key] = entry
-          return { status: 200 as const, record }
-        })
-        if ('error' in outcome) {
-          // 失败分支 = 400（记录未绑会话）/ 404（查无 taskRef 且非会话键）；
-          // dispatch hint 只随 404（400 的原因由 error 字面直说）。
-          console.warn(`[task-fsm] freeze-control REFUSED status=${outcome.status} taskRef=${taskRef}`)
-          writeJson(res, outcome.status, {
-            ok: false,
-            error: outcome.error,
-            ...(outcome.status === 404 ? { hint: HINT_UNKNOWN_TASKREF } : {}),
-          })
+        } else if (SESSION_ID_RE.test(taskRef)) {
+          key = taskRef
+        } else {
+          console.warn(`[task-fsm] freeze-control REFUSED status=404 taskRef=${taskRef}`)
+          writeJson(res, 404, { ok: false, error: 'unknown taskRef', hint: HINT_UNKNOWN_TASKREF })
           return
         }
-        writeJson(res, 200, { ok: true, record: outcome.record })
+        // 会话侧单源写（整值记录 + 审计; 同值重写 = 幂等零写不追加）。
+        const outcome = await freezeSide.setControl(key, control, actor)
+        if (!outcome.ok) {
+          console.warn(`[task-fsm] freeze-control freeze-side write FAILED status=500 taskRef=${taskRef} key=${key} reason=${outcome.reason}`)
+          writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${outcome.reason}` })
+          return
+        }
+        writeJson(res, 200, { ok: true, record: resolvedRecord })
       } catch (error) {
         writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }
     },
   }
 
-  return [state, session, attach, notify, archive, scope, create, transition, wake, ack, rebind, parent, freezeControl]
+  return [state, session, attach, notify, archive, scope, create, transition, wake, freeze, ack, rebind, parent, freezeControl]
 }

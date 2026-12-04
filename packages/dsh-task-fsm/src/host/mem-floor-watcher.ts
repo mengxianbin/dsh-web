@@ -1,33 +1,43 @@
 /**
- * Memory-floor watcher — the E7/E4 trigger on the §6.4 dual threshold
+ * Memory-floor watcher — the freeze/wake trigger on the §6.4 dual threshold
  * (freeze-reclaim-design-1127 分期3, 裁定 #16/#17; supersedes the single-line
  * floor trigger wired in mem-floor-freeze-wiring-1124).
  *
  * One low-frequency tick reads system free memory with `os.freemem()` — a
  * cheap synchronous syscall, **no child process is ever started** (reading
  * memory by spawning a subprocess is the availability gate's anti-pattern):
- *   · free < 进场线 800M, held ≥ 时间轴 30s  →  the EXISTING E7 transition
- *     freezes active sessions (D 轴 frozen mark, cause `quota-wait`);
+ *   · free < 进场线 800M, held ≥ 时间轴 30s  →  the freeze leg (the E7 cell's
+ *     record-face effects: D 轴 frozen mark, cause `quota-wait`), written
+ *     session-side by `freezeSide.freeze` since 分期 3 (E7 零发射);
  *   · 800M–1600M 中带 (dead band)  →  no action at all (新照常、旧排队);
- *   · free ≥ 唤醒线 1600M, held ≥ 30s  →  the EXISTING wake trigger
- *     `quota-free` (E4, §3.3 唤醒两触发) releases those freezes.
+ *   · free ≥ 唤醒线 1600M, held ≥ 30s  →  the wake leg (`quota-free`, §3.3
+ *     唤醒两触发), written session-side by `freezeSide.setFrozen(id, null)`
+ *     since 分期 3 (E4 零发射).
  * The 800M gap between the lines IS the hysteresis (进场与唤醒不来回抖,
  * 空间轴为主); the 30s hold is the anti-jitter auxiliary (时间轴为辅).
  * The old single line floor (total×10% = 1611M) no longer triggers anything —
  * it is still *reported* on every tick (地板值零改: the value itself and the
  * dispatch-side gate built on it are untouched).
  *
- * 三态 (§6.4, 裁定 #16): the control state is read from the SESSION-scoped
- * single source `file.sessionControls[session.id]`（freeze-gear-placement-1203
- * A案 cutover —— 记录侧字段已迁走，读口统一走 `sessionControlOf`）——
+ * 三态 (§6.4, 裁定 #16): the control state is read from the SESSION-side
+ * single source — `freezeSide.controlOf(sid)`（freeze-exit-fsm-1203 分期 3
+ * 读源改道: the session-scoped gear map and the record-side residue are gone,
+ * the projection key carries the gear and its 缺省分档 resolves through
+ * `defaultFreezeControl` — this module never writes its own default）——
  *   · `human-thaw`    豁免期不入自动冻列 (the freeze pass skips the row);
  *   · `human-freeze`  只有人能解 (the wake pass skips the row);
- *   · absent / `auto` 自动托管 (the machine manages both directions).
+ *   · `auto`          自动托管 (the machine manages both directions);
+ *   · 未设值 → 按会话类分档 (§6.2 缺省单源, never `?? 'auto'` in here).
  *
- * Hard boundaries (board row ⛔): the E event set is untouched — this module
- * only ever *emits* E7 and E4 — and no session body is killed (freeze = mark
- * + input hiding; reclamation of already-spawned subprocesses is natural
- * drain, documented in the construction doc).
+ * Hard boundaries (board row ⛔): the E event set is untouched AND this
+ * module **emits nothing any more** — since freeze-exit-fsm-1203 分期 3
+ * (§6.7.2 E 留表停发) both legs write the SESSION side through
+ * `freezeSide.freeze` / `freezeSide.setFrozen` and only keep a zero-history
+ * structural mirror on the record (`session.mode` / `cause` / `queue`) for
+ * the readers that still read `view.session.mode`; no state-machine event is
+ * emitted, no history row, no new event — and no session body is killed
+ * (freeze = mark + input hiding; reclamation of already-spawned subprocesses
+ * is natural drain, documented in the construction doc).
  *
  * Frequency is bounded by construction (period clamped to
  * ≥ `MIN_WATCH_PERIOD_MS`) and every read is held to `READ_BUDGET_MS`; an
@@ -57,12 +67,12 @@
  */
 import { performance } from 'node:perf_hooks'
 import { freemem, totalmem } from 'node:os'
-import { applyTransition } from '../core/fsm.ts'
-import { sessionControlOf } from '../core/schema.ts'
-import type { FsmFile, TaskRecord } from '../core/schema.ts'
+import { deriveQueue } from '../core/queue.ts'
+import { cellFor } from '../core/table.ts'
+import type { FsmFile, FreezeControl } from '../core/schema.ts'
 import type { FsmStore } from './store.ts'
-import { makeHostDeps } from './sources.ts'
 import { readAttentionTable, type AttentionTable } from './freeze-permission.ts'
+import { NULL_FREEZE_SIDE, type FreezeSide, type FreezeWriteResult } from './freeze-side.ts'
 import {
   buildOrderContext, EMPTY_ORDER_CONTEXT, freezeOrder, wakeOrder,
   type FreezeOrderContext, type FreezeRow,
@@ -140,9 +150,9 @@ export interface MemFloorTickInfo {
   zoneHeldMs: number
   /** Duration of the memory reads (ms, `performance.now()` — budget check). */
   readMs: number
-  /** taskRefs frozen by this tick (E7). */
+  /** taskRefs frozen by this tick (session side via `freezeSide.freeze`; zero history rows). */
   frozen: readonly string[]
-  /** taskRefs woken by this tick (E4 via the `quota-free` trigger). */
+  /** taskRefs woken by this tick (session side via `freezeSide.setFrozen(id, null)`). */
   woken: readonly string[]
   /** 三信号只读读数（分期4；空对象 = 无读数，绝不影响 verdict）。 */
   signals: FreezeSignalReadings
@@ -206,6 +216,15 @@ export interface MemFloorWatcherOptions {
    * 本文件保持零子进程（既有 D 反证 grep 续绿）。
    */
   killTick?: (input: KillTickInput) => KillTickResult
+  /**
+   * freeze-exit-fsm-1203 分期 3 写/读面单源（§6.2/§6.3 终态）: the session-side
+   * face both legs write (`freeze` / `setFrozen`) and the 三态读口 both legs
+   * read (`controlOf`). Default = {@link NULL_FREEZE_SIDE} — the fail-open
+   * face: reads answer 分档缺省 (`human-thaw` for an unknown class ⇒ this
+   * watcher freezes nothing, conservative) and writes answer loud in the
+   * background. Production wiring passes the plugin's real face (index.ts).
+   */
+  freezeSide?: FreezeSide
 }
 
 const MB = 1024 * 1024
@@ -245,6 +264,8 @@ export class MemFloorWatcher {
   private readonly tier1Path: string | null
   private readonly cancelRunning?: (sessionIds: readonly string[]) => void
   private readonly killTick: (input: KillTickInput) => KillTickResult
+  /** 会话侧冻结单源 (分期 3): 两腿写面 + 三态读口都走它（§6.2/§6.3 终态）. */
+  private readonly freezeSide: FreezeSide
   /**
    * 档2 kill 预算 (D7, in-memory only): streak counts consecutive kill
    * attempts while the water stays below the enter line; the zone leaving
@@ -288,6 +309,7 @@ export class MemFloorWatcher {
     // killTick 未配置 = 不执行（cancelRunning 同约：测试/降级面零副作用——
     // 真执行器会读真机 history 池，绝不能做默认值；生产接线在 index.ts）。
     this.killTick = options.killTick ?? ((input) => ({ state: input.state, killed: null, escalated: false }))
+    this.freezeSide = options.freezeSide ?? NULL_FREEZE_SIDE
     // 频率有界 (判据③ + D1): the period can never be configured below 10s.
     this.periodMs = Math.max(MIN_WATCH_PERIOD_MS, Math.floor(options.periodMs ?? DEFAULT_WATCH_PERIOD_MS))
     this.timeAxisMs = Math.max(0, Math.floor(options.timeAxisMs ?? DEFAULT_TIME_AXIS_MS))
@@ -334,7 +356,8 @@ export class MemFloorWatcher {
   /**
    * One watch tick: cheap read (sub-ms budget, fail-open) → §6.4 zone
    * (进场线 / 中带 / 唤醒线, 空间轴主判据) → 时间轴 hold check → at most one
-   * pass (E7 freeze below the enter line / E4 wake above the wake line).
+   * pass (freeze below the enter line / wake above the wake line — both
+   * written session-side, zero E emission since 分期 3).
    * @returns the tick's decision record (tests assert on it).
    */
   tick(): MemFloorTickInfo {
@@ -431,15 +454,16 @@ export class MemFloorWatcher {
     }
 
     if (zone === 'below-enter') {
-      // ——— ③ 进场线之下 → 既有 E7 转移落冻结位；行序 = §6.6.3 冻结序（D14 认稿）———
+      // ——— ③ 进场线之下 → 会话侧冻结（freeze-side 单源, ⛔ E7 零发射）；行序 = §6.6.3 冻结序（D14 认稿）———
       // 豁免（§6.2 权限表 / human-thaw / 写入·git grace）恒前置于排序；
       // 每拍取头 1 个（D4）；深线阀（D5）当拍全冻（唯一 documented 全冻形态）。
       const attention = this.readAttention()
       const declaredScopes = new Set(Object.keys(file.scopes))
-      // A案单源读口注入：human-thaw 豁免读 sessionControls（残值兜底在 isFreezeEligible 内）。
+      // 三态读源改道（分期 3）：human-thaw 豁免读会话侧 `freezeSide.controlOf`
+      // —— 缺省分档在 freeze-side 单源，⛔ 本文件不自立缺省。
       const orderCtx: FreezeOrderContext = {
         ...this.readOrderContextSafe(),
-        sessionControl: (sid) => sessionControlOf(file, sid),
+        sessionControl: (sid) => this.controlOfSession(sid),
       }
       const rows: FreezeRow[] = Object.entries(file.tasks).map(([taskRef, record]) => ({ taskRef, record }))
       const ordered = freezeOrder(rows, attention, declaredScopes, orderCtx)
@@ -447,14 +471,27 @@ export class MemFloorWatcher {
       const frozen: string[] = []
       for (const taskRef of take) {
         const record = file.tasks[taskRef]
-        const result = applyTransition(
-          record, 'E7', this.depsFor(file, record),
-          { reason: `内存让路：FreeMB ${Math.round(free / MB)} < 进场线 ${Math.round(ENTER_LINE_BYTES / MB)}M（mem-floor watcher${deepValve ? '·深线阀' : ''}）` },
+        const sessionId = record.session?.id ?? ''
+        // 格判 byte-parity（老 E7 经状态机转移的同一格拒）——表留、发射停：
+        // cell 不是 transfer = 这行这拍不冻（与旧行为逐字同）。
+        const cell = cellFor(record.state, 'E7')
+        if (sessionId === '' || cell === undefined || cell.kind !== 'transfer') continue
+        const reason = `内存让路：FreeMB ${Math.round(free / MB)} < 进场线 ${Math.round(ENTER_LINE_BYTES / MB)}M（mem-floor watcher${deepValve ? '·深线阀' : ''}）`
+        // 冻结态单源 = 会话侧（一记整值；机冻不带档位参数 ⇒ 不动三态）。
+        // tick 是同步面 ⇒ 写面 fire-and-forget，失败响亮留痕、下拍再判。
+        this.writeFreezeSide(
+          `freeze taskRef=${taskRef} sessionId=${sessionId}`,
+          this.freezeSide.freeze(sessionId, reason, undefined, 'mem-reclaim'),
         )
-        if (result.ok) {
-          file.tasks[taskRef] = result.record
-          frozen.push(taskRef)
-        }
+        // 记录镜像（零 history 结构镜像，badge/composer 等现读者靠它活，Wave 2 后退役）：
+        // 老 E7 的记录面效果 —— session.mode frozen + cause quota-wait + 队列重算 ——
+        // 除 history 行外逐字保留（⛔ 无 history 行）。
+        if (cell.to !== 'dynamic') record.state = cell.to
+        record.session = { id: sessionId, mode: 'frozen', reason }
+        record.cause = 'quota-wait'
+        record.queue = deriveQueue(record).tier
+        file.tasks[taskRef] = record
+        frozen.push(taskRef)
       }
       if (frozen.length > 0) this.store.save(file) // no write when nothing changed
       // 档2 kill (D7 K=3 / D12 每杀回读=下一拍水位 / #4 白名单 / #15 自账池)：
@@ -475,37 +512,71 @@ export class MemFloorWatcher {
       return this.emit({ ...base, free, total, floor, readMs, zoneHeldMs, verdict: 'below-enter', frozen })
     }
 
-    // ——— ④ 唤醒线之上（持续满轴）→ 既有 `quota-free` 唤醒（E4；只放 quota-wait 冻结行、非人工冻结锁行）———
+    // ——— ④ 唤醒线之上（持续满轴）→ 会话侧置醒（⛔ E4 零发射；只放 quota-wait 冻结行、非人工冻结锁行）———
     // 每拍取头 1 个（D3）；行序 = 同一 §6.6.3 键（持闸者优先醒 —— 先放行全机唯一大鼠）。
     const wakeTargets: FreezeRow[] = Object.entries(file.tasks)
       .filter(([, record]) =>
         record.cause === 'quota-wait'
         && (record.session?.mode === 'frozen' || record.session?.mode === 'locked')
-        && sessionControlOf(file, record.session?.id) !== 'human-freeze') // §6.4 三态: 只有人能解（A案单源读口）
+        && this.controlOfSession(record.session?.id) !== 'human-freeze') // §6.4 三态: 只有人能解（会话侧读口）
       .map(([taskRef, record]) => ({ taskRef, record }))
     const orderedWake = wakeOrder(wakeTargets, this.readOrderContextSafe())
     const woken: string[] = []
     for (const taskRef of orderedWake.slice(0, 1)) {
       const record = file.tasks[taskRef]
-      const result = applyTransition(record, 'E4', this.depsFor(file, record), {})
-      if (result.ok) {
-        file.tasks[taskRef] = result.record
-        woken.push(taskRef)
-      }
+      const sessionId = record.session?.id ?? ''
+      // 格判 byte-parity（老 E4 经状态机转移的同一格拒）：表留、发射停。
+      const cell = cellFor(record.state, 'E4')
+      if (sessionId === '' || cell === undefined || cell.kind !== 'transfer') continue
+      // 置醒单源 = 会话侧清冻（幂等）；记录镜像同拍清两处（mode → active、reason 清空）。
+      this.writeFreezeSide(
+        `wake taskRef=${taskRef} sessionId=${sessionId}`,
+        this.freezeSide.setFrozen(sessionId, null),
+      )
+      if (cell.to !== 'dynamic') record.state = cell.to
+      record.session = { id: sessionId, mode: 'active', reason: '' }
+      // 老 E4 只清冻结标，不动 cause（`quota-free` 保留配额因、`prereq` 归 E6 腿）。
+      record.queue = deriveQueue(record).tier
+      file.tasks[taskRef] = record
+      woken.push(taskRef)
     }
     if (woken.length > 0) this.store.save(file)
     return this.emit({ ...base, free, total, floor, readMs, zoneHeldMs, verdict: 'above-wake', woken })
   }
 
-  /** Guard deps for one record — parity with the route-side wiring (§2.4). */
-  private depsFor(file: FsmFile, record: TaskRecord) {
-    return makeHostDeps({
-      dshHome: this.dshHome,
-      file,
-      evidence: { writer: 'other' },
-      maxRedisp: this.maxRedisp,
-      redisp: record.attempts.redisp,
-    })
+  /**
+   * §6.4 三态读口（分期 3 读源改道, 单源 = 会话侧 `freezeSide.controlOf`，
+   * 永不 `undefined`）: no subject (undefined / `''`) answers `undefined` so the
+   * caller-side guard stays exact — ⛔ no `?? 'auto'` default is ever written
+   * here (分档缺省 lives in `defaultFreezeControl`, one function, freeze-side;
+   * 记录侧残值兜底 `?? record.freezeControl` 已随 Wave 2 下岗 = 偏离④).
+   * @param sessionId - the row's session id (any spelling) or undefined.
+   * @returns the row's control, or undefined when there is no subject.
+   */
+  private controlOfSession(sessionId: string | undefined): FreezeControl | undefined {
+    return typeof sessionId === 'string' && sessionId !== ''
+      ? this.freezeSide.controlOf(sessionId)
+      : undefined
+  }
+
+  /**
+   * One session-side write behind the synchronous tick face (分期 3 停发后的
+   * 写面): the session side is the authority, the tick never awaits it, and a
+   * refused / thrown write is logged loud and retried by the next tick's
+   * decision — the record mirror stays either way (it is what today's
+   * badge / composer readers see).
+   * @param context - what was being written (warn line prefix).
+   * @param write - the freeze-side promise already in flight.
+   */
+  private writeFreezeSide(context: string, write: Promise<FreezeWriteResult>): void {
+    void (async () => {
+      try {
+        const result = await write
+        if (!result.ok) console.warn(`[task-fsm] mem-floor freeze-side write REFUSED ${context}: ${result.reason}`)
+      } catch (error) {
+        console.warn(`[task-fsm] mem-floor freeze-side write FAILED ${context}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    })()
   }
 
   /**
