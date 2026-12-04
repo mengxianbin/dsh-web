@@ -34,6 +34,7 @@ import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { makeTaskFsmRoutes } from '../src/host/routes.ts'
 import { FsmStore } from '../src/host/store.ts'
+import { makeFakeFreezeSide, type FakeFreezeSide } from './freeze-side-fixture.ts'
 
 const SCOPE = 'content/tech/ai/dsh'
 const GATED_REF = 'content/tech/ai/dsh/tasks.md#freeze-gate-fixture'
@@ -93,7 +94,11 @@ async function get(route: Route, query: string): Promise<{ status: number; body:
 function setup(freezeEnabled: boolean) {
   const dir = mkdtempSync(join(tmpdir(), 'fsm-freeze-gate-'))
   const store = new FsmStore(join(dir, 'task-fsm-state.json'))
-  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled })
+  // 分期 3: a permissive fake face so open-state legs (E7 / wake) reach the
+  // handler's own verdict instead of the NULL face's loud 500 — the gate
+  // assertions below never consult it (403 fires before any face read/write).
+  const side: FakeFreezeSide = makeFakeFreezeSide()
+  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled, freezeSide: side })
   const byPath = (p: string): Route => {
     const route = routes.find((r) => r.path === p)
     if (route === undefined) throw new Error(`route missing: ${p}`)
@@ -102,6 +107,7 @@ function setup(freezeEnabled: boolean) {
   return {
     dir,
     store,
+    side,
     statePath: join(dir, 'task-fsm-state.json'),
     scope: byPath('/api/task-fsm/scope'),
     create: byPath('/api/task-fsm/create'),
@@ -255,10 +261,14 @@ describe('总闸开态 (freezeEnabled=true) — 同键全在', () => {
         event: 'E7',
         payload: { reason: '人工冻结（人冻 · 行尾三态下拉）' },
       })
-      // Same shape as the wake-open case: a seeded (queued) record has no
-      // legal E7 transfer, so the handler 409s — but never the gate's 403.
+      // Same shape as the wake-open case: the gate is the only difference —
+      // open state answers the handler's own verdict (active row → the
+      // 会话侧人冻腿 lands 200), never the switch's 403.
       expect(hit.status).not.toBe(403)
       expect([200, 409]).toContain(hit.status)
+      // 分期 3: the freeze body went through the face (zero E7 emission).
+      expect(t.side.freezeCalls.map((c) => c.sessionId)).toContain(SESSION_A)
+      expect(hit.body.ok).toBe(true)
     } finally {
       t.cleanup()
     }

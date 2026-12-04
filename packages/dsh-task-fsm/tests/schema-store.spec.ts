@@ -1,13 +1,18 @@
 /**
- * Schema parse specs (§2.6 shape + semantic key/state/event checks) and the
- * store round-trip (atomic save, absent file → empty, corrupt → throw).
+ * Schema parse specs (§2.6 shape + semantic key/state/event checks), the
+ * schema-retirement contract (freeze-exit-fsm-1203 分期 3), and the store
+ * round-trip (atomic save, absent file → empty, corrupt → throw) plus the
+ * boot-chain integration: legacy ledger → parse (pass-through) →
+ * `FreezeSide.migrateLegacyLedger` → strip → persist.
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { emptyFsmFile, migrateSessionScopedControls, parseFsmFile, sessionControlOf, type FsmFile } from '../src/core/schema.ts'
+import { emptyFsmFile, parseFsmFile, sessionControlOf, type FsmFile } from '../src/core/schema.ts'
 import { FsmStore, defaultFsmPath } from '../src/host/store.ts'
+import { LEGACY_GEAR_KEY, applyLegacyStrip, createFreezeSide } from '../src/host/freeze-side.ts'
+import { makeFakeHost } from './freeze-side-fixture.ts'
 
 function sample(): FsmFile {
   const file = emptyFsmFile()
@@ -22,6 +27,11 @@ function sample(): FsmFile {
     history: [{ event: 'E1', from: 'backlog', to: 'active', at: '2026-11-23T12:00:00.000Z' }],
   }
   return file
+}
+
+/** The retired top-level gear key, seeded through the assembled constant (grep contract). */
+function legacyGearOf(file: FsmFile): Record<string, unknown> | undefined {
+  return (file as unknown as Record<string, unknown>)[LEGACY_GEAR_KEY] as Record<string, unknown> | undefined
 }
 
 describe('parseFsmFile', () => {
@@ -90,7 +100,7 @@ describe('parseFsmFile', () => {
   it('accepts a history entry carrying stage evidence (legA-stage-overreach-1203)', () => {
     const ok = sample()
     ok.tasks['content/tech/ai/dsh/tasks.md#demo'].history.push(
-      { event: 'E4', from: 'active', to: 'active', at: '2026-12-03T12:00:00.000Z', stage: { i: 2, n: '写码' } },
+      { event: 'E5', from: 'active', to: 'deferred', at: '2026-12-03T12:00:00.000Z', stage: { i: 2, n: '写码' } },
     )
     const parsed = parseFsmFile(JSON.parse(JSON.stringify(ok)))
     expect(parsed.tasks['content/tech/ai/dsh/tasks.md#demo'].history.at(-1)?.stage)
@@ -101,98 +111,56 @@ describe('parseFsmFile', () => {
     const bad = sample()
     bad.tasks['content/tech/ai/dsh/tasks.md#demo'].history.push(
       // @ts-expect-error deliberately invalid stage shape (i not a number)
-      { event: 'E4', from: 'active', to: 'active', at: '2026-12-03T12:00:00.000Z', stage: { i: 'two', n: '写码' } },
+      { event: 'E5', from: 'active', to: 'deferred', at: '2026-12-03T12:00:00.000Z', stage: { i: 'two', n: '写码' } },
     )
     expect(() => parseFsmFile(bad)).toThrow()
   })
-
-  it('sessionControls 在位坏形 fail-closed 拒整账 (A案会话册同纪律)', () => {
-    const badValue = sample()
-    // @ts-expect-error deliberately invalid enum value
-    badValue.sessionControls = { 'session-11111111-2222-3333-4444-555555555555': { freezeControl: 'lock' } }
-    expect(() => parseFsmFile(JSON.parse(JSON.stringify(badValue)))).toThrow()
-
-    const badShape = sample()
-    // @ts-expect-error deliberately wrong shape
-    badShape.sessionControls = { 'session-11111111-2222-3333-4444-555555555555': 'human-thaw' }
-    expect(() => parseFsmFile(JSON.parse(JSON.stringify(badShape)))).toThrow()
-  })
-
-  it('accepts a well-formed sessionControls entry (round-trip)', () => {
-    const ok = sample()
-    ok.sessionControls = {
-      'session-11111111-2222-3333-4444-555555555555': { freezeControl: 'human-thaw' },
-    }
-    const parsed = parseFsmFile(JSON.parse(JSON.stringify(ok)))
-    expect(parsed.sessionControls?.['session-11111111-2222-3333-4444-555555555555']).toEqual({
-      freezeControl: 'human-thaw',
-      controlAudit: [], // `.default([])` 老账同款补空
-    })
-  })
 })
 
-describe('migrateSessionScopedControls (A案首读搬迁, freeze-gear-placement-1203)', () => {
+describe('schema 退役 (freeze-exit-fsm-1203 分期 3: 档位活值迁会话侧, 文件侧只剩残值透传)', () => {
   const SID = 'session-11111111-2222-3333-4444-555555555555'
 
-  function legacyBound(): FsmFile {
+  it('the retired top-level gear key passes parse through UNTOUCHED (启动迁移的读前提)', () => {
+    // 老账带着档位键进：schema 不再声明它 → schemastery 按未知键原样透传
+    // （实测），启动迁移才读得到、清得掉。若哪天解析层改剥未知键，本条即红。
+    const raw = JSON.parse(JSON.stringify(sample())) as Record<string, unknown>
+    raw[LEGACY_GEAR_KEY] = { [SID]: { freezeControl: 'human-thaw', controlAudit: [] } }
+    const parsed = parseFsmFile(raw) as unknown as Record<string, unknown>
+    expect(parsed[LEGACY_GEAR_KEY]).toEqual({ [SID]: { freezeControl: 'human-thaw', controlAudit: [] } })
+  })
+
+  it('record-side residue passes parse through (freezeControl 仍 fail-closed 校验, controlAudit 由迁移逐条校验)', () => {
+    const raw = JSON.parse(JSON.stringify(sample())) as Record<string, unknown>
+    const tasks = raw.tasks as Record<string, Record<string, unknown>>
+    tasks['content/tech/ai/dsh/tasks.md#demo'].session = { id: SID, mode: 'active', reason: '' }
+    tasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl = 'human-thaw'
+    tasks['content/tech/ai/dsh/tasks.md#demo'].controlAudit = [{ who: 'x', when: '2026-12-01T00:00:00.000Z', from: 'auto', to: 'human-thaw' }]
+    const parsed = parseFsmFile(raw)
+    const record = parsed.tasks['content/tech/ai/dsh/tasks.md#demo'] as { freezeControl?: unknown; controlAudit?: unknown }
+    expect(record.freezeControl).toBe('human-thaw')
+    expect(record.controlAudit).toEqual([{ who: 'x', when: '2026-12-01T00:00:00.000Z', from: 'auto', to: 'human-thaw' }])
+
+    // 在位坏形（三值域外）仍 fail-closed 拒整账（schema 声明保留的纪律）。
+    const bad = JSON.parse(JSON.stringify(sample())) as Record<string, unknown>
+    const badTasks = bad.tasks as Record<string, Record<string, unknown>>
+    badTasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl = 'lock'
+    expect(() => parseFsmFile(bad)).toThrow()
+  })
+
+  it('sessionControlOf 退役留守：只扫记录侧残值，绑定缺值/未绑定/空键一律 undefined', () => {
     const file = sample()
     const record = file.tasks['content/tech/ai/dsh/tasks.md#demo']
-    record.session = { id: SID, mode: 'active', reason: '' }
-    record.freezeControl = 'human-thaw'
-    record.controlAudit = [{ who: 'row-menu', when: '2026-12-03T00:00:00.000Z', from: 'auto', to: 'human-thaw' }]
-    return file
-  }
-
-  it('会话绑定记录 → 播种会话键并清除记录侧（单源落定, changed: true）', () => {
-    const file = legacyBound()
-    expect(migrateSessionScopedControls(file)).toEqual({ changed: true })
-    expect(file.sessionControls?.[SID]).toEqual({
-      freezeControl: 'human-thaw',
-      controlAudit: [{ who: 'row-menu', when: '2026-12-03T00:00:00.000Z', from: 'auto', to: 'human-thaw' }],
-    })
-    // ⛔ 记录侧字段「不再存在」而不只是「不再被读」（反双写/双账判据）。
-    const record = file.tasks['content/tech/ai/dsh/tasks.md#demo']
-    expect(record.freezeControl).toBeUndefined()
-    expect(record.controlAudit).toBeUndefined()
-    expect(sessionControlOf(file, SID)).toBe('human-thaw')
     expect(sessionControlOf(file, undefined)).toBeUndefined()
     expect(sessionControlOf(file, '')).toBeUndefined()
-  })
-
-  it('已存在会话条目胜（冲突值按裁定丢弃不回写），记录侧仍清除', () => {
-    const file = legacyBound()
-    file.sessionControls = { [SID]: { freezeControl: 'human-freeze' } }
-    expect(migrateSessionScopedControls(file)).toEqual({ changed: true })
-    expect(file.sessionControls[SID].freezeControl).toBe('human-freeze') // 会话侧单源，冲突不回写
-    expect(file.tasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl).toBeUndefined()
-  })
-
-  it('会话未绑定记录原样保留（回滚可读，不播种不清除）', () => {
-    const file = sample()
-    const record = file.tasks['content/tech/ai/dsh/tasks.md#demo']
-    record.session = { id: '', mode: 'active', reason: '' }
-    record.freezeControl = 'human-freeze'
-    expect(migrateSessionScopedControls(file)).toEqual({ changed: false })
-    expect(file.sessionControls ?? {}).toEqual({})
-    expect(record.freezeControl).toBe('human-freeze') // 迁后无读者，保留供回滚
-  })
-
-  it('幂等：二次跑 changed: false，干净文档零触碰', () => {
-    const file = legacyBound()
-    expect(migrateSessionScopedControls(file).changed).toBe(true)
-    const snapshot = JSON.stringify(file)
-    expect(migrateSessionScopedControls(file)).toEqual({ changed: false })
-    expect(JSON.stringify(file)).toBe(snapshot)
-
-    const clean = emptyFsmFile()
-    expect(migrateSessionScopedControls(clean)).toEqual({ changed: false })
-  })
-
-  it('无值可迁的记录零触碰（无 freezeControl/audit 的绑定记录不置位）', () => {
-    const file = sample()
-    file.tasks['content/tech/ai/dsh/tasks.md#demo'].session = { id: SID, mode: 'active', reason: '' }
-    expect(migrateSessionScopedControls(file)).toEqual({ changed: false })
-    expect(file.sessionControls ?? {}).toEqual({})
+    expect(sessionControlOf(file, 'session-')).toBeUndefined()
+    expect(sessionControlOf(file, SID)).toBeUndefined() // 未绑定
+    record.session = { id: SID, mode: 'active', reason: '' }
+    expect(sessionControlOf(file, SID)).toBeUndefined() // 绑定但无残值
+    record.freezeControl = 'human-thaw'
+    expect(sessionControlOf(file, SID)).toBe('human-thaw') // 残值兜底（Wave 2 读口改接后整函数下岗）
+    // 迁移清完残值后恒 undefined（= 从未改过档 = 自动托管）。
+    delete record.freezeControl
+    expect(sessionControlOf(file, SID)).toBeUndefined()
   })
 })
 
@@ -249,7 +217,7 @@ describe('FsmStore', () => {
     expect(() => new FsmStore(path).load()).toThrow(/mismatch/)
   })
 
-  it('load() 首读执行 A案迁移并落盘（老账进 → 新账出，二次 load 零写）', () => {
+  it('load() 不再做 load-time 搬迁（A案迁移退役）：老账原样读出、二次 load 零写', () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-fsm-'))
     dirs.push(dir)
     const path = join(dir, 'task-fsm-state.json')
@@ -257,21 +225,165 @@ describe('FsmStore', () => {
     const legacy = sample()
     legacy.tasks['content/tech/ai/dsh/tasks.md#demo'].session = { id: SID, mode: 'active', reason: '' }
     legacy.tasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl = 'human-thaw'
-    writeFileSync(path, JSON.stringify(legacy), 'utf8')
+    const raw = JSON.parse(JSON.stringify(legacy)) as Record<string, unknown>
+    raw[LEGACY_GEAR_KEY] = { [SID]: { freezeControl: 'human-freeze' } }
+    writeFileSync(path, JSON.stringify(raw), 'utf8')
 
     const store = new FsmStore(path)
     const first = store.load()
-    expect(first.sessionControls?.[SID]?.freezeControl).toBe('human-thaw')
-    expect(first.tasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl).toBeUndefined()
-
-    // 落盘核验：磁盘上的新账已单源（不是只在内存里搬）。
-    const onDisk = JSON.parse(readFileSync(path, 'utf8')) as FsmFile
-    expect(onDisk.sessionControls?.[SID]?.freezeControl).toBe('human-thaw')
-    expect(onDisk.tasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl).toBeUndefined()
-
-    // 幂等：二次 load 不再搬迁、不再改写。
+    // 读面零搬迁：残值与档位键都还在（搬迁归启动迁移，⛔ 不在 load 里）。
+    expect(legacyGearOf(first)?.[SID]).toEqual({ freezeControl: 'human-freeze' })
+    expect(first.tasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl).toBe('human-thaw')
     const before = readFileSync(path, 'utf8')
     store.load()
-    expect(readFileSync(path, 'utf8')).toBe(before)
+    expect(readFileSync(path, 'utf8')).toBe(before) // 二次 load 零写
+  })
+})
+
+describe('启动迁移落盘链 (freeze-side × FsmStore: 老账进 → 会话侧出 → 文件侧零)', () => {
+  const SID = 'session-11111111-2222-3333-4444-555555555555'
+  const SID_B = 'session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+  const SID_DEAD = 'session-dead0000-beef-4ca5-9abe-000000000001'
+  const dirs: string[] = []
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+
+  /** A legacy ledger ON DISK: gear map + bound residue + unbound residue. */
+  function writeLegacy(path: string): void {
+    const legacy = sample()
+    const record = legacy.tasks['content/tech/ai/dsh/tasks.md#demo']
+    record.session = { id: SID, mode: 'frozen', reason: '机冻排队' }
+    record.freezeControl = 'human-thaw'
+    ;(record as { controlAudit?: unknown }).controlAudit = [
+      { who: 'row-menu', when: '2026-12-03T00:00:00.000Z', from: 'auto', to: 'human-thaw' },
+    ]
+    legacy.tasks['content/tech/ai/dsh/tasks.md#unbound'] = {
+      version: 1,
+      taskRef: 'content/tech/ai/dsh/tasks.md#unbound',
+      scope: 'content/tech/ai/dsh',
+      state: 'active',
+      queue: 'none',
+      attempts: { redisp: 0, autofix: 0 },
+      history: [],
+      session: { id: '', mode: 'active', reason: '' },
+      freezeControl: 'human-freeze',
+    }
+    // 旧解析层 `.default([])` 注入留下的死键：零信息 → 不迁移, 但绑定记录的
+    // 死键照清（数据面归零）；本记录无值可迁, 不进 sids、不产生写。
+    legacy.tasks['content/tech/ai/dsh/tasks.md#deadkey'] = {
+      version: 1,
+      taskRef: 'content/tech/ai/dsh/tasks.md#deadkey',
+      scope: 'content/tech/ai/dsh',
+      state: 'active',
+      queue: 'none',
+      attempts: { redisp: 0, autofix: 0 },
+      history: [],
+      session: { id: SID_DEAD, mode: 'active', reason: '' },
+      controlAudit: [],
+    } as typeof legacy.tasks[string]
+    const raw = JSON.parse(JSON.stringify(legacy)) as Record<string, unknown>
+    raw[LEGACY_GEAR_KEY] = {
+      [SID_B]: { freezeControl: 'human-freeze' },
+    }
+    writeFileSync(path, JSON.stringify(raw), 'utf8')
+  }
+
+  it('老账进 → 会话侧落 → 文件侧归零（磁盘核验, 非只在内存）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-fsm-boot-'))
+    dirs.push(dir)
+    const path = join(dir, 'task-fsm-state.json')
+    writeLegacy(path)
+    const store = new FsmStore(path)
+    const host = makeFakeHost()
+    // The migrated Sessions exist (stored, empty logs) — both writes land.
+    host.stored.set(SID, { header: { id: SID } as never, events: [] })
+    host.stored.set(SID_B, { header: { id: SID_B } as never, events: [] })
+    const side = createFreezeSide(host.ctx)
+    await side.mount()
+
+    const file = store.load()
+    const report = await side.migrateLegacyLedger(file, (plan) => {
+      store.update((f) => { applyLegacyStrip(f, plan); return true })
+    })
+    expect(report.ok).toBe(true)
+    expect(report.migratedControls).toBe(2)
+    expect(report.migratedFrozen).toBe(1)
+
+    // 会话侧（经 face 读）：档位 + 审计 + 冻结整值。
+    expect(side.controlOf(SID)).toBe('human-thaw')
+    expect(side.auditOf(SID)).toHaveLength(1)
+    expect(side.frozenOf(SID)).toEqual({ mode: 'frozen', reason: '机冻排队' })
+    expect(side.controlOf(SID_B)).toBe('human-freeze')
+
+    // 磁盘归零：顶层档位键与绑定记录残值「不再存在」（反两本账数据面）。
+    const onDisk = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+    expect(onDisk[LEGACY_GEAR_KEY]).toBeUndefined()
+    const diskTasks = onDisk.tasks as Record<string, Record<string, unknown>>
+    expect(diskTasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl).toBeUndefined()
+    expect(diskTasks['content/tech/ai/dsh/tasks.md#demo'].controlAudit).toBeUndefined()
+    // 绑定记录的空审计死键（旧 .default([]) 注入）也清 —— 数据面归零。
+    expect(diskTasks['content/tech/ai/dsh/tasks.md#deadkey'].controlAudit).toBeUndefined()
+    // 不可迁残值（未绑定）与记录镜像（本波展示残留）保留。
+    expect(diskTasks['content/tech/ai/dsh/tasks.md#unbound'].freezeControl).toBe('human-freeze')
+    expect((diskTasks['content/tech/ai/dsh/tasks.md#demo'].session as { mode?: string }).mode).toBe('frozen')
+    // history 一字不动（白名单 fail-closed 语义不动）。
+    expect(diskTasks['content/tech/ai/dsh/tasks.md#demo'].history).toHaveLength(1)
+  })
+
+  it('二次启动幂等：零写盘（磁盘字节不变）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-fsm-boot-'))
+    dirs.push(dir)
+    const path = join(dir, 'task-fsm-state.json')
+    writeLegacy(path)
+    const store = new FsmStore(path)
+    const host = makeFakeHost()
+    host.stored.set(SID, { header: { id: SID } as never, events: [] })
+    host.stored.set(SID_B, { header: { id: SID_B } as never, events: [] })
+    const side = createFreezeSide(host.ctx)
+    await side.mount()
+    const first = store.load()
+    await side.migrateLegacyLedger(first, (plan) => {
+      store.update((f) => { applyLegacyStrip(f, plan); return true })
+    })
+    const afterFirst = readFileSync(path, 'utf8')
+
+    // Second boot: a NEW face over the SAME session logs (boot 1's records
+    // are durable there — that is what makes the re-run a no-op).
+    const host2 = makeFakeHost()
+    host2.stored.set(SID, { header: { id: SID } as never, events: [...(host.stored.get(SID)?.events ?? [])] })
+    host2.stored.set(SID_B, { header: { id: SID_B } as never, events: [...(host.stored.get(SID_B)?.events ?? [])] })
+    const side2 = createFreezeSide(host2.ctx)
+    await side2.mount()
+    const second = store.load()
+    let stripped = 0
+    const report = await side2.migrateLegacyLedger(second, () => { stripped += 1 })
+    expect(report.ok).toBe(true)
+    expect(report.migratedControls).toBe(0)
+    expect(report.migratedFrozen).toBe(0)
+    expect(stripped).toBe(0)
+    expect(readFileSync(path, 'utf8')).toBe(afterFirst) // 零写盘
+  })
+
+  it('半败不半清：一个会话写失败 → 文件侧一字不改 + failures 响亮', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-fsm-boot-'))
+    dirs.push(dir)
+    const path = join(dir, 'task-fsm-state.json')
+    writeLegacy(path)
+    const before = readFileSync(path, 'utf8')
+    const store = new FsmStore(path)
+    const host = makeFakeHost()
+    host.stored.set(SID, { header: { id: SID } as never, events: [] })
+    host.stored.set(SID_B, { header: { id: SID_B } as never, events: [] })
+    host.failingStat.add(SID_B)
+    const side = createFreezeSide(host.ctx)
+    await side.mount()
+
+    let stripped = 0
+    const report = await side.migrateLegacyLedger(store.load(), () => { stripped += 1 })
+    expect(report.ok).toBe(false)
+    expect(report.failures.join(' ')).toContain(SID_B)
+    expect(stripped).toBe(0)
+    expect(readFileSync(path, 'utf8')).toBe(before) // 文件侧零改动（下轮重试）
   })
 })

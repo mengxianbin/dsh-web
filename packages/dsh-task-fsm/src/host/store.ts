@@ -20,7 +20,7 @@
 
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { emptyFsmFile, migrateSessionScopedControls, parseFsmFile, type FsmFile } from '../core/schema.ts'
+import { emptyFsmFile, parseFsmFile, type FsmFile } from '../core/schema.ts'
 
 /** The state file lives flat under the DSH home (回执 state-file-name). */
 export function defaultFsmPath(dshHome: string): string {
@@ -122,20 +122,11 @@ export class FsmStore {
       throw new Error(`task-fsm-state.json: invalid JSON (${error instanceof Error ? error.message : String(error)})`, { cause: error })
     }
     const file = parseFsmFile(parsed)
-    // A案 cutover (freeze-gear-placement-1203): the first load after deploy
-    // migrates record-level control state into the session-scoped map and
-    // persists the cleanup —— 单源落定（记录侧字段必须停止存在，验收反例禁
-    // 两本账）。A failed persist never breaks the read face: the in-memory
-    // document is already migrated, and the next load retries the cleanup.
-    let memoKey = key
-    if (migrateSessionScopedControls(file).changed) {
-      try {
-        this.save(file)
-        memoKey = this.fingerprint() // migration rewrote the file: re-key the memo
-      } catch (error) {
-        console.warn(`[task-fsm] session-control migration persist failed (retried next load): ${error instanceof Error ? error.message : String(error)}`)
-      }
-    }
+    // 分期 3：A案 load-time 搬迁（`migrateSessionScopedControls`）已退役 ——
+    // 档位活值单源在会话侧，老账（顶层档位键 + 记录侧残值）由启动一次性迁移
+    // `FreezeSide.migrateLegacyLedger` 处理（半败不半清，失败留文件下轮重试）。
+    // 解析层对未知顶层键原样透传，老账的档位键因此照常读得到。
+    const memoKey = key
     // Only a fully validated document may be memoized, and only as an
     // independent copy. A throw above leaves the cache empty, so a corrupt
     // ledger keeps failing loudly on every read.

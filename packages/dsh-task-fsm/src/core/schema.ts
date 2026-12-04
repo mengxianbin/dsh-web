@@ -18,43 +18,16 @@ export type QueueTier = 'none' | 'red' | 'yellow'
 export type SessionMode = 'active' | 'frozen' | 'locked'
 
 /**
- * 冻结控制态（§6.4 三态，裁定 #16）: per-record machine-authority pin.
+ * 冻结控制态（§6.4 三态，裁定 #16）: per-session machine-authority pin.
  *   · `auto`（缺省 = 自动托管）— 机器按 §6.2 权限表 + 双阈值该冻冻该醒醒;
  *   · `human-freeze`（人工冻结）— 人冻的，机器自动醒一律跳过（只有人能解）;
  *   · `human-thaw`（人工解冻）— 人保的豁免期，机器自动冻一律跳过（可撤回 auto）.
- * 落 TaskRecord 顶层（⛔ 不落 session 节点 — E4/E7 会整节点重建，附加字段会丢）。
+ * ⚠️ 活值已迁会话侧（freeze-exit-fsm-1203 分期 3：`host/freeze-side.ts` 的
+ * `freezeControl` 投影键，单源 = 会话日志）。本类型仅供 ①记录侧迁移只读残值
+ * ②freeze-order / mem-floor-watcher 的 Wave 2 读口改造期编译 —— ⛔ 没有任何
+ * 写面置位记录侧字段（两本账反例）。
  */
 export type FreezeControl = 'auto' | 'human-freeze' | 'human-thaw'
-
-/**
- * 档位变更审计条目（freeze-master-switch-1128 分期④ 审计留痕，2026-11-30）:
- * `POST /freeze-control` 成功分支在置位前追加一条 — who（调用面）/ when（服务端
- * 时钟）/ from→to（服务端读旧值，非请求体）。⛔ 不进 history（HistoryEventSchema
- * 白名单 fail-closed 语义不动），独立可选字段：老账缺位照常解析，坏形在位则
- * fail-closed 拒整账。同值重写（幂等无变化）不追加。
- */
-export interface ControlAuditEntry {
-  who: string
-  when: string
-  from: FreezeControl
-  to: FreezeControl
-}
-
-/**
- * 会话维度档位条目（freeze-gear-placement-1203 A案，裁定回执 2026-12-03：
- * 「A · 档位记到会话身上」+ ②语义契约读、落点归④）: the ONE home of the §6.4
- * control state after the cutover — keyed by session id (`session-<uuid>`),
- * "每会话一个控制态"（freeze-reclaim-design-1127 §6.4）的字面落法。
- * `freezeControl` 必填（条目存在 = 显式改过档；缺位会话 = 从未改过 = 自动托管）；
- * `controlAudit` = 分期④ 审计留痕随迁（同值重写不追加语义不变）。
- * 记录侧 `freezeControl`/`controlAudit` 自此为**迁移只读残值**：
- * `migrateSessionScopedControls` 首读搬迁并清除记录侧 —— ⛔ 代码不再向记录侧
- * 写档位（验收反例：档位改挂会话却留 FSM 旧字段双写 = 两本账）。
- */
-export interface SessionControlEntry {
-  freezeControl: FreezeControl
-  controlAudit?: ControlAuditEntry[]
-}
 
 /**
  * Rebind pseudo-events (fsm-rebind-1126, 设计 §3.1 换绑原子事件): history-only
@@ -141,15 +114,15 @@ export interface TaskRecord {
   /**
    * 冻结控制态（§6.4 三态，裁定 #16）；缺省 = 自动托管。
    *
-   * ⚠️ 迁移只读残值（freeze-gear-placement-1203 A案 cutover）：活值已迁
-   * `file.sessionControls[session.id]`（会话维度单源），本字段仅保留 schema
-   * 位让**迁移前的老账**照常解析 —— `migrateSessionScopedControls` 首读把
-   * 会话绑定记录的值搬走并清除；⛔ 任何写面不再置位本字段（两本账反例）。
+   * ⚠️ 迁移只读残值（freeze-exit-fsm-1203 分期 3）：活值已迁**会话侧**
+   * （`host/freeze-side.ts` 的 `freezeControl` 投影键，单源 = 会话日志）。
+   * 本字段只让**迁移前的老账**照常解析 —— 启动迁移
+   * （`FreezeSide.migrateLegacyLedger` → `applyLegacyStrip`）首读把绑定记录的
+   * 值搬走并清除；⛔ 任何写面不再置位本字段（两本账反例）。
    * 会话未绑定记录的残值不可迁（本地 0 案例）、迁后无读者，保留供回滚可读。
+   * Wave 2 随 freeze-order / mem-floor-watcher 读口改造一并删型。
    */
   freezeControl?: FreezeControl
-  /** 档位变更审计（分期④ 审计留痕）：随 `freezeControl` 同批迁 `sessionControls` 条目（同值不记语义不变）；记录侧同为迁移只读残值。 */
-  controlAudit?: ControlAuditEntry[]
   session?: SessionNode
   attempts: { redisp: number; autofix: number }
   history: HistoryEntry[]
@@ -168,13 +141,6 @@ export interface FsmFile {
   version: 1
   scopes: Record<string, ScopeDecl>
   tasks: Record<string, TaskRecord>
-  /**
-   * 会话维度档位单源（freeze-gear-placement-1203 A案）: session id
-   * (`session-<uuid>`) → §6.4 control state。缺位 = 该会话从未改过档 =
-   * 自动托管（与记录侧缺省语义同读法）。解析层 `.default({})` 补空表，
-   * 手写字面量可省（消费侧 `?? {}`）。
-   */
-  sessionControls?: Record<string, SessionControlEntry>
 }
 
 const StateSchema = z.union(STATES.map((s) => z.const(s)) as [ReturnType<typeof z.const>, ...ReturnType<typeof z.const>[]])
@@ -204,24 +170,6 @@ const HistorySchema = z.object({
   stage: z.union([z.object({ i: z.number(), n: z.string() })]),
 })
 
-/** 档位变更审计（分期④）：三值域 fail-closed（ControlAuditEntry 同形）。 */
-const ControlAuditSchema = z.object({
-  who: z.string(),
-  when: z.string(),
-  from: z.union([z.const('auto'), z.const('human-freeze'), z.const('human-thaw')]),
-  to: z.union([z.const('auto'), z.const('human-freeze'), z.const('human-thaw')]),
-})
-
-/**
- * 会话维度档位条目 schema（A案单源）：在位坏形（freezeControl 三值域外）
- * fail-closed 拒整账 —— 与记录侧字段同纪律；`controlAudit` 缺位补 `[]`
- * （老账解析同款 `.default([])`）。
- */
-const SessionControlEntrySchema = z.object({
-  freezeControl: z.union([z.const('auto'), z.const('human-freeze'), z.const('human-thaw')]),
-  controlAudit: z.array(ControlAuditSchema).default([]),
-})
-
 const SessionSchema = z.object({
   id: z.string(),
   mode: ModeSchema,
@@ -241,11 +189,11 @@ const RecordSchema = z.object({
   cause: z.string(),
   pendingAck: z.boolean(),
   // §6.4 三态（裁定 #16）：缺省缺位 = 自动托管；在位则必须是三值之一（fail-closed）。
+  // ⚠️ 迁移只读残值（分期 3）：活值在会话侧 `freezeControl` 投影键；本声明只为
+  // 老账坏值 fail-closed，⛔ 写面永不再置位。`controlAudit` 声明已删（分期 3）：
+  // 老账残值按未知键透传，由启动迁移逐条 zod 校验后搬走再清 —— 解析层不再
+  // `.default([])` 注入，数据面才真正归零。
   freezeControl: z.union([z.const('auto'), z.const('human-freeze'), z.const('human-thaw')]),
-  // 分期④ 审计留痕（2026-11-30）：档位变更 who/when/from→to。`.default([])` 与
-  // history 同款（老账解析补空数组）；在位坏形（from/to 三值域外）fail-closed 拒
-  // 整账；who/when 缺失由路由写入侧保证（机检⑤ 测试断言在场）。
-  controlAudit: z.array(ControlAuditSchema).default([]),
   session: SessionSchema,
   attempts: z.object({ redisp: z.number().default(0), autofix: z.number().default(0) }),
   history: z.array(HistorySchema).default([]),
@@ -267,8 +215,6 @@ export interface FsmFileShape {
   version: 1
   scopes: Record<string, ScopeDecl>
   tasks: Record<string, TaskRecord>
-  /** A案会话维度档位（缺位解析补 `{}；手写字面量可省）。 */
-  sessionControls?: Record<string, SessionControlEntry>
 }
 
 /** Schema-level parse (structure + enum domains). Throws on violation. */
@@ -276,7 +222,8 @@ export const FsmFileSchema: z<FsmFileShape> = z.object({
   version: z.const(1),
   scopes: z.dict(ScopeSchema, z.string()).default({}),
   tasks: z.dict(RecordSchema, z.string()).default({}),
-  sessionControls: z.dict(SessionControlEntrySchema, z.string()).default({}),
+  // 分期 3：A案会话档位键（顶层）已退役 —— schema 不再声明。老账遗留键由
+  // schemastery 按未知键透传（实测），启动迁移读它、清它（见 freeze-side）。
 }) as z<FsmFileShape>
 
 /**
@@ -329,58 +276,30 @@ export function parseFsmFile(raw: unknown): FsmFile {
 
 /**
  * An empty file document (store creation default).
- * @returns `{ version: 1, scopes: {}, tasks: {}, sessionControls: {} }`.
+ * @returns `{ version: 1, scopes: {}, tasks: {} }`.
  */
 export function emptyFsmFile(): FsmFile {
-  return { version: 1, scopes: {}, tasks: {}, sessionControls: {} }
+  return { version: 1, scopes: {}, tasks: {} }
 }
 
 /**
- * Cutover migration（freeze-gear-placement-1203 A案，裁定 2026-12-03）:
- * move every **session-bound** record-level `freezeControl` / `controlAudit`
- * into `sessionControls[session.id]` and CLEAR the record side —— 单源落定：
- * 记录侧字段必须「不再存在」而不只是「不再被读」（验收反例：改挂会话却留
- * FSM 旧字段双写 = 两本账）。
+ * 退役留守读口（freeze-exit-fsm-1203 分期 3）—— ⚠️ Wave 2 一次性下岗。
  *
- * 规则（幂等；`changed: false` = 干净文档零写）：
- *  · 会话绑定记录 → 播种 `sessionControls[sid]`（**已存在条目胜** —— 会话侧
- *    单源，冲突值按裁定丢弃不回写），随后删除记录侧两字段；
- *  · 会话**未**绑定记录 → 原样保留（本地 0 案例；迁后无读者，保留供回滚可读，
- *    不播种也不清除）；
- *  · 无值可迁的记录零触碰（`changed` 不置位 → 不触发落盘）。
+ * 分期 3 后活值单源 = 会话侧 `freeze-control` 投影键（`host/freeze-side.ts`），
+ * 本函数只剩**记录侧迁移只读残值**的兜底扫描：启动迁移清完残值后恒返回
+ * `undefined`（= 从未改过档 = 自动托管）。`mem-floor-watcher` / `freeze-order`
+ * 的读口在 Wave 2 改接 `FreezeSide.controlOf` 后，本函数与其残值扫描一并删除
+ * （⛔ 现在删 = 那两文件编译不过，它们是下一 wave 的归属）。
  *
- * @param file - 已过 `parseFsmFile` 的文档（原地变换）。
- * @returns whether anything changed（store.load 据此决定是否落盘）。
- */
-export function migrateSessionScopedControls(file: FsmFile): { changed: boolean } {
-  let changed = false
-  for (const record of Object.values(file.tasks)) {
-    const hadControl = record.freezeControl !== undefined
-    const hadAudit = record.controlAudit !== undefined && record.controlAudit.length > 0
-    if (!hadControl && !hadAudit) continue
-    const sid = record.session?.id ?? ''
-    if (sid === '' || sid === 'session-') continue // session-less residue: keep, never migrate
-    const controls = file.sessionControls ?? (file.sessionControls = {})
-    if (controls[sid] === undefined) {
-      const entry: SessionControlEntry = { freezeControl: record.freezeControl ?? 'auto' }
-      if (hadAudit) entry.controlAudit = record.controlAudit
-      controls[sid] = entry
-    }
-    if (hadControl) delete record.freezeControl
-    if (hadAudit) delete record.controlAudit
-    changed = true
-  }
-  return { changed }
-}
-
-/**
- * 会话维度档位读口（A案单源）—— routes 读面 / mem-floor-watcher 门控 /
- * 归档推导共用同一入口，杜绝第二处直读记录侧字段。
  * @param file - the loaded ledger.
- * @param sessionId - `session-<uuid>`；缺位 / 空 / 半截前缀 = 无档位（undefined = 自动托管）。
- * @returns the control state, or undefined when the session never set one.
+ * @param sessionId - `session-<uuid>`；缺位 / 空 / 半截前缀 / 无绑定记录 = undefined。
+ * @returns the record-side residue control, or undefined when nothing remains.
  */
 export function sessionControlOf(file: FsmFile, sessionId: string | undefined): FreezeControl | undefined {
   if (sessionId === undefined || sessionId === '' || sessionId === 'session-') return undefined
-  return file.sessionControls?.[sessionId]?.freezeControl
+  for (const record of Object.values(file.tasks)) {
+    if (record.session?.id !== sessionId) continue
+    if (record.freezeControl !== undefined) return record.freezeControl
+  }
+  return undefined
 }

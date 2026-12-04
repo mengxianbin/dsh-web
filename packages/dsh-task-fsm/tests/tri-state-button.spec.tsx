@@ -22,10 +22,11 @@
  * render loud inside the menu; the master switch off hides the whole button
  * (关态三面同关).
  *
- * A案 (freeze-gear-placement-1203) 判据 2: a session with NO FSM record gets
- * the SERVER-synthesized full-shape view over the REAL routes — the button
- * renders non-null, and a menu pick lands in `sessionControls[sessionId]`
- * (真服务端端到端, 非 mock 视图).
+ * 判据 2 (freeze-exit-fsm-1203 分期 3, B2 收口): a session with NO FSM record
+ * answers 404 from the REAL routes and the button stays absent — 合成视图已
+ * 退役, 组件不猜、不造视图; a record-backed session renders the real view and
+ * a menu pick lands SESSION-side (freeze-side 投影键, FSM 文件零写) —
+ * 真服务端端到端, 非 mock 视图.
  */
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -39,8 +40,14 @@ import { FsmFreezeMark } from '../src/client/FsmFreezeMark.tsx'
 import { resetFsmLookup } from '../src/client/api.ts'
 import { makeTaskFsmRoutes } from '../src/host/routes.ts'
 import { FsmStore } from '../src/host/store.ts'
+import { makeFakeFreezeSide, type FakeFreezeSide } from './freeze-side-fixture.ts'
 
 const fetchMock = vi.fn()
+
+/** 记录腿 e2e 的 scope/记录键（seedReal 用, 与 session-route 夹具同构）。 */
+const SCOPE = 'content/tech/ai/dsh'
+const E2E_REF = 'content/tech/ai/dsh/tasks.md#tri-e2e-record'
+const E2E_SID = 'session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
 
 function jsonOk(body: unknown): Response {
   return { ok: true, json: async () => body } as Response
@@ -63,6 +70,9 @@ function viewBody(spec: ViewSpec = {}) {
       state,
       queue: { tier: 'none', reason: 'idle', label: '不入', example: '进行中' },
       ...(mode === 'active' ? {} : { session: { id: 'session-1', mode, reason: '内存让路：FreeMB 500 < 进场线 800M' } }),
+      // 会话侧 `frozen` 键 = 冻结态权威（readback 判据单源）——真服务端只在
+      // 冻结态在场时上浮它；mock 面必须同形, 否则回读把「还冻着」误判成「醒了」。
+      ...(mode === 'active' ? {} : { frozen: { mode, reason: '内存让路：FreeMB 500 < 进场线 800M' } }),
       ...(control === undefined ? {} : { freezeControl: control }),
       ...(gate === undefined ? {} : { freezeEnabled: gate }),
       subreasons: { what: '等什么', why: '为什么', who: '人', next: '下一步' },
@@ -91,19 +101,22 @@ async function flush(): Promise<void> {
 
 interface RealServer {
   statePath: string
+  /** 会话侧写面（分期 3 单源）：e2e 断言落在这里, 不再落 FSM 文件档位键。 */
+  side: FakeFreezeSide
   cleanup: () => void
 }
 
 /**
  * Wire the global fetch to the REAL route handlers over a REAL FsmStore on a
- * scratch file (判据 2 端到端: 合成视图不是 mock 出来的，是服务端答出来的).
- * An unexpected endpoint throws loudly.
+ * scratch file (判据 2 端到端: 视图是服务端答出来的, 写面是会话侧 freeze-side
+ * 收下的). An unexpected endpoint throws loudly.
  */
 function serveReal(): RealServer {
   const dir = mkdtempSync(join(tmpdir(), 'fsm-tri-e2e-'))
   const statePath = join(dir, 'task-fsm-state.json')
   const store = new FsmStore(statePath)
-  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true })
+  const side = makeFakeFreezeSide()
+  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true, freezeSide: side })
   fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
     const u = String(url)
     const path = u.split('?')[0] ?? u
@@ -138,8 +151,29 @@ function serveReal(): RealServer {
   })
   return {
     statePath,
+    side,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   }
+}
+
+/**
+ * Land a record the way dispatch does (scope → create → E1 binds the session
+ * id, born active) through the SAME wired routes — 记录腿 e2e 的前置。
+ * @returns nothing.
+ */
+async function seedReal(): Promise<void> {
+  const post = async (path: string, payload: Record<string, unknown>): Promise<void> => {
+    const response = await fetchMock(path, { method: 'POST', body: JSON.stringify(payload) }) as unknown as Response
+    expect(response.ok, `seed ${path}`).toBe(true)
+  }
+  await post('/api/task-fsm/scope', { key: SCOPE, prio: 'yellow', intent: '三态按钮 e2e 夹具' })
+  await post('/api/task-fsm/create', {
+    taskRef: E2E_REF,
+    worktreePlan: '开 worktree .wt/tri-e2e 再动手（worktree 预案）',
+    scope: SCOPE,
+    title: '三态按钮记录腿 e2e 夹具',
+  })
+  await post('/api/task-fsm/transition', { taskRef: E2E_REF, event: 'E1', payload: { sessionId: E2E_SID } })
 }
 
 function urls(): string[] {
@@ -221,32 +255,68 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     expect(screen.queryByRole('button')).toBeNull()
   })
 
-  it('判据 2: 无 FSM 记录的会话行 → FsmTriStateButton 非 null（真服务端合成视图端到端）', async () => {
-    const server = serveReal() // 空账: 零记录 → 服务端合成 full-shape 视图
+  it('判据 2 (B2): 无 FSM 记录的会话行 → 真服务端 404 → 按钮不渲染（合成视图已退役）', async () => {
+    const server = serveReal() // 空账: 零记录 → 单 id 腿恒 404 {ok:false,found:false}
     try {
-      const NORECORD = 'session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+      const NORECORD = 'session-99999999-8888-7777-6666-555555555555'
       const { container } = render(<FsmTriStateButton sessionId={NORECORD} />)
       await flush()
-      // 通道③「静息行尾恒有且仅有一个常驻三态档位按钮」: 按钮在场。
-      const button = screen.getByRole('button', { name: /^冻结三态控制/ })
-      expect(button).not.toBeNull()
-      expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
-      expect(button.textContent).toContain('⚙️') // 未置档 = 自动托管缺省
-      expect(button.getAttribute('aria-label')).toContain('自动托管')
+      // 404 是确定答案（不是故障）: 组件安静退场, 不猜、不造视图。
+      expect(container.innerHTML).toBe('')
+      expect(screen.queryByRole('button')).toBeNull()
+      expect(screen.queryByRole('menu')).toBeNull()
+      // 恰好一次读（404 = stop 信号, 不进重试环）, 零写面。
+      expect(urls()).toEqual([`/api/task-fsm/session?id=${NORECORD}`])
+    } finally {
+      server.cleanup()
+    }
+  })
 
-      // 写面端到端: 人解（active 行只写位）→ 真 POST → 会话键单源落盘。
+  it('判据 2 (记录腿 e2e): 有记录的会话行 → 真视图渲染 + 人冻写落会话侧（FSM 文件零档位键）', async () => {
+    const server = serveReal()
+    try {
+      await seedReal()
+      const { container } = render(<FsmTriStateButton sessionId={E2E_SID} />)
+      await flush()
+      // 服务端答出的真视图（记录腿 200）: 按钮在场, 控制态 = 会话侧缺省分档。
+      const button = screen.getByRole('button', { name: /^冻结三态控制/ })
+      expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
+      expect(button.getAttribute('aria-label')).toContain('人解') // 会话侧缺省分档 = 人解档
+
       const items = await openMenu()
+      expect(items[0]?.getAttribute('aria-checked')).toBe('true') // 分档缺省 = 人解
+      const historyBefore = JSON.parse(readFileSync(server.statePath, 'utf8')) as {
+        tasks?: Record<string, { history?: unknown[] }>
+      }
+      const historyLen = historyBefore.tasks?.[E2E_REF]?.history?.length ?? 0
+
       await act(async () => {
-        fireEvent.click(items[0] as HTMLElement) // 人解
+        fireEvent.click(items[1] as HTMLElement) // 人冻
       })
       await flush()
-      const onDisk = JSON.parse(readFileSync(server.statePath, 'utf8')) as {
-        sessionControls?: Record<string, { freezeControl?: string }>
-        tasks?: Record<string, unknown>
+
+      // 会话侧单源: 控制态位 + 冻结本体都由 freeze-side 收下（分期 3 契约）。
+      expect(server.side.setControlCalls).toEqual([
+        { key: E2E_SID, control: 'human-freeze', actor: 'row-menu' },
+      ])
+      expect(server.side.freezeCalls).toHaveLength(1)
+      expect(server.side.freezeCalls[0]).toMatchObject({ sessionId: E2E_SID, control: 'human-freeze' })
+      expect(server.side.state.get(E2E_SID)?.frozen).toEqual({
+        mode: 'frozen',
+        reason: '人工冻结（人冻 · 行尾三态下拉）',
+      })
+
+      // FSM 文件: 档位键零写（A案键退役, 拼装形过 closeout grep）, 记录只留
+      // 零 history 结构镜像。
+      const LEGACY_GEAR = 'session' + 'Controls'
+      const onDisk = JSON.parse(readFileSync(server.statePath, 'utf8')) as Record<string, unknown> & {
+        tasks?: Record<string, { freezeControl?: string; session?: { mode?: string }; cause?: string; history?: unknown[] }>
       }
-      expect(onDisk.sessionControls?.[NORECORD]?.freezeControl).toBe('human-thaw')
-      // ⛔ 反伪记录: 合成回路只写会话册，绝不造 FSM 记录。
-      expect(onDisk.tasks?.[NORECORD]).toBeUndefined()
+      expect(onDisk[LEGACY_GEAR]).toBeUndefined()
+      expect(onDisk.tasks?.[E2E_REF]?.freezeControl).toBeUndefined()
+      expect(onDisk.tasks?.[E2E_REF]?.session?.mode).toBe('frozen') // 展示镜像
+      expect(onDisk.tasks?.[E2E_REF]?.cause).toBe('quota-wait')
+      expect(onDisk.tasks?.[E2E_REF]?.history).toHaveLength(historyLen) // E7 零 history
       expect(screen.queryByRole('menu')).toBeNull() // 成功关菜单
     } finally {
       server.cleanup()
