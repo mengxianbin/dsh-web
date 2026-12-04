@@ -10,12 +10,12 @@
  *    根因可辨（断言具体文案 + `error.cause` 双通道）；
  * ② POST 假失败但 state 已切 → 回读校验对用户报**成功**；
  * 附：回读 absent/unknown 两分支、观测到的服务端拒绝零回读、请求抛出回读、
- *     E7 回读、非 E7 无缝提示、200 无 ok 标记、非 2xx 无文本、成功路径回归。
+ *     人冻 freeze 回读、非冻结转移无缝提示、200 无 ok 标记、非 2xx 无文本、成功路径回归。
  *
  * 分期 3 (freeze-exit-fsm-1203): 回读两步走 —— ① `GET /state` 解析会话键
  * （记录 session.id；会话形 taskRef 跳过本步），② `GET /session?id=…` 判
  * 会话侧两值（wake = `frozen` 键缺席 / freeze-control = `freezeControl`
- * 具体值 / E7 = `frozen.mode`）；查无/5xx/解析失败一律 `unknown` 保守。
+ * 具体值 / freeze = `frozen.mode`）；查无/5xx/解析失败一律 `unknown` 保守。
  * 判据文案（`回读 state 未见生效` 等三条）零改动。
  *
  * 机检③（vitest/typecheck/oxlint 执行）按 ask 回执 id=`gate-passage-clarify-1201`
@@ -23,7 +23,7 @@
  * 执行留待解冻后复跑（随注已记判据源）。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { setFreezeControl, transitionFsmSession, wakeFsmSession } from '../src/client/api.ts'
+import { freezeFsmSession, setFreezeControl, transitionFsmSession, wakeFsmSession } from '../src/client/api.ts'
 
 const fetchMock = vi.fn()
 const TASK_REF = 'content/tech/ai/dsh/tasks.md#falsefail-fixture'
@@ -217,13 +217,13 @@ describe('fsm-action-falsefail-1201 · 判据② 失败后写结果回读校验'
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('wake FAILED'))
   })
 
-  it('人冻 E7 假失败但回读会话侧已 frozen → 成功', async () => {
+  it('人冻 freeze 假失败但回读会话侧已 frozen → 成功', async () => {
     routeFetch({
-      '/api/task-fsm/transition': () => bodyLost(200, timeoutCause()),
+      '/api/task-fsm/freeze': () => bodyLost(200, timeoutCause()),
       '/api/task-fsm/state': stateWith,
       [SESSION_URL]: () => sessionWith({ freezeControl: 'human-freeze', frozen: { mode: 'frozen', reason: '人工冻结（人冻 · 行尾三态下拉）' } }),
     })
-    const result = await transitionFsmSession(TASK_REF, 'E7', { reason: '人工冻结（人冻 · 行尾三态下拉）' })
+    const result = await freezeFsmSession(TASK_REF, '人工冻结（人冻 · 行尾三态下拉）')
     expect(result.ok).toBe(true)
     expect(result.error).toBeUndefined()
   })
@@ -241,7 +241,7 @@ describe('fsm-action-falsefail-1201 · 观测面边界（拒绝零回读 / 无�
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('freeze-control REFUSED status=409'))
   })
 
-  it('非 E7 转移无回读缝：分类根因 + 「可能已生效」提示、不发任何 GET', async () => {
+  it('非冻结转移无回读缝：分类根因 + 「可能已生效」提示、不发任何 GET', async () => {
     routeFetch({
       '/api/task-fsm/transition': () => bodyLost(200, timeoutCause()),
     })

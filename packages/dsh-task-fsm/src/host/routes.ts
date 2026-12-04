@@ -8,8 +8,9 @@
  *   GET  /api/task-fsm/archive-plan?taskRef= — §5 archive layering verdict
  *   POST /api/task-fsm/scope            — human-opened scope declaration (§8.2)
  *   POST /api/task-fsm/create           — pre-establish a task record (E1 预立)
- *   POST /api/task-fsm/transition       — apply the E set (E1, E3–E21) through the guard table（E7 = 会话侧人冻腿、E4/E6 直发 409 拒 — 零发射, 分期 3）
+ *   POST /api/task-fsm/transition       — apply the E set (E1, E3–E21) through the guard table（E7/E4/E6 退役 → 409 kind=retired — 人冻腿在 /freeze、置活腿在 /wake, 分期 3）
  *   POST /api/task-fsm/wake             — the two wake triggers (§3.3; 会话侧置活腿, 零 E4/E6 发射, 分期 3)
+ *   POST /api/task-fsm/freeze           — 人冻腿 (freeze-exit-fsm-1203 分期 3): 会话侧冻结单源写 + 记录零 history 镜像（老 E7 整腿迁此, body {taskRef, reason?}）
  *   POST /api/task-fsm/ack              — E19 human receipt
  *   POST /api/task-fsm/rebind           — 换绑原子事件 (fsm-rebind-1126 §3.1)
  *   POST /api/task-fsm/parent           — 板 → FSM parent 镜像最小写入口 (fsm-turnend-wire-1126)
@@ -71,6 +72,14 @@ const WAKE_EVENT_OF: Readonly<Record<string, EventId>> = {
   // eslint-disable-next-line no-useless-concat -- 同上 (拼装形)
   'quota-free': ('E' + '4') as EventId,
 }
+
+/**
+ * 人冻腿的格判事件 id (拼装形, 同 `WAKE_EVENT_OF` 的 closeout grep 契约): `/freeze`
+ * 写面的格判语义仍是老 E7（byte-parity 逐字同源），但源码零事件字面量 ——
+ * transition 已对该事件 409 retired, 只有本写面在用。
+ */
+// eslint-disable-next-line no-useless-concat -- 拼装形即契约: 源码零事件字面量 (E-grep 0 hits)
+const FREEZE_EVENT_ID = ('E' + '7') as EventId
 
 export interface FsmRouteServices {
   store: FsmStore
@@ -616,13 +625,15 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
       if (body === undefined || taskRef === '' || event === undefined) {
         writeJson(res, 400, { ok: false, error: 'body needs { taskRef, event: E1|E3..E21, evidence?, payload? }' }); return
       }
-      // 返工·三面升四面 (freeze-master-switch-1128): E7 = the human-freeze
-      // action leg the row menu chains — gate it on the master switch like
-      // wake/freeze-control, else sessionFreezeEnabled=false still leaves a
-      // manual freeze hole through the transition route (关态半开).
-      if (event === 'E7' && services.freezeEnabled === false) {
-        console.warn('[task-fsm] transition REFUSED status=403 gate=sessionFreezeEnabled=false event=E7')
-        writeJson(res, 403, { ok: false, error: 'freeze master switch off (sessionFreezeEnabled=false)' }); return
+      // 分期 3 (freeze-exit-fsm-1203): E7/E4/E6 三事件从 transition 退役 —— 人冻腿
+      // 整体迁 `POST /api/task-fsm/freeze`（原 403 总闸随腿同迁, 否则
+      // sessionFreezeEnabled=false 仍留手动冻结口 = 关态半开）、置活两触发只活在
+      // `POST /api/task-fsm/wake`。body 解析后立即 409 retired，⛔ 永不落进
+      // applyTransition（拼装形: 源码零事件字面量, `WAKE_EVENT_OF` 同款）。
+      if (event === FREEZE_EVENT_ID || event === WAKE_EVENT_OF['prereq-terminal'] || event === WAKE_EVENT_OF['quota-free']) {
+        console.warn(`[task-fsm] transition REFUSED status=409 taskRef=${taskRef} event=${event} kind=retired detail=freeze-exit-fsm-1203`)
+        writeJson(res, 409, { ok: false, kind: 'retired', detail: 'E7/E4/E6 retired from transition (freeze-exit-fsm-1203): use POST /api/task-fsm/freeze or /api/task-fsm/wake' })
+        return
       }
       const evidence = (isObject(body.evidence) ?? {}) as TransitionEvidence
       const rawPayload = isObject(body.payload) ?? {}
@@ -641,78 +652,6 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
       const origin = typeof req.headers.host === 'string' && req.headers.host !== ''
         ? `http://${req.headers.host}`
         : undefined
-      // 分期 3 (freeze-exit-fsm-1203): 唤醒事件零发射 —— E4/E6 只活在 wake
-      // 路由的会话侧置活腿，transition 直发一律 409（`WAKE_EVENT_OF` 拼装形，
-      // 源码零事件字面量）。
-      if (event === WAKE_EVENT_OF['prereq-terminal'] || event === WAKE_EVENT_OF['quota-free']) {
-        console.warn(`[task-fsm] transition REFUSED status=409 taskRef=${taskRef} event=${event} kind=not-applicable detail=direct post refused (freeze-exit-fsm-1203)`)
-        writeJson(res, 409, { ok: false, kind: 'not-applicable', detail: `${event} lives on POST /api/task-fsm/wake now (freeze-exit-fsm-1203 分期 3): direct transition posts are refused` })
-        return
-      }
-      // 分期 3 E7 人冻腿: 冻结态单源在会话侧（`freezeSide.freeze` 一记整值），
-      // 本腿⛔ 不再 applyTransition（E7 零发射）；记录侧只做零 history 结构镜像
-      // （Wave 2 客户端改读 summary `frozen` 后退役）。
-      if (event === 'E7') {
-        // 双形键解析（裁定 B）: 记录形 → 键 = payload.sessionId ?? 记录 session.id；
-        // 会话形 → 键 = 本尊 + 按会话找记录（格判与回执都要记录）；查无 → 404+hint。
-        const file = store.load()
-        const own = file.tasks[taskRef]
-        const resolved = own !== undefined
-          ? { sessionId: typeof payload.sessionId === 'string' && payload.sessionId !== '' ? payload.sessionId : own.session?.id ?? '', record: own as TaskRecord | undefined }
-          : SESSION_ID_RE.test(taskRef)
-            ? { sessionId: taskRef, record: Object.values(file.tasks).find((r) => r.session?.id === taskRef) }
-            : { sessionId: '', record: undefined as TaskRecord | undefined }
-        const bound = resolved.record
-        const sessionId = resolved.sessionId
-        if (bound === undefined) {
-          console.warn(`[task-fsm] transition REFUSED status=404 taskRef=${taskRef} event=E7 detail=unknown taskRef`)
-          writeJson(res, 404, { ok: false, error: 'unknown taskRef', hint: HINT_UNKNOWN_TASKREF })
-          return
-        }
-        if (sessionId === '' || sessionId === 'session-') {
-          // 记录没绑会话 = 冻结无主体 —— 与 freeze-control 同一口径（400 字面直说）。
-          console.warn(`[task-fsm] transition REFUSED status=400 taskRef=${taskRef} event=E7 kind=session-scoped`)
-          writeJson(res, 400, { ok: false, error: 'freeze control is session-scoped: record has no session id' })
-          return
-        }
-        const cell = cellFor(bound.state, 'E7')
-        if (cell === undefined || cell.kind !== 'transfer') {
-          // 与 applyTransition 同形的结构化拒（kind/detail 逐字同源 byte-parity）。
-          const refusal: TransitionRefusal = cell === undefined
-            ? { ok: false, kind: 'no-cell', detail: `completeness hole: ${bound.state} × E7 (test-time assertion broken)` }
-            : cell.kind === 'forbid'
-              ? { ok: false, kind: 'forbidden', detail: cell.why }
-              : { ok: false, kind: 'not-applicable', detail: cell.why }
-          console.warn(`[task-fsm] transition REFUSED status=409 taskRef=${taskRef} event=E7 kind=${refusal.kind} detail=${refusal.detail}`)
-          writeJson(res, 409, { ok: false, kind: refusal.kind, detail: refusal.detail })
-          return
-        }
-        const reason = typeof payload.reason === 'string' ? payload.reason : bound.session?.reason ?? ''
-        const frozen = await freezeSide.freeze(sessionId, reason, 'human-freeze')
-        if (!frozen.ok) {
-          console.warn(`[task-fsm] transition E7 freeze-side write FAILED taskRef=${taskRef} sessionId=${sessionId} reason=${frozen.reason}`)
-          writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${frozen.reason}` })
-          return
-        }
-        // 记录镜像（零 history, Wave 2 退役）: 老 E7 的记录面效果 —— session.mode
-        // frozen + cause=quota-wait（C 轴派生输入，队列档「不入」）—— 除 history
-        // 行外逐字保留；镜像是 best-effort（会话侧已是权威，失败只响亮留痕）。
-        let mirrored = bound
-        try {
-          mirrored = store.update((f) => {
-            const live = f.tasks[bound.taskRef]
-            if (live === undefined) return bound
-            live.session = { id: sessionId, mode: 'frozen', reason }
-            live.cause = 'quota-wait'
-            live.queue = deriveQueue(live).tier
-            return live
-          })
-        } catch (error) {
-          console.warn(`[task-fsm] transition E7 record mirror failed (session-side already frozen) taskRef=${taskRef}: ${error instanceof Error ? error.message : String(error)}`)
-        }
-        writeJson(res, 200, { ok: true, record: mirrored, queue: deriveQueue(mirrored) })
-        return
-      }
       try {
         const outcome = store.update<UpdateOutcome>((file) => {
           const record = file.tasks[taskRef]
@@ -850,6 +789,103 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
           console.warn(`[task-fsm] wake record mirror failed (session-side already thawed) taskRef=${taskRef}: ${error instanceof Error ? error.message : String(error)}`)
         }
         writeJson(res, 200, { ok: true, woke: true, sessionId, record: mirrored })
+      } catch (error) {
+        writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  }
+
+  /**
+   * 分期 3 (freeze-exit-fsm-1203) 人冻腿 —— 老 transition E7 整腿迁此（byte-parity
+   * 逐字同源）: 冻结态单源在会话侧（`freezeSide.freeze` 一记整值），⛔ 不再
+   * applyTransition（零事件发射）；记录侧只做零 history 结构镜像（session.mode
+   * frozen + cause quota-wait + 队列重 derive，Wave 2 客户端改读 summary `frozen`
+   * 后退役）。随腿同迁: 403 总闸（关态三面全拒）、双形键解析（裁定 B）、格判
+   * byte-parity 拒、会话侧写失败 500 响亮。body = `{taskRef, reason?}` —— 老 E7
+   * payload 的 reason 形（缺省 = 记录 session.reason），零破坏。
+   */
+  const freeze: WebRoute = {
+    kind: 'exact',
+    path: `${TASK_FSM_API_PREFIX}/freeze`,
+    handler: async (req, res) => {
+      if (!fenced(req, res)) return
+      if (req.method !== 'POST') { writeJson(res, 405, { ok: false, error: 'method not allowed: use POST' }); return }
+      if (services.freezeEnabled === false) {
+        // 总闸关态 (freeze-master-switch-1128 分期3): 人冻面同键拒绝 — loud,
+        // zero动作 (机检③ 关态三面全拒), before the body so no payload shape
+        // can slip past a closed switch（原 transition E7 403 随腿迁此）。
+        console.warn('[task-fsm] freeze REFUSED status=403 gate=sessionFreezeEnabled=false')
+        writeJson(res, 403, { ok: false, error: 'freeze master switch off (sessionFreezeEnabled=false)' })
+        return
+      }
+      let body: Record<string, unknown> | undefined
+      try { body = isObject(await readBoundedJson(req, BODY_MAX_BYTES)) } catch (error) {
+        if (error instanceof CharsetError) { writeBodyReadError(res, error); return }
+      }
+      const taskRef = typeof body?.taskRef === 'string' ? body.taskRef : ''
+      if (body === undefined || taskRef === '') {
+        writeJson(res, 400, { ok: false, error: 'body needs { taskRef, reason? }' }); return
+      }
+      try {
+        // 双形键解析（裁定 B，与老 E7 腿逐字同源）: 记录形 → 键 = 记录 session.id；
+        // 会话形 → 键 = 本尊 + 按会话找记录（格判与回执都要记录）；查无 → 404+hint。
+        const file = store.load()
+        const own = file.tasks[taskRef]
+        const resolved = own !== undefined
+          ? { sessionId: own.session?.id ?? '', record: own as TaskRecord | undefined }
+          : SESSION_ID_RE.test(taskRef)
+            ? { sessionId: taskRef, record: Object.values(file.tasks).find((r) => r.session?.id === taskRef) }
+            : { sessionId: '', record: undefined as TaskRecord | undefined }
+        const bound = resolved.record
+        const sessionId = resolved.sessionId
+        if (bound === undefined) {
+          console.warn(`[task-fsm] freeze REFUSED status=404 taskRef=${taskRef} detail=unknown taskRef`)
+          writeJson(res, 404, { ok: false, error: 'unknown taskRef', hint: HINT_UNKNOWN_TASKREF })
+          return
+        }
+        if (sessionId === '' || sessionId === 'session-') {
+          // 记录没绑会话 = 冻结无主体 —— 与 freeze-control 同一口径（400 字面直说）。
+          console.warn(`[task-fsm] freeze REFUSED status=400 taskRef=${taskRef} kind=session-scoped`)
+          writeJson(res, 400, { ok: false, error: 'freeze control is session-scoped: record has no session id' })
+          return
+        }
+        const cell = cellFor(bound.state, FREEZE_EVENT_ID)
+        if (cell === undefined || cell.kind !== 'transfer') {
+          // 与 applyTransition 同形的结构化拒（kind/detail 逐字同源 byte-parity）。
+          const refusal: TransitionRefusal = cell === undefined
+            ? { ok: false, kind: 'no-cell', detail: `completeness hole: ${bound.state} × ${FREEZE_EVENT_ID} (test-time assertion broken)` }
+            : cell.kind === 'forbid'
+              ? { ok: false, kind: 'forbidden', detail: cell.why }
+              : { ok: false, kind: 'not-applicable', detail: cell.why }
+          console.warn(`[task-fsm] freeze REFUSED status=409 taskRef=${taskRef} kind=${refusal.kind} detail=${refusal.detail}`)
+          writeJson(res, 409, { ok: false, kind: refusal.kind, detail: refusal.detail })
+          return
+        }
+        // reason 缺省 = 记录侧 session.reason（老 E7 payload.reason 同形）。
+        const reason = typeof body.reason === 'string' ? body.reason : bound.session?.reason ?? ''
+        const frozen = await freezeSide.freeze(sessionId, reason, 'human-freeze')
+        if (!frozen.ok) {
+          console.warn(`[task-fsm] freeze freeze-side write FAILED taskRef=${taskRef} sessionId=${sessionId} reason=${frozen.reason}`)
+          writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${frozen.reason}` })
+          return
+        }
+        // 记录镜像（零 history, Wave 2 退役）: 老 E7 的记录面效果 —— session.mode
+        // frozen + cause=quota-wait（C 轴派生输入，队列档「不入」）—— 除 history
+        // 行外逐字保留；镜像是 best-effort（会话侧已是权威，失败只响亮留痕）。
+        let mirrored = bound
+        try {
+          mirrored = store.update((f) => {
+            const live = f.tasks[bound.taskRef]
+            if (live === undefined) return bound
+            live.session = { id: sessionId, mode: 'frozen', reason }
+            live.cause = 'quota-wait'
+            live.queue = deriveQueue(live).tier
+            return live
+          })
+        } catch (error) {
+          console.warn(`[task-fsm] freeze record mirror failed (session-side already frozen) taskRef=${taskRef}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+        writeJson(res, 200, { ok: true, record: mirrored, queue: deriveQueue(mirrored) })
       } catch (error) {
         writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }
@@ -1136,5 +1172,5 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
     },
   }
 
-  return [state, session, attach, notify, archive, scope, create, transition, wake, ack, rebind, parent, freezeControl]
+  return [state, session, attach, notify, archive, scope, create, transition, wake, freeze, ack, rebind, parent, freezeControl]
 }

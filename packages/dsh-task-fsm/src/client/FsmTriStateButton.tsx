@@ -29,9 +29,10 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  lookupFsmView, refreshFsmView, setFreezeControl, subscribeFsmViews, transitionFsmSession, wakeFsmSession,
+  freezeFsmSession, lookupFsmView, refreshFsmView, setFreezeControl, subscribeFsmViews, wakeFsmSession,
   type FsmSessionView,
 } from './api.ts'
+import { useFreezeSummary } from './freezeSummary.ts'
 import { t } from './locales.ts'
 import css from './fsm.module.css'
 
@@ -84,6 +85,12 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   const glyphRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
 
+  // B2 读面换源 (freeze-exit-fsm-1203 分期 3): the three freeze keys ride the
+  // session-list summary row (`freezeControl` / `frozen` / `freezeEnabled`);
+  // `undefined` (store unbound / row not answered) falls back to the view
+  // read below — fail-open, ⛔ no client-invented defaults.
+  const summary = useFreezeSummary(sessionId)
+
   useEffect(() => {
     let live = true
     void lookupFsmView(sessionId).then((value) => {
@@ -95,9 +102,10 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
     }
   }, [sessionId])
 
-  // Freshness: every resolved fetch (my own switch's refresh, the frozen
-  // card's watcher poll) notifies subscribers — without this the button kept
-  // its mount-time state until the row remounted (实测 2026-11-30).
+  // Freshness: every resolved fetch (my own switch's refresh) notifies
+  // subscribers — without this the button kept its mount-time state until
+  // the row remounted (实测 2026-11-30). The summary keys refresh through
+  // their own subscription (useFreezeSummary) — a catalog push, no fetch.
   useEffect(() => subscribeFsmViews((id, value) => {
     if (id === sessionId) setView(value)
   }), [sessionId])
@@ -138,13 +146,16 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   }, [open])
 
   if (view === undefined || view === null) return null
-  if (view.freezeEnabled === false) return null // 关态三面同关 (机检③ client face)
+  if ((summary?.freezeEnabled ?? view.freezeEnabled) === false) return null // 关态三面同关 (机检③ client face)
   if (view.taskRef === '') return null
 
   const taskRef = view.taskRef
-  const current: Control = view.freezeControl ?? 'auto'
-  const mode = view.session?.mode
-  const frozen = mode === 'frozen' || mode === 'locked'
+  const current: Control = summary?.freezeControl ?? view.freezeControl ?? 'auto'
+  // B2 换源: the summary row's `frozen` answers first (whole-row: null =
+  // answered not-frozen), the record mirror keeps the fail-open fallback.
+  const frozen = summary !== undefined
+    ? summary.frozen !== null
+    : view.session?.mode === 'frozen' || view.session?.mode === 'locked'
   const state = view.state
 
   const fail = (detail: string | undefined): void => {
@@ -190,10 +201,11 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
         const bit = await setFreezeControl(taskRef, 'human-freeze')
         if (!bit.ok) { fail(bit.error); return }
         if (!frozen) {
-          // Freeze 本体 through the existing transition face (E7: active only —
-          // the table 409s any other state, loud here); the host additionally
-          // refuses E7 while the master switch is off (403).
-          const froze = await transitionFsmSession(taskRef, 'E7', { reason: '人工冻结（人冻 · 行尾三态下拉）' })
+          // Freeze 本体 through its OWN route (POST /api/task-fsm/freeze,
+          // freeze-exit-fsm-1203 判据③: the transition E7 leg retired into it
+          // — same body shape `{taskRef, reason}`, same refusals); the host
+          // additionally refuses while the master switch is off (403).
+          const froze = await freezeFsmSession(taskRef, '人工冻结（人冻 · 行尾三态下拉）')
           if (!froze.ok) { fail(froze.error); return }
         }
       } else {

@@ -20,6 +20,7 @@
  */
 
 import { peekFsmView, type FsmSessionView } from './api.ts'
+import { useFreezeSummary } from './freezeSummary.ts'
 import { t } from './locales.ts'
 import css from './fsm.module.css'
 
@@ -45,18 +46,23 @@ export interface FsmFrozenComposerProps {
  * @returns the readonly panel with its row-end pointer line.
  */
 export function FsmFrozenComposer({ matched }: FsmFrozenComposerProps) {
-  // The view was fetched before the election could happen (the publish path
-  // resolves it), so the cache read is warm by construction; a miss still
-  // renders the notice from the interaction itself. The pointer line only
-  // matters when the FSM knows the row (taskRef) and the master switch is on.
+  // B2 读面换源 (freeze-exit-fsm-1203 分期 3): the summary row's
+  // `freezeEnabled` / `frozen` answer first (a catalog push, no fetch);
+  // `undefined` falls back to the view read — the cache was warmed before
+  // the election could happen (the publish path resolves it), so a miss
+  // still renders the notice from the interaction itself. The pointer line
+  // only matters when the FSM knows the row (taskRef) and the master switch
+  // is on.
+  const summary = useFreezeSummary(matched.sessionId)
   const view: FsmSessionView | null | undefined = peekFsmView(matched.sessionId)
   const sub = view?.subreasons
   const taskRef = view?.taskRef ?? ''
   // 分期3 总闸 + 行尾三态 (2026-11-29): the pointer line renders only while
   // the host projects the master switch open (absent = open, see
   // FsmSessionView.freezeEnabled). 关态 = 0 动作 0 指引; the routes refuse
-  // 403 anyway (defense in depth, 机检③).
-  const stateHint = taskRef !== '' && view?.freezeEnabled !== false
+  // 403 anyway (defense in depth, 机检③). 分期3 换源: the summary key answers
+  // first, the view keeps the fail-open fallback — 语义不变, 数据源换.
+  const stateHint = taskRef !== '' && (summary?.freezeEnabled ?? view?.freezeEnabled) !== false
 
   return (
     <div className={css.frozen} role="status" data-fsm-frozen-mode={matched.mode}>
@@ -65,7 +71,7 @@ export function FsmFrozenComposer({ matched }: FsmFrozenComposerProps) {
         <span>{t('fsm.frozen.readonly')}</span>
       </div>
       <div className={css.frozenReason}>
-        {t('fsm.freeze.reason')}: {view?.session?.reason || matched.reason || '—'}
+        {t('fsm.freeze.reason')}: {(summary?.frozen?.reason ?? view?.session?.reason) || matched.reason || '—'}
       </div>
       {view !== undefined && view !== null && (
         <>

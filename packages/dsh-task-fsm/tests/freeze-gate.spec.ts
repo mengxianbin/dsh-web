@@ -16,10 +16,12 @@
  *     real handler (never the 403 gate) — the third face (watcher
  *     construction) is index.ts `sessionFreezeEnabled === false ? null`,
  *     rg-checked alongside these routes in the closeout readings.
- *  ⑤ 关态 transition E7 → 403 (2026-11-29 返工·动作即置态 adds a fourth
- *     face: the human freeze body rides the transition route, so the gate
- *     closes it too — otherwise sessionFreezeEnabled=false still allowed a
- *     manual E7 = 关态半开). Open state passes E7 through to the handler.
+ *  ⑤ 关态 `POST /freeze` → 403 (freeze-exit-fsm-1203 分期 3: 人冻腿整腿迁出
+ *     transition，403 总闸随腿同迁 —— 否则 sessionFreezeEnabled=false 仍留
+ *     手动冻结口 = 关态半开). Open state reaches the real handler.
+ *  ⑥ transition 收到 E7/E4/E6 → 409 kind=retired（三事件退役, 分期 3）: 退役拦
+ *     在 body 解析后、applyTransition 前，零写（含 freeze 面零调用）；关态也走
+ *     退役拦（403 已随腿迁 /freeze，transition 不再有该事件的门）。
  *
  * test-standards-allow: dsh-task-fsm machine-behavior fixture — no user role
  * exists for a loopback route contract (bdd-title would be fiction, the
@@ -94,7 +96,7 @@ async function get(route: Route, query: string): Promise<{ status: number; body:
 function setup(freezeEnabled: boolean) {
   const dir = mkdtempSync(join(tmpdir(), 'fsm-freeze-gate-'))
   const store = new FsmStore(join(dir, 'task-fsm-state.json'))
-  // 分期 3: a permissive fake face so open-state legs (E7 / wake) reach the
+  // 分期 3: a permissive fake face so open-state legs (freeze / wake) reach the
   // handler's own verdict instead of the NULL face's loud 500 — the gate
   // assertions below never consult it (403 fires before any face read/write).
   const side: FakeFreezeSide = makeFakeFreezeSide()
@@ -114,6 +116,7 @@ function setup(freezeEnabled: boolean) {
     transition: byPath('/api/task-fsm/transition'),
     session: byPath('/api/task-fsm/session'),
     wake: byPath('/api/task-fsm/wake'),
+    freeze: byPath('/api/task-fsm/freeze'),
     freezeControl: byPath('/api/task-fsm/freeze-control'),
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   }
@@ -197,27 +200,27 @@ describe('总闸关态 (freezeEnabled=false) — 三面全拒 0动作 (机检③
     }
   })
 
-  it('transition E7 refuses 403 (the human-freeze body rides this route too)', async () => {
+  it('freeze refuses 403 (人冻腿迁 /freeze, 总闸随腿同关)', async () => {
     const t = setup(false)
     try {
-      await seed(t, GATED_REF, 'freeze-gate 夹具·E7 关态')
+      await seed(t, GATED_REF, 'freeze-gate 夹具·/freeze 关态')
       const before = readFileSync(t.statePath, 'utf8')
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
 
-      const hit = await post(t.transition, {
+      const hit = await post(t.freeze, {
         taskRef: GATED_REF,
-        event: 'E7',
-        payload: { reason: '人工冻结（人冻 · 行尾三态下拉）' },
+        reason: '人工冻结（人冻 · 行尾三态下拉）',
       })
 
       expect(hit.status).toBe(403)
       expect(hit.body.ok).toBe(false)
       expect(String(hit.body.error)).toContain('freeze master switch off')
       expect(
-        warn.mock.calls.map(([m]) => String(m)).some((m) => m.includes('transition REFUSED status=403')),
+        warn.mock.calls.map(([m]) => String(m)).some((m) => m.includes('freeze REFUSED status=403')),
       ).toBe(true)
-      // zero动作: no history entry, no mode change, ledger byte-identical.
+      // zero动作: the refused POST left the ledger byte-identical, face untouched.
       expect(readFileSync(t.statePath, 'utf8')).toBe(before)
+      expect(t.side.freezeCalls).toEqual([])
     } finally {
       t.cleanup()
     }
@@ -252,23 +255,71 @@ describe('总闸开态 (freezeEnabled=true) — 同键全在', () => {
     }
   })
 
-  it('transition E7 reaches the real handler when open (never the 403 gate)', async () => {
+  it('freeze reaches the real handler when open (never the 403 gate)', async () => {
     const t = setup(true)
     try {
-      await seed(t, GATED_REF, 'freeze-gate 夹具·E7 开态')
-      const hit = await post(t.transition, {
+      await seed(t, GATED_REF, 'freeze-gate 夹具·/freeze 开态')
+      const hit = await post(t.freeze, {
         taskRef: GATED_REF,
-        event: 'E7',
-        payload: { reason: '人工冻结（人冻 · 行尾三态下拉）' },
+        reason: '人工冻结（人冻 · 行尾三态下拉）',
       })
       // Same shape as the wake-open case: the gate is the only difference —
       // open state answers the handler's own verdict (active row → the
       // 会话侧人冻腿 lands 200), never the switch's 403.
       expect(hit.status).not.toBe(403)
       expect([200, 409]).toContain(hit.status)
-      // 分期 3: the freeze body went through the face (zero E7 emission).
+      // 分期 3: the freeze body went through the face (零事件发射, 记录只做镜像).
       expect(t.side.freezeCalls.map((c) => c.sessionId)).toContain(SESSION_A)
       expect(hit.body.ok).toBe(true)
+    } finally {
+      t.cleanup()
+    }
+  })
+})
+
+describe('transition 退役三事件 (freeze-exit-fsm-1203) — 409 kind=retired, 零写', () => {
+  const RETIRED_DETAIL = 'E7/E4/E6 retired from transition (freeze-exit-fsm-1203): use POST /api/task-fsm/freeze or /api/task-fsm/wake'
+
+  it.each(['E7', 'E4', 'E6'])('transition %s → 409 retired (never reaches applyTransition, zero write)', async (event) => {
+    const t = setup(true)
+    try {
+      await seed(t, GATED_REF, `freeze-gate 夹具·${event} 退役`)
+      const before = readFileSync(t.statePath, 'utf8')
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+      const hit = await post(t.transition, { taskRef: GATED_REF, event })
+
+      expect(hit.status).toBe(409)
+      expect(hit.body).toEqual({ ok: false, kind: 'retired', detail: RETIRED_DETAIL })
+      expect(
+        warn.mock.calls.map(([m]) => String(m)).some((m) => m.includes('transition REFUSED status=409') && m.includes('kind=retired')),
+      ).toBe(true)
+      // zero动作: no history/mode write (byte-identical) and the freeze face
+      // was never consulted — the guard fires before applyTransition.
+      expect(readFileSync(t.statePath, 'utf8')).toBe(before)
+      expect(t.side.freezeCalls).toEqual([])
+    } finally {
+      t.cleanup()
+    }
+  })
+
+  it('退役拦先于通用转移：unknown taskRef × retired event 也 409（不落 404）', async () => {
+    const t = setup(true)
+    try {
+      const hit = await post(t.transition, { taskRef: 'content/tech/ai/dsh/tasks.md#never-created', event: 'E7' })
+      expect(hit.status).toBe(409)
+      expect(hit.body).toEqual({ ok: false, kind: 'retired', detail: RETIRED_DETAIL })
+    } finally {
+      t.cleanup()
+    }
+  })
+
+  it('关态 transition 退役事件同样 409 retired（403 总闸已随腿迁 /freeze, transition 只余退役拦）', async () => {
+    const t = setup(false)
+    try {
+      const hit = await post(t.transition, { taskRef: GATED_REF, event: 'E7' })
+      expect(hit.status).toBe(409)
+      expect(hit.body).toEqual({ ok: false, kind: 'retired', detail: RETIRED_DETAIL })
     } finally {
       t.cleanup()
     }

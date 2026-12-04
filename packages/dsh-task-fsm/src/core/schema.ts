@@ -23,9 +23,10 @@ export type SessionMode = 'active' | 'frozen' | 'locked'
  *   · `human-freeze`（人工冻结）— 人冻的，机器自动醒一律跳过（只有人能解）;
  *   · `human-thaw`（人工解冻）— 人保的豁免期，机器自动冻一律跳过（可撤回 auto）.
  * ⚠️ 活值已迁会话侧（freeze-exit-fsm-1203 分期 3：`host/freeze-side.ts` 的
- * `freezeControl` 投影键，单源 = 会话日志）。本类型仅供 ①记录侧迁移只读残值
- * ②freeze-order / mem-floor-watcher 的 Wave 2 读口改造期编译 —— ⛔ 没有任何
- * 写面置位记录侧字段（两本账反例）。
+ * `freezeControl` 投影键，单源 = 会话日志）。**读口已下岗**（Wave 2 读口改接毕，
+ * `sessionControlOf` 已删）—— 本类型现只为**残值字段 = 迁移机械**
+ * （freeze-side boot 迁移读残值 + 清残值用）与 `TaskRecord.freezeControl`
+ * 的类型面服务 —— ⛔ 没有任何写面置位记录侧字段（两本账反例）。
  */
 export type FreezeControl = 'auto' | 'human-freeze' | 'human-thaw'
 
@@ -114,13 +115,13 @@ export interface TaskRecord {
   /**
    * 冻结控制态（§6.4 三态，裁定 #16）；缺省 = 自动托管。
    *
-   * ⚠️ 迁移只读残值（freeze-exit-fsm-1203 分期 3）：活值已迁**会话侧**
-   * （`host/freeze-side.ts` 的 `freezeControl` 投影键，单源 = 会话日志）。
-   * 本字段只让**迁移前的老账**照常解析 —— 启动迁移
-   * （`FreezeSide.migrateLegacyLedger` → `applyLegacyStrip`）首读把绑定记录的
-   * 值搬走并清除；⛔ 任何写面不再置位本字段（两本账反例）。
+   * ⚠️ **残值字段 = 迁移机械（freeze-exit-fsm-1203 分期 3，读口已下岗）**：
+   * 活值已迁**会话侧**（`host/freeze-side.ts` 的 `freezeControl` 投影键，单源 =
+   * 会话日志），`sessionControlOf` 读口已随 Wave 2 读口改接删除。本字段字段本体
+   * ⛔ 保留 —— 只剩**启动迁移**一个用途（`FreezeSide.migrateLegacyLedger` →
+   * `applyLegacyStrip` 首读把绑定记录的值搬走并清除，freeze-side boot 迁移读+清），
+   * 是反两本账的数据面安全网。⛔ 任何写面不再置位本字段（两本账反例）。
    * 会话未绑定记录的残值不可迁（本地 0 案例）、迁后无读者，保留供回滚可读。
-   * Wave 2 随 freeze-order / mem-floor-watcher 读口改造一并删型。
    */
   freezeControl?: FreezeControl
   session?: SessionNode
@@ -189,8 +190,9 @@ const RecordSchema = z.object({
   cause: z.string(),
   pendingAck: z.boolean(),
   // §6.4 三态（裁定 #16）：缺省缺位 = 自动托管；在位则必须是三值之一（fail-closed）。
-  // ⚠️ 迁移只读残值（分期 3）：活值在会话侧 `freezeControl` 投影键；本声明只为
-  // 老账坏值 fail-closed，⛔ 写面永不再置位。`controlAudit` 声明已删（分期 3）：
+  // ⚠️ 残值字段 = 迁移机械（分期 3，读口已下岗）：活值在会话侧 `freezeControl`
+  // 投影键；本声明只为老账残值照常解析 + 坏值 fail-closed（freeze-side boot 迁移
+  // 读+清仍要读本字段），⛔ 写面永不再置位。`controlAudit` 声明已删（分期 3）：
   // 老账残值按未知键透传，由启动迁移逐条 zod 校验后搬走再清 —— 解析层不再
   // `.default([])` 注入，数据面才真正归零。
   freezeControl: z.union([z.const('auto'), z.const('human-freeze'), z.const('human-thaw')]),
@@ -280,26 +282,4 @@ export function parseFsmFile(raw: unknown): FsmFile {
  */
 export function emptyFsmFile(): FsmFile {
   return { version: 1, scopes: {}, tasks: {} }
-}
-
-/**
- * 退役留守读口（freeze-exit-fsm-1203 分期 3）—— ⚠️ Wave 2 一次性下岗。
- *
- * 分期 3 后活值单源 = 会话侧 `freeze-control` 投影键（`host/freeze-side.ts`），
- * 本函数只剩**记录侧迁移只读残值**的兜底扫描：启动迁移清完残值后恒返回
- * `undefined`（= 从未改过档 = 自动托管）。`mem-floor-watcher` / `freeze-order`
- * 的读口在 Wave 2 改接 `FreezeSide.controlOf` 后，本函数与其残值扫描一并删除
- * （⛔ 现在删 = 那两文件编译不过，它们是下一 wave 的归属）。
- *
- * @param file - the loaded ledger.
- * @param sessionId - `session-<uuid>`；缺位 / 空 / 半截前缀 / 无绑定记录 = undefined。
- * @returns the record-side residue control, or undefined when nothing remains.
- */
-export function sessionControlOf(file: FsmFile, sessionId: string | undefined): FreezeControl | undefined {
-  if (sessionId === undefined || sessionId === '' || sessionId === 'session-') return undefined
-  for (const record of Object.values(file.tasks)) {
-    if (record.session?.id !== sessionId) continue
-    if (record.freezeControl !== undefined) return record.freezeControl
-  }
-  return undefined
 }

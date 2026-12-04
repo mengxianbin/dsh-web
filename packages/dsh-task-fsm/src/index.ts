@@ -128,6 +128,9 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
       store,
       dshHome,
       maxRedisp: parsed.maxRedisp ?? 3,
+      // 分期 3 写/读面单源（freeze-exit-fsm-1203）: 两腿写会话侧 +
+      // 三态读口 controlOf 都走同一个 face（⛔ watcher 内不自立缺省）。
+      freezeSide,
       floorRatio: parsed.memFloorRatio,
       periodMs: parsed.memFloorPeriodMs,
       timeAxisMs: parsed.memFloorTimeAxisMs,

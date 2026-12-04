@@ -839,19 +839,39 @@ export function setFreezeControl(
 }
 
 /**
- * 人冻动作腿 (返工·动作即置态): fire one FSM transition through the existing
- * transition route. The row menu's 人冻 chains `freeze-control human-freeze`
- * (bit first — the machine never auto-wakes mid-chain) and then this E7
- * (the freeze 本体, active state only; the table refuses other states with a
- * 409 that comes back loud here). The host refuses E7 while the master
- * switch is off (403, same gate as wake/freeze-control).
+ * 人冻动作腿 (返工·动作即置态): the freeze 本体 through its OWN route
+ * (`POST /api/task-fsm/freeze`, freeze-exit-fsm-1203 判据③ 字面全归零 —— the
+ * row menu's 人冻 chains `freeze-control human-freeze` (bit first — the
+ * machine never auto-wakes mid-chain) and then this freeze). Response is
+ * byte-parity with the retired E7 transition leg: 200 `{ok:true, record,
+ * queue}`; the host refuses while the master switch is off (403), an unknown
+ * taskRef answers 404 with a hint, an unbound record answers 400.
  *
- * fsm-action-falsefail-1201: the human-freeze leg (E7) gets the same
- * read-back verification as wake/freeze-control (`view.frozen?.mode ===
- * 'frozen'` —— 分期 3 会话侧权威; other events carry no predicate and report
- * an unobservable outcome as a classified cause with a may-have-landed hint).
+ * fsm-action-falsefail-1201: same read-back verification the E7 leg carried
+ * (`view.frozen?.mode === 'frozen'` —— 分期 3 会话侧权威): an unobservable
+ * outcome is judged by one session read-back, never by a bare status.
+ * @param taskRef - the record to freeze.
+ * @param reason - freeze reason (lands in the frozen state's `reason`).
+ * @returns the action verdict (ok / loud error).
+ */
+export function freezeFsmSession(taskRef: string, reason?: string): Promise<FsmActionResult> {
+  return postFsmAction(
+    '/api/task-fsm/freeze',
+    { taskRef, ...(reason === undefined ? {} : { reason }) },
+    'freeze',
+    { taskRef, verify: (view) => view.frozen?.mode === 'frozen' },
+  )
+}
+
+/**
+ * Generic FSM transition leg (non-freeze events: E1 bind, E8 archive, …).
+ * The 人冻 face no longer rides this route — it moved to
+ * {@link freezeFsmSession} (判据③ 字面全归零: `event === 'E7'` 特判随之删除);
+ * this function keeps the plain body shape and reports an unobservable
+ * outcome as a classified cause with a may-have-landed hint (no read-back
+ * predicate — the caller's own state owns the verdict).
  * @param taskRef - the record to transition.
- * @param event - the event id (E7 for the human freeze).
+ * @param event - the event id.
  * @param payload - optional transition payload (`reason` lands in session.reason).
  * @returns the action verdict (ok / loud error).
  */
@@ -864,6 +884,5 @@ export function transitionFsmSession(
     '/api/task-fsm/transition',
     { taskRef, event, ...(payload !== undefined ? { payload } : {}) },
     'transition',
-    event === 'E7' ? { taskRef, verify: (view) => view.frozen?.mode === 'frozen' } : undefined,
   )
 }

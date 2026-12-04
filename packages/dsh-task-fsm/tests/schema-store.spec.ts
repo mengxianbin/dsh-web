@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { emptyFsmFile, parseFsmFile, sessionControlOf, type FsmFile } from '../src/core/schema.ts'
+import { emptyFsmFile, parseFsmFile, type FsmFile } from '../src/core/schema.ts'
 import { FsmStore, defaultFsmPath } from '../src/host/store.ts'
 import { LEGACY_GEAR_KEY, applyLegacyStrip, createFreezeSide } from '../src/host/freeze-side.ts'
 import { makeFakeHost } from './freeze-side-fixture.ts'
@@ -145,22 +145,6 @@ describe('schema 退役 (freeze-exit-fsm-1203 分期 3: 档位活值迁会话侧
     const badTasks = bad.tasks as Record<string, Record<string, unknown>>
     badTasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl = 'lock'
     expect(() => parseFsmFile(bad)).toThrow()
-  })
-
-  it('sessionControlOf 退役留守：只扫记录侧残值，绑定缺值/未绑定/空键一律 undefined', () => {
-    const file = sample()
-    const record = file.tasks['content/tech/ai/dsh/tasks.md#demo']
-    expect(sessionControlOf(file, undefined)).toBeUndefined()
-    expect(sessionControlOf(file, '')).toBeUndefined()
-    expect(sessionControlOf(file, 'session-')).toBeUndefined()
-    expect(sessionControlOf(file, SID)).toBeUndefined() // 未绑定
-    record.session = { id: SID, mode: 'active', reason: '' }
-    expect(sessionControlOf(file, SID)).toBeUndefined() // 绑定但无残值
-    record.freezeControl = 'human-thaw'
-    expect(sessionControlOf(file, SID)).toBe('human-thaw') // 残值兜底（Wave 2 读口改接后整函数下岗）
-    // 迁移清完残值后恒 undefined（= 从未改过档 = 自动托管）。
-    delete record.freezeControl
-    expect(sessionControlOf(file, SID)).toBeUndefined()
   })
 })
 
