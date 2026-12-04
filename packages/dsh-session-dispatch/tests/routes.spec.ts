@@ -302,7 +302,7 @@ function fakeFsm(record?: { state: string; session?: { id: string } }): Dispatch
 }
 
 describe('dispatch route taskRef bindings', () => {
-  it('records a binding with taskRef, sessionId, workspaceId, title, and createdAt', async () => {
+  it('writes no quick-ledger row for a taskRef dispatch (writer removed: bindings-writer-drop-1203)', async () => {
     const bindings = fakeBindings()
     const services = happyServices({ bindings })
     const handler = makeDispatchRoutes(services)[0].handler!
@@ -314,13 +314,7 @@ describe('dispatch route taskRef bindings', () => {
     }))
     expect(captured.status).toBe(200)
     expect(captured.body).toEqual({ ok: true, sessionId: 'session-abc' })
-    expect(bindings.recorded).toHaveLength(1)
-    const binding = bindings.recorded[0]!
-    expect(binding.taskRef).toBe('content/tasks/todo-series.md#L144')
-    expect(binding.sessionId).toBe('session-abc')
-    expect(binding.workspaceId).toBe('ws-1')
-    expect(binding.title).toBe('Batch item')
-    expect(Number.isFinite(Date.parse(binding.createdAt))).toBe(true)
+    expect(bindings.recorded).toHaveLength(0)
   })
 
   it('operator gets 409 with the existing sessionId when the FSM record holds a live session', async () => {
@@ -395,7 +389,9 @@ describe('dispatch route taskRef bindings', () => {
     expect(captured.body).toEqual({ ok: true, sessionId: 'session-abc' })
   })
 
-  it('reports a binding write failure without failing the dispatch', async () => {
+  it('answers one single 200 shape with no bindingRecorded field (the failure branch left with the writer)', async () => {
+    // bindings-writer-drop-1203: the writer is never called, so a store whose
+    // record() would throw cannot produce a second response shape any more.
     const bindings = fakeBindings({
       async record() { throw new Error('disk full') },
     })
@@ -403,7 +399,8 @@ describe('dispatch route taskRef bindings', () => {
     const handler = makeDispatchRoutes(services)[0].handler!
     const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: 'x', taskRef: 'board.md#item-1' }))
     expect(captured.status).toBe(200)
-    expect(captured.body).toMatchObject({ ok: true, sessionId: 'session-abc', bindingRecorded: false })
+    expect(captured.body).toEqual({ ok: true, sessionId: 'session-abc' })
+    expect(bindings.recorded).toHaveLength(0)
   })
 
   it('双跑回归门：FSM 空洞（active ∧ session.id 空）∧ 快账活绑定 → 重派 409 拒、零建会话（20:48 事故反向门）', async () => {

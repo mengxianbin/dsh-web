@@ -99,7 +99,12 @@ export interface DispatchBindingView extends DispatchBinding {
 export interface DispatchBindingStore {
   /** The newest still-alive binding for a taskRef, or undefined (dead bindings do not gate). */
   findAlive(taskRef: string): Promise<DispatchBinding | undefined>
-  /** Durably append one binding (atomic temp-file + rename). */
+  /**
+   * Durably append one binding (atomic temp-file + rename). The dispatch route
+   * stopped calling it (bindings-writer-drop-1203): the store now only serves
+   * the read faces — findAlive for the re-dispatch gate, list for
+   * GET /bindings append-only history.
+   */
   record(binding: DispatchBinding): Promise<void>
   /** All bindings ever recorded, each annotated with live aliveness. */
   list(): Promise<DispatchBindingView[]>
@@ -382,8 +387,9 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
         // 闸① 409 防双跑 (fsm-rebind-1126): 改读 FSM state —— 「活」= state 非终态 ∧
         // session.id 非空（与 E1 G2 同口径, 设计 §1P2）, 读面 = GET /state (fsm-seam 通路)。
         // 方向反转: 原快账 findAlive 读失败 = fail-open 放行 → 现 FSM 读失败 = 503 拒
-        // (可用性四问拍定 fail-closed); 无记录 / 非活 → 放行建会话。快账 bindings.record
-        // 仍只写历史（#bindings-retire-1126 先立后破, 本单零改）。409 响应体形状不变。
+        // (可用性四问拍定 fail-closed); 无记录 / 非活 → 放行建会话。快账写者已摘
+        // (bindings-writer-drop-1203: 本路由不再写快账, 写者归零、文件不再长; 快账只余
+        // 读口 findAlive 回归门与 GET /bindings append-only 历史读面)。409 响应体形状不变。
         if (seam !== undefined && taskRef !== undefined && fsmSeam !== undefined && origin !== undefined) {
           const verdict = fsmLiveGateOf(await fsmSeam.get(origin, 'state'), taskRef)
           if (verdict.kind === 'unreadable') {
@@ -571,29 +577,10 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
           writeJson(res, statusForError(error), { ok: false, error: errorDetail(error) })
           return
         }
-        if (taskRef !== undefined && services.bindings !== undefined) {
-          try {
-            await services.bindings.record({
-              taskRef,
-              sessionId,
-              workspaceId,
-              ...(title === undefined ? {} : { title }),
-              createdAt: new Date().toISOString(),
-            })
-          } catch (error) {
-            // The session is live and prompting; a ledger write failure is
-            // reported but does not turn a successful dispatch into a 5xx.
-            writeJson(res, 200, {
-              ok: true,
-              sessionId,
-              bindingRecorded: false,
-              bindingError: errorDetail(error),
-              ...(attentionError === undefined ? {} : { attentionRecorded: false, attentionError }),
-              ...(gate === undefined ? {} : { bossGate: { verdict: gate.verdict, reason: gate.reason, ...(haltCleared ? { haltCleared: true } : {}) } }),
-            }, { 'cache-control': 'no-store' })
-            return
-          }
-        }
+        // Quick-ledger writer removed (bindings-writer-drop-1203): the dispatch
+        // no longer appends to the ledger, so the `bindingRecorded` /
+        // `bindingError` fields and their failure branch leave with it — a
+        // dispatch answers one 200 shape whether or not a ledger exists.
         writeJson(res, 200, {
           ok: true,
           sessionId,

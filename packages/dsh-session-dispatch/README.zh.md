@@ -4,9 +4,10 @@
 
 DSH Web 的纯 REST 会话派发：`POST /api/session-dispatch` 通过 Host 自身的会话服务
 创建钉住指定工作区的会话并排入首条提示词，响应 `{ ok: true, sessionId }`。派发可
-携带不透明的 `taskRef`，在快账（`$DSH_HOME/dispatch-bindings.json`）中持久记录
-任务到会话的绑定；该 taskRef 仍有活会话时同样的派发被 `409` 拒绝，
-`GET /api/session-dispatch/bindings` 提供带实时活性的账面条目。
+携带不透明的 `taskRef` 用于防撞：该 taskRef 仍有活会话时同样的派发被 `409` 拒绝。
+快账（`$DSH_HOME/dispatch-bindings.json`）的写者已摘（bindings-writer-drop-1203）：
+派发不再向快账追加绑定，文件不再随派发增长；快账只剩读口——409 回归门读活绑定，
+`GET /api/session-dispatch/bindings` 提供带实时活性的 append-only 历史账面条目。
 `POST /api/session-send` 向既有会话投递一条提示词（默认 queue；可选 `mode`
 字段可 steer 注入运行中 turn 的下一步边界）。`POST /api/session-stop` 取消既有会话的当前 turn——排队
 输入保留，会话可再经 session-send 唤醒。每次派发还会向注意力账本（`$DSH_HOME/session-attention.json`）
@@ -51,16 +52,17 @@ socket 一律 `403`。
 | `title` | string | 否 | 会话标题，经 rename 命令应用 |
 | `mode` | string | 否 | 传给会话创建的 agent 预设 id |
 | `permission` | string | 否 | `read-only`、`workspace-write`、`danger-full-access` 三者之一；提示词前用 `/permission` 钉定 |
-| `taskRef` | string | 否 | 调用方自选的不透明任务引用（推荐形如 `<板路径>#<条目锚>`）；记录绑定并拦截重派 |
+| `taskRef` | string | 否 | 调用方自选的不透明任务引用（推荐形如 `<板路径>#<条目锚>`）；拦截重派——活会话判定读 FSM state + 快账活绑定回归门，不再写快账 |
 | `sessionClass` | string | 否 | `human`、`bot-boss`、`bot-worker` 三者之一（缺省 = `human`；旧字面 `bot` 按 `bot-worker` 接受）：会话的注意力分类——`human` 与 `bot-boss` 取默认置顶（人工派发的工作、bot 值班会话），`bot-worker` 不置顶（bot 派发的任务工作） |
 
 响应：`200 { ok, sessionId }`、`400` 请求体非法或 Host 命令被拒、`403` 非回
 环、`404` 工作区不存在、`405` 方法错误、`409 { ok, taskRef, sessionId }`
-（该 taskRef 仍有活会话；死绑定——会话已归档或已删除——不拦截）。门到落账
-整段按 taskRef 在进程内逐个执行：同一 taskRef 并发双派恰一 `200` 一 `409`；
-快账并发追加相互排队、不丢行。不带 `taskRef` 的派发行为与此前完全一致。
-绑定写入失败时响应 `200` 但附 `bindingRecorded: false`：会话已活，派发本身
-并未失败。注意力账本写入失败同理，响应 `200` 附 `attentionRecorded: false`。
+（该 taskRef 仍有活会话；死绑定——会话已归档或已删除——不拦截）。门到投递
+整段按 taskRef 在进程内逐个执行：同一 taskRef 并发双派恰一 `200` 一 `409`。
+不带 `taskRef` 的派发行为与此前完全一致。快账写者已摘
+（bindings-writer-drop-1203）：派发不再写快账，响应不再携带
+`bindingRecorded` / `bindingError`，绑定写失败分支随写者一并退役，派发只有
+一种 `200` 形状。注意力账本写入失败响应 `200` 附 `attentionRecorded: false`。
 
 #### 默认置顶（注意力账本）
 
