@@ -1,13 +1,12 @@
 /**
- * Session view route fixture (freeze-bind-button-1126 分期 3 acceptance ④ +
- * freeze-gear-placement-1203 分期 3 判据 2/3): the REAL GET
- * /api/task-fsm/session handler over a REAL FsmStore on a scratch file.
- * A bound row answers 200 with its view; a record-less session answers 200
- * with the synthesized FULL-SHAPE view (行腿：通道③按钮有值可渲，形状与
- * 记录视图逐键相等 = 判据 3); the frozen watcher's `?record=1` leg keeps the
- * EXACT 404 stop rule (fsm-poll-404-1124 零回退); an empty id never resolves
- * even while session-less records sit in the store — the binding gap's
- * read-side seal.
+ * Session view route fixture (freeze-bind-button-1126 分期 3 acceptance 4 +
+ * freeze-exit-fsm-1203 分期 3 B2): the REAL GET /api/task-fsm/session handler
+ * over a REAL FsmStore on a scratch file. A bound row answers 200 with its
+ * view (freezeControl concrete + freezeEnabled + frozen only when frozen);
+ * a record-less session answers 404 `{ok:false,found:false}` (合成视图退役,
+ * 四道门零改); the frozen watcher's `?record=1` leg keeps the EXACT 404 stop
+ * rule (fsm-poll-404-1124 零回退); an empty id never resolves even while
+ * session-less records sit in the store — the binding gap's read-side seal.
  */
 import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -17,6 +16,7 @@ import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { makeTaskFsmRoutes } from '../src/host/routes.ts'
 import { FsmStore } from '../src/host/store.ts'
+import { makeFakeFreezeSide, type FakeFreezeSide } from './freeze-side-fixture.ts'
 
 const TASK_REF = 'content/tech/ai/dsh/tasks.md#session-route-fixture'
 const UNBOUND_REF = 'content/tech/ai/dsh/tasks.md#session-route-unbound'
@@ -31,6 +31,7 @@ interface SessionBody {
     title?: string
     state?: string
     freezeControl?: string
+    frozen?: { mode?: string; reason?: string }
     session?: { id?: string; mode?: string; reason?: string }
     subreasons?: unknown
     pendingAck?: boolean
@@ -78,7 +79,8 @@ async function call(route: Route, req: IncomingMessage): Promise<{ status: numbe
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'fsm-session-route-'))
   const store = new FsmStore(join(dir, 'task-fsm-state.json'))
-  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true })
+  const side: FakeFreezeSide = makeFakeFreezeSide()
+  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true, freezeSide: side })
   const byPath = (p: string): Route => {
     const route = routes.find((r) => r.path === p)
     if (route === undefined) throw new Error(`route missing: ${p}`)
@@ -86,6 +88,7 @@ function setup() {
   }
   return {
     store,
+    side,
     scope: byPath('/api/task-fsm/scope'),
     create: byPath('/api/task-fsm/create'),
     transition: byPath('/api/task-fsm/transition'),
@@ -124,7 +127,7 @@ async function seed(t: ReturnType<typeof setup>, taskRef: string, title: string,
   expect(e1.status).toBe(200)
 }
 
-describe('GET /api/task-fsm/session (bound 200 / record-less row = synthesized 200 / record leg exact 404 / empty id never resolves)', () => {
+describe('GET /api/task-fsm/session (bound 200 / record-less = 404 B2 / record leg exact 404 / empty id never resolves)', () => {
   it('a bound record answers 200 with its session view (E1 binds id, born active per §6.5)', async () => {
     const t = setup()
     try {
@@ -144,7 +147,7 @@ describe('GET /api/task-fsm/session (bound 200 / record-less row = synthesized 2
     }
   })
 
-  it('a legacy frozen record still answers 200 with the frozen view (存量 frozen 不回退)', async () => {
+  it('a frozen session answers 200 with BOTH faces: record mirror mode + session-side frozen key', async () => {
     const t = setup()
     try {
       await seed(t, TASK_REF, 'session 路由夹具（存量 frozen）', SESSION_ID)
@@ -154,39 +157,36 @@ describe('GET /api/task-fsm/session (bound 200 / record-less row = synthesized 2
       if (record === undefined) throw new Error('fixture missing')
       record.session = { id: SESSION_ID, mode: 'frozen', reason: '排队位：等待开工核验' }
       t.store.save(file)
+      // 分期 3 权威：`frozen` 键来自会话侧投影键（记录 mode 只是本波展示镜像）。
+      t.side.state.set(SESSION_ID, { control: null, frozen: { mode: 'frozen', reason: '排队位：等待开工核验' } })
       const hit = await call(t.session, get(`/api/task-fsm/session?id=${encodeURIComponent(SESSION_ID)}`))
       expect(hit.status).toBe(200)
       expect(hit.body.view?.session?.mode).toBe('frozen')
       expect(hit.body.view?.session?.reason).toBe('排队位：等待开工核验')
+      expect(hit.body.view?.frozen).toEqual({ mode: 'frozen', reason: '排队位：等待开工核验' })
+      expect(hit.body.view?.freezeControl).toBe('human-thaw') // concrete, never null (Q1 判据①)
     } finally {
       t.cleanup()
     }
   })
 
-  it('a record-less session id answers 200 with the synthesized full-shape view (行腿, 判据 2/3)', async () => {
+  it('a record-less session id answers 404 {ok:false, found:false} (B2 记录腿 only, 合成视图退役)', async () => {
     const t = setup()
     try {
       await seed(t, TASK_REF, 'session 路由夹具', SESSION_ID)
       const hit = await call(t.session, get(`/api/task-fsm/session?id=${encodeURIComponent(SESSION_ID)}`))
       expect(hit.status).toBe(200)
-      // 行腿合成：无 FSM 记录的会话也拿到完整视图（通道③ 恒有按钮可渲）。
-      const miss = await call(t.session, get('/api/task-fsm/session?id=session-unknown'))
-      expect(miss.status).toBe(200)
-      expect(miss.body.ok).toBe(true)
-      expect(miss.body.found).toBe(true)
-      expect(miss.body.view?.taskRef).toBe('session-unknown')
-      expect(miss.body.view?.session?.id).toBe('session-unknown')
-      // 中性语义写死：mode active（❄ 角标/watcher 不点火）、state backlog（hover 安静）。
-      expect(miss.body.view?.session?.mode).toBe('active')
-      expect(miss.body.view?.state).toBe('backlog')
-      expect(miss.body.view?.taskRef).not.toBe('') // 门3 非空 taskRef 由合成满足
-      // 判据 3（形状向后兼容）：合成视图的键集 == 记录视图的键集（同一 sessionView() 构造器），
-      // 且线面键集 = 既有字段全集（本夹具未置档 → undefined 的 freezeControl 按 JSON 语义缺席，
-      // 其余 8 键一个不少 = 向后兼容的机器证明）。
-      expect(Object.keys(miss.body.view ?? {}).sort()).toEqual(Object.keys(hit.body.view ?? {}).sort())
-      expect(Object.keys(miss.body.view ?? {}).sort()).toEqual([
-        'freezeEnabled', 'pendingAck', 'queue', 'session', 'state', 'subreasons', 'taskRef', 'title',
+      // 线面键集 = 既有 8 键 + freezeControl 具体值（净增不减, Q1）；
+      // 无冻 = `frozen` 键缺席（9 键）。
+      expect(Object.keys(hit.body.view ?? {}).sort()).toEqual([
+        'freezeControl', 'freezeEnabled', 'pendingAck', 'queue', 'session', 'state', 'subreasons', 'taskRef', 'title',
       ])
+      // 查无 = 404（四道门零改：无 view = 按钮不渲染）。
+      const miss = await call(t.session, get('/api/task-fsm/session?id=session-unknown'))
+      expect(miss.status).toBe(404)
+      expect(miss.body.ok).toBe(false)
+      expect(miss.body.found).toBe(false)
+      expect(miss.body.view).toBeUndefined()
     } finally {
       t.cleanup()
     }
@@ -225,7 +225,7 @@ describe('GET /api/task-fsm/session (bound 200 / record-less row = synthesized 2
 })
 
 describe('GET /api/task-fsm/session?ids= (批量读面, fsm-tri-fetch-retry-1130 L1.3)', () => {
-  it('ONE load serves the whole set: found+view rows, synthesized view for a missing id', async () => {
+  it('ONE load serves the whole set: found+view rows, {id, found:false} for a missing id', async () => {
     const t = setup()
     try {
       await seed(t, TASK_REF, 'batch 夹具', SESSION_ID)
@@ -240,15 +240,12 @@ describe('GET /api/task-fsm/session?ids= (批量读面, fsm-tri-fetch-retry-1130
       expect(body.ok).toBe(true)
       expect(body.results).toHaveLength(2)
       expect(body.results?.[0]).toMatchObject({ id: SESSION_ID, found: true })
-      const view = body.results?.[0]?.view as { session?: { id?: string }; freezeEnabled?: boolean }
+      const view = body.results?.[0]?.view as { session?: { id?: string }; freezeEnabled?: boolean; freezeControl?: string }
       expect(view.session?.id).toBe(SESSION_ID)
       expect(view.freezeEnabled).toBe(true) // 总闸投影 rides every batched view (关态三面同关, 机检③)
-      // 行腿恒 200：缺记录 = 合成完整视图，found:false 退场（A案, 判据 2）。
-      expect(body.results?.[1]).toMatchObject({ id: 'session-unknown', found: true })
-      const synth = body.results?.[1]?.view as { taskRef?: string; session?: { id?: string; mode?: string } }
-      expect(synth.taskRef).toBe('session-unknown')
-      expect(synth.session?.id).toBe('session-unknown')
-      expect(synth.session?.mode).toBe('active')
+      expect(view.freezeControl).toBe('human-thaw') // concrete (Q1 判据①), face 缺省分档
+      // 分期 3 B2: 查无行 = `{id, found:false}`（合成视图退役，client 落 null 不渲染）。
+      expect(body.results?.[1]).toEqual({ id: 'session-unknown', found: false })
       load.mockRestore()
     } finally {
       t.cleanup()

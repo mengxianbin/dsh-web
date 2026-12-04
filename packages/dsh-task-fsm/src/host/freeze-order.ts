@@ -52,10 +52,12 @@ export interface FreezeOrderContext {
   /** 写入·git grace 中的 session（豁免,恒前置于排序）. */
   readonly grace: ReadonlySet<string>
   /**
-   * §6.4 三态档位读口（A案单源 `sessionControls[sessionId].freezeControl`）。
-   * 缺省 = 记录侧 `record.freezeControl` 迁移残值兜底（与 client 侧 badge 同款
-   * 双态：单源优先、残值 pre-migration fallback）；生产由 watcher 注入
-   * `sessionControlOf(file, …)`。
+   * §6.4 三态档位读口（freeze-exit-fsm-1203 分期 3 改道：会话侧投影键
+   * `freezeControl` 单源，值域 `'auto' | 'human-thaw' | 'human-freeze'`）。
+   * 未设值的缺省分档不在这里解——生产由 watcher 注入 `freezeSide.controlOf(sid)`
+   * （分档在 `defaultFreezeControl` 单源）；注入缺席时 `undefined` 直接落到下一行
+   * 之后的既有 fail-open 路径（权限表 + grace 兜底，与读口引入前逐字同义）。
+   * 记录侧残值兜底 `?? record.freezeControl` 已随 Wave 2 下岗（裁决：偏离④）。
    */
   readonly sessionControl?: (sessionId: string | undefined) => FreezeControl | undefined
 }
@@ -91,7 +93,7 @@ export function isFreezeEligible(
 ): boolean {
   if (record.state !== 'active') return false // E7 only applies from active (table 三分)
   if (record.session?.mode !== 'active' || record.session.id === '') return false // already frozen/locked or session-less
-  const control = ctx.sessionControl?.(record.session?.id) ?? record.freezeControl
+  const control = ctx.sessionControl?.(record.session?.id)
   if (control === 'human-thaw') return false // §6.4 三态: 豁免期不入自动冻列（A案单源读口）
   if (!mayAutoFreeze(record, attention, declaredScopes)) return false // §6.2: human 不入列 / scope 外不入列
   if (ctx.grace.has(record.session.id)) return false // 写入·git 中走 grace（§6.6.3 豁免）

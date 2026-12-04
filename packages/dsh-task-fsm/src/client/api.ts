@@ -43,7 +43,8 @@
  * never observed — the request threw, or a 2xx body was lost mid-read — is
  * NOT a server refusal. Such a failure is classified by root cause (never a
  * bare status code) and verified with one read-back of
- * `GET /api/task-fsm/state`: a write that landed reports success, a write
+ * `GET /api/task-fsm/session?id=…`（先经 `/state` 解析会话键, 分期 3: 两值
+ * 单源在会话侧投影键）: a write that landed reports success, a write
  * that did not reports the cause, and an unreadable read-back stays
  * conservative (`失败（原因未知，可能已生效）`).
  * @module @linxin666/dsh-task-fsm/client/api
@@ -93,11 +94,20 @@ export interface FsmSessionView {
   freezeEnabled?: boolean
   /**
    * §6.4 three-state control as projected by GET /api/task-fsm/session
-   * (freeze-master-switch-1128 返工·行尾三态下拉): absent = 自动托管 (the
-   * schema's `freezeControl?` default). Drives the row-end dropdown's
-   * current-state icon and the「我改过谁」lamp.
+   * (freeze-master-switch-1128 返工·行尾三态下拉 → freeze-exit-fsm-1203 分期 3):
+   * **已解析具体值**（Q1 裁定：会话侧投影键经缺省分档后的答案，`null` 不上线）——
+   * 字段在场 = 判据①。Drives the row-end dropdown's current-state icon and
+   * the「我改过谁」lamp. Absent only on a plugin-absent/host-old answer, where
+   * the client's `?? 'auto'` fail-open fallback renders 自动托管.
    */
   freezeControl?: 'auto' | 'human-freeze' | 'human-thaw'
+  /**
+   * 会话侧冻结态（freeze-exit-fsm-1203 分期 3, §6.3 键①）: `mode: 'frozen' |
+   * 'locked'` + 冻结原因。**只在冻结态在场时上浮** —— 键缺席 = 没冻着（读面
+   * fail-open 同义）。单源 = 会话日志 `frozen` 投影键；记录 `session.mode`
+   * 只是本波展示镜像（Wave 2 退役），⛔ 不作权威判据。
+   */
+  frozen?: { mode: 'frozen' | 'locked'; reason: string }
 }
 
 /** One cache entry carries its age (fsm-tri-fetch-retry-1130 TTL). */
@@ -330,15 +340,15 @@ async function fetchFsmSingle(sessionId: string, leg: FsmSingleLeg): Promise<Fsm
 }
 
 /**
- * The frozen watcher's own leg (A案, freeze-gear-placement-1203): `?id=…&record=1`
- * asks "is there a record?" — a DIFFERENT question from the row legs' "what
- * does the row show?" (they synthesize a view when there is none). Shared
- * state would hand one caller the other's answer (404 vs synthesized 200), so
- * this fetch touches no inflight/cache/cycle/retry bookkeeping:
+ * The frozen watcher's own leg (`?id=…&record=1`): asks the record-dim face
+ * — since freeze-exit-fsm-1203 分期 3 both legs answer the SAME question
+ * (B2: 无记录 = 404, 合成视图已退役), but the watcher keeps its own fetch:
+ * this one touches no inflight/cache/cycle/retry bookkeeping, so its 404
+ * stop signal never leaks into the row bookkeeping and a 200 still lands
+ * through `answerFsmView` (cache + subscribers) exactly as the shared path:
  *   · 404 → `{view: null, notFound: true}` — the watcher's stop signal, never
  *     cached, never notified (the row cache must not learn a quiet absence);
- *   · 200 → the same record-backed view both legs share, so it lands through
- *     `answerFsmView` (cache + subscribers) exactly as the shared path did;
+ *   · 200 → the same record-backed view both legs share;
  *   · other failures → fail-open `notFound: false` (keeps the cadence).
  * @param sessionId - the session to read.
  * @returns the HTTP verdict. Never rejects.
@@ -387,9 +397,9 @@ function ensureSingleFetch(sessionId: string, wantsRetry: boolean): Promise<FsmR
 /**
  * One batched GET (`?ids=a,b,c` — fsm-tri-fetch-retry-1130 L1.3: the whole
  * mount wave collapses to ONE request / ONE server load+parse, 13→1). Every
- * addressed id comes back as its own `{id, found, view?}` row — 行腿恒
- * found:true（无记录 = 服务端合成 full-shape 视图, A案 freeze-gear-placement-1203）；
- * a row this answer did not carry fails THAT id alone.
+ * addressed id comes back as its own `{id, found, view?}` row — 分期 3 B2:
+ * 无 FSM 记录 = `{id, found:false}`（合成视图已退役, client落 `null` = 按钮
+ * 不渲染）；a row this answer did not carry fails THAT id alone.
  * @param ids - the coalesced id set (≥2).
  * @returns nothing; each id's cycle resolves through answer/fail. Never rejects.
  */
@@ -495,14 +505,13 @@ export interface FsmRefreshPolicy {
    */
   readonly retry?: boolean
   /**
-   * 仅记录腿（freeze-gear-placement-1203 A案）: ask the server for the
-   * record-backed view only — `?record=1` keeps the frozen watcher's exact-404
-   * stop rule (fsm-poll-404-1124) byte-identical while row legs synthesize a
-   * view for record-less sessions. The leg runs on its own fetch (no shared
-   * inflight / cache / cycle state): a 404 here must never leak into the row
-   * cache as a quiet absence (that is exactly the button-hiding bug A案 fixes),
-   * and a 200 carries the same record-backed view, so it still lands through
-   * `answerFsmView` (cache + subscribers) exactly as before.
+   * 仅记录腿: ask the server's record-dim face — `?record=1` since 分期 3
+   * shares the row legs' answer (B2: 无记录 = 404, 合成视图已退役), but the
+   * frozen watcher's exact-404 stop rule (fsm-poll-404-1124) rides this leg
+   * byte-identical. The leg runs on its own fetch (no shared inflight / cache
+   * / cycle state): a 404 here must never leak into the row cache as a quiet
+   * absence, and a 200 carries the same record-backed view, so it still lands
+   * through `answerFsmView` (cache + subscribers) exactly as before.
    */
   readonly recordOnly?: boolean
 }
@@ -520,10 +529,9 @@ export function refreshFsmViewOutcome(
   sessionId: string,
   options: FsmRefreshPolicy = {},
 ): Promise<FsmRefreshOutcome> {
-  // recordOnly (A案): the watcher asks a DIFFERENT question than the rows
-  // ("is there a record?" vs "what does the row show?") — one shared inflight
-  // entry would hand one caller the other's answer (404 vs synthesized 200),
-  // so this leg runs standalone. Otherwise: same single-id GET + inflight dedup
+  // recordOnly: the watcher keeps its own fetch — one shared inflight entry
+  // would mix its stop-signal semantics into the row bookkeeping, so this leg
+  // runs standalone. Otherwise: same single-id GET + inflight dedup
   // as before; transient failures enter the bounded backoff for legs that
   // opted in (订阅刷新同带重试, L2) — the watcher's own 5 s cadence and its
   // 404 stop rule are untouched.
@@ -558,30 +566,44 @@ const ACTION_TIMEOUT_MS = 10_000
 /** Read-back budget after an unobservable outcome: one GET, no retry (the read face owns cadence/retry — #fsm-tri-fetch-retry-1130). */
 const READBACK_TIMEOUT_MS = 5_000
 
-/** Minimal record shape the read-back predicate judges (GET /api/task-fsm/state). */
+/** Minimal record shape step 1 of the read-back judges (GET /api/task-fsm/state). */
 interface ActionReadbackRecord {
-  readonly session?: { readonly id?: string; readonly mode?: string }
+  readonly session?: { readonly id?: string }
 }
 
 /**
- * The `file` face the read-back predicate judges. A案
- * (freeze-gear-placement-1203): the control state lives in
- * `file.sessionControls[session.id]`（会话维度单源），so the freeze-control
- * read-back judges that map — the record side no longer carries the field.
+ * The `file` face step 1 reads: only the record→session key resolution
+ * remains (freeze-exit-fsm-1203 分期 3 —— 控制态/冻结态都在会话侧投影键，
+ * 旧档位键随 A案退役, 判据移进步骤 2 的 session view)。
  */
 interface ActionReadbackFile {
   readonly tasks?: Record<string, ActionReadbackRecord | undefined>
-  readonly sessionControls?: Record<string, { readonly freezeControl?: string } | undefined>
+}
+
+/** The session view face step 2 judges (GET /api/task-fsm/session). */
+interface ActionReadbackView {
+  readonly freezeControl?: string
+  readonly frozen?: { readonly mode?: string; readonly reason?: string } | null
 }
 
 /** Where an unobservable failure stands after the read-back check. */
 type ReadbackVerdict = 'landed' | 'absent' | 'unknown'
 
-/** Read-back seam: locate the record by taskRef and judge the write's effect (record may be absent — synthesized sessions write the session-scoped map). */
+/**
+ * Read-back seam: resolve the session key, then judge the write's effect on
+ * the session view — 两值的权威都在会话侧投影键（记录 `session.mode` 只是
+ * 本波展示镜像，⛔ 不作判据）。
+ */
 interface ActionReadback {
   readonly taskRef: string
-  readonly verify: (ctx: { readonly record: ActionReadbackRecord | undefined; readonly file: ActionReadbackFile }) => boolean
+  readonly verify: (view: ActionReadbackView) => boolean
 }
+
+/**
+ * 会话 id 形（键解析镜像, 与 host routes 的 `SESSION_ID_RE` 同式）: 会话形
+ * taskRef 跳过 `/state` 解析，直接按本尊查 `/session`。
+ */
+const SESSION_ID_RE = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** Duck-typed error view — `DOMException` is not reliably `instanceof Error` across engines. */
 interface ErrorLike {
@@ -624,28 +646,43 @@ function describeCause(cause: unknown): string {
 }
 
 /**
- * One read-back GET: did the write land despite the lost answer?
- * Fail-open to `unknown` (never claims "landed" from an unreadable read).
+ * One read-back: did the write land despite the lost answer? Two steps
+ * (freeze-exit-fsm-1203 分期 3): ① resolve the session key — a session-form
+ * `taskRef` skips the ledger read, a record key resolves through the record's
+ * `session.id` in `/state`; ② judge the effect on `GET /api/task-fsm/session`
+ * whose view carries the two session-side values. Fail-open to `unknown`
+ * (never claims "landed" from an unreadable read; a 404/5xx/parse failure of
+ * either step reads `unknown` — 查无也保守, 不冒充判据).
  * @param readback - the record locator plus its effect predicate.
- * @returns `landed` (effect visible) / `absent` (record read, effect not visible) / `unknown` (read failed).
+ * @returns `landed` (effect visible) / `absent` (view read, effect not visible) / `unknown` (read failed).
  */
 async function verifyReadback(readback: ActionReadback): Promise<ReadbackVerdict> {
   try {
-    const response = await fetch('/api/task-fsm/state', {
+    // Step 1 — session key resolution.
+    let sessionId = readback.taskRef
+    if (!SESSION_ID_RE.test(sessionId)) {
+      const response = await fetch('/api/task-fsm/state', {
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(READBACK_TIMEOUT_MS),
+      })
+      if (!response.ok) return 'unknown'
+      const body = await response.json() as { ok?: boolean; file?: ActionReadbackFile }
+      const file = body.ok === true ? body.file : undefined
+      const record = file?.tasks?.[readback.taskRef]
+      // No binding: fall through with the raw key — the `/session` leg then
+      // answers 404 and the verdict stays `unknown` (conservative).
+      sessionId = record?.session?.id || readback.taskRef
+    }
+    // Step 2 — judge the session-side view (the authority for both values).
+    const response = await fetch(`/api/task-fsm/session?id=${encodeURIComponent(sessionId)}`, {
       headers: { accept: 'application/json' },
       signal: AbortSignal.timeout(READBACK_TIMEOUT_MS),
     })
     if (!response.ok) return 'unknown'
-    const body = await response.json() as { ok?: boolean; file?: ActionReadbackFile }
-    const file = body.ok === true ? body.file : undefined
-    if (file === undefined || typeof file !== 'object') return 'unknown'
-    const tasks = file.tasks
-    if (tasks === undefined || typeof tasks !== 'object') return 'unknown'
-    // A案: a synthesized session has no record — the predicate still gets the
-    // file so it can judge the session-scoped map (wake/E7 predicates simply
-    // see `record: undefined` and answer false, the same absent verdict as before).
-    const record = tasks[readback.taskRef]
-    return readback.verify({ record, file }) ? 'landed' : 'absent'
+    const body = await response.json() as { ok?: boolean; found?: boolean; view?: ActionReadbackView }
+    const view = body.ok === true && body.found === true ? body.view : undefined
+    if (view === undefined || typeof view !== 'object') return 'unknown'
+    return readback.verify(view) ? 'landed' : 'absent'
   } catch {
     return 'unknown'
   }
@@ -756,33 +793,35 @@ async function postFsmAction(
 
 /**
  * 人解入口 (freeze-master-switch-1128 分期2): release a frozen/locked
- * session through the wake route — the state transition itself (E6 for
- * `prereq-terminal`, E4 for `quota-free`; the host 409s a trigger that does
- * not fit the record's state, and that refusal comes back loud here).
- * fsm-action-falsefail-1201: an unobservable POST outcome is verified by one
- * state read-back (`session.mode === 'active'` = the wake landed → success).
- * @param taskRef - the record to wake.
+ * session through the wake route — the host resolves the two §3.3 triggers
+ * itself（分期 3: 会话侧置活单源，零事件发射; the host still 409s a trigger
+ * that does not fit the record's state, and that refusal comes back loud
+ * here). fsm-action-falsefail-1201: an unobservable POST outcome is verified
+ * by one session read-back (`view.frozen` 键缺席 = 没冻着 → the wake landed).
+ * @param taskRef - the record (or session-form key) to wake.
  * @param trigger - which of the two §3.3 wake triggers to fire.
  * @returns the action verdict (ok / loud error).
  */
 export function wakeFsmSession(taskRef: string, trigger: 'prereq-terminal' | 'quota-free'): Promise<FsmActionResult> {
   return postFsmAction('/api/task-fsm/wake', { taskRef, trigger }, 'wake', {
     taskRef,
-    verify: ({ record }) => record?.session?.mode === 'active',
+    // 分期 3 权威单源: 判会话侧 `frozen`（键缺席/null = 没冻着 = 醒了），
+    // ⛔ 不再回落记录 session.mode（那是本波展示镜像）。
+    verify: (view) => view.frozen == null,
   })
 }
 
 /**
- * 人冻/人解门位 (freeze-master-switch-1128 分期2): write the session-scoped
+ * 人冻/人解门位 (freeze-master-switch-1128 分期2): write the session-side
  * `freezeControl` gate (`human-freeze` = machine must not auto-wake,
  * `human-thaw` = machine must not auto-freeze, `auto` = back to托管).
  * Idempotent by contract; only 404 fails, and it fails loud.
- * 分期④ 审计留痕 (2026-11-30): body 带 `actor` = 调用面（who），服务端据此落
- * `entry.controlAudit` {who/when/from→to}；缺省值 = 行尾三态下拉这一面。
+ * 分期④ 审计留痕 (2026-11-30 → 分期 3 随值迁会话侧): body 带 `actor` = 调用面
+ * （who），服务端据此落会话侧审计 {who/when/from→to}；缺省值 = 行尾三态下拉这一面。
  * fsm-action-falsefail-1201: an unobservable POST outcome is verified by one
- * state read-back (`file.sessionControls[…].freezeControl === control` = the
- * write landed → success; A案单源 freeze-gear-placement-1203).
- * @param taskRef - the record whose gate to set (会话形 taskRef = 合成回路).
+ * session read-back (`view.freezeControl === control` = the write landed →
+ * success; 分期 3 会话侧单源, concrete value on the wire).
+ * @param taskRef - the record (or session-form key) whose gate to set.
  * @param control - the §6.4 three-state control value.
  * @param actor - the calling face recorded in the audit trail (default row menu).
  * @returns the action verdict (ok / loud error).
@@ -794,27 +833,45 @@ export function setFreezeControl(
 ): Promise<FsmActionResult> {
   return postFsmAction('/api/task-fsm/freeze-control', { taskRef, control, actor }, 'freeze-control', {
     taskRef,
-    // A案单源 (freeze-gear-placement-1203): 判 `file.sessionControls` ——
-    // 键解析与服务端写面同式（有记录 = 记录的 session.id；合成回路 = taskRef
-    // 本尊即会话 id），记录侧字段已随迁清除、不再作为判据。
-    verify: ({ record, file }) => file.sessionControls?.[record?.session?.id ?? taskRef]?.freezeControl === control,
+    // 分期 3 单源: 判会话侧 `freezeControl`（具体值, 字段在场 = 判据①）。
+    verify: (view) => view.freezeControl === control,
   })
 }
 
 /**
- * 人冻动作腿 (返工·动作即置态): fire one FSM transition through the existing
- * transition route. The row menu's 人冻 chains `freeze-control human-freeze`
- * (bit first — the machine never auto-wakes mid-chain) and then this E7
- * (the freeze 本体, active state only; the table refuses other states with a
- * 409 that comes back loud here). The host refuses E7 while the master
- * switch is off (403, same gate as wake/freeze-control).
+ * 人冻动作腿 (返工·动作即置态): the freeze 本体 through its OWN route
+ * (`POST /api/task-fsm/freeze`, freeze-exit-fsm-1203 判据③ 字面全归零 —— the
+ * row menu's 人冻 chains `freeze-control human-freeze` (bit first — the
+ * machine never auto-wakes mid-chain) and then this freeze). Response is
+ * byte-parity with the retired E7 transition leg: 200 `{ok:true, record,
+ * queue}`; the host refuses while the master switch is off (403), an unknown
+ * taskRef answers 404 with a hint, an unbound record answers 400.
  *
- * fsm-action-falsefail-1201: the human-freeze leg (E7) gets the same
- * read-back verification as wake/freeze-control (`session.mode === 'frozen'`);
- * other events carry no predicate and report an unobservable outcome as a
- * classified cause with a may-have-landed hint.
+ * fsm-action-falsefail-1201: same read-back verification the E7 leg carried
+ * (`view.frozen?.mode === 'frozen'` —— 分期 3 会话侧权威): an unobservable
+ * outcome is judged by one session read-back, never by a bare status.
+ * @param taskRef - the record to freeze.
+ * @param reason - freeze reason (lands in the frozen state's `reason`).
+ * @returns the action verdict (ok / loud error).
+ */
+export function freezeFsmSession(taskRef: string, reason?: string): Promise<FsmActionResult> {
+  return postFsmAction(
+    '/api/task-fsm/freeze',
+    { taskRef, ...(reason === undefined ? {} : { reason }) },
+    'freeze',
+    { taskRef, verify: (view) => view.frozen?.mode === 'frozen' },
+  )
+}
+
+/**
+ * Generic FSM transition leg (non-freeze events: E1 bind, E8 archive, …).
+ * The 人冻 face no longer rides this route — it moved to
+ * {@link freezeFsmSession} (判据③ 字面全归零: `event === 'E7'` 特判随之删除);
+ * this function keeps the plain body shape and reports an unobservable
+ * outcome as a classified cause with a may-have-landed hint (no read-back
+ * predicate — the caller's own state owns the verdict).
  * @param taskRef - the record to transition.
- * @param event - the event id (E7 for the human freeze).
+ * @param event - the event id.
  * @param payload - optional transition payload (`reason` lands in session.reason).
  * @returns the action verdict (ok / loud error).
  */
@@ -827,6 +884,5 @@ export function transitionFsmSession(
     '/api/task-fsm/transition',
     { taskRef, event, ...(payload !== undefined ? { payload } : {}) },
     'transition',
-    event === 'E7' ? { taskRef, verify: ({ record }) => record?.session?.mode === 'frozen' } : undefined,
   )
 }

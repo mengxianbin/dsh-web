@@ -3,10 +3,11 @@
  * frozen/locked session is never auto-woken. The machine gate defers with
  * `why: 'frozen'` (defer ≠ kill) and releaseDue parks the decision in 60s
  * re-check cycles until the session unfreezes; the reader is the sync,
- * fail-open view of `task-fsm-state.json` the shell injects.
+ * fail-open view of the FREEZE projection checkpoint mirror (Wave 2,
+ * freeze-exit-fsm-1203 分期 3 — `task-fsm-state.json` 的跨包读腿已删).
  */
 import { describe, expect, it } from 'vitest'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { makeFrozenSetReader } from '../src/fsm-frozen.ts'
@@ -94,62 +95,83 @@ describe('frozen gate — onReviveDecision defers with why=frozen and no attempt
   })
 })
 
-/** Scratch state-file fixture: writes the payload, hands back its path. */
-function fixture(state: unknown): { path: string; cleanup: () => void } {
-  const dir = mkdtempSync(join(tmpdir(), 'fsm-frozen-'))
-  const path = join(dir, 'task-fsm-state.json')
-  writeFileSync(path, typeof state === 'string' ? state : JSON.stringify(state), 'utf8')
-  return { path, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+/**
+ * Checkpoint-mirror fixture: a fresh sessions dir holding the given files.
+ * (Production path = `<dsh-home>/storages/session_projcache/sessions/*.json`,
+ * freeze-exit-fsm-1203 分期 3; the reader takes an explicit dir seam here.)
+ */
+function fixture(files: Record<string, unknown>): { dir: string; cleanup: () => void } {
+  const root = mkdtempSync(join(tmpdir(), 'frozen-projcache-'))
+  const dir = join(root, 'sessions')
+  mkdirSync(dir, { recursive: true })
+  for (const [name, value] of Object.entries(files)) {
+    writeFileSync(join(dir, name), typeof value === 'string' ? value : JSON.stringify(value), 'utf8')
+  }
+  return { dir, cleanup: () => rmSync(root, { recursive: true, force: true }) }
 }
 
-describe('frozen reader — sync fail-open view of task-fsm-state.json', () => {
-  it('collects frozen and locked sessions, skipping session-less and active rows', () => {
-    const { path, cleanup } = fixture({
-      tasks: {
-        a: { session: { id: 'session-frozen', mode: 'frozen' } },
-        b: { session: { id: 'session-locked', mode: 'locked' } },
-        c: { session: { id: '', mode: 'frozen' } },
-        d: { session: { id: 'session-active', mode: 'active' } },
-      },
+/** One checkpoint's `frozen` row (`val` = the whole `{mode, reason} | null` value). */
+function frozenRow(mode: 'frozen' | 'locked' | null): unknown {
+  return { record: { rows: { frozen: { val: mode === null ? null : { mode, reason: '内存让路' } } } } }
+}
+
+describe('frozen reader — sync fail-open view of the freeze projection mirror', () => {
+  it('collects frozen and locked sessions, skipping null/absent rows; both id spellings answer', () => {
+    const { dir, cleanup } = fixture({
+      'session-frozen.json': frozenRow('frozen'),
+      'session-locked.json': frozenRow('locked'),
+      'session-active.json': frozenRow(null),
+      'session-norow.json': { record: { rows: { sessionClass: { val: 'human' } } } },
+      'f6f0f0-abcd.json': frozenRow('frozen'), // 光身 uuid 文件名 → 两种拼法都入集合
     })
     try {
-      expect(makeFrozenSetReader({ path })()).toEqual(new Set(['session-frozen', 'session-locked']))
+      const set = makeFrozenSetReader({ dir })()
+      // 每个文件按两种 id 拼法入集合（canonical + 光身 uuid，同 ask-pending 先例）。
+      expect([...set].sort()).toEqual(
+        ['f6f0f0-abcd', 'frozen', 'locked', 'session-f6f0f0-abcd', 'session-frozen', 'session-locked'].sort(),
+      )
+      expect(set.has('session-active')).toBe(false)
+      expect(set.has('session-norow')).toBe(false)
     } finally {
       cleanup()
     }
   })
 
-  it('fails open to the empty set when the authority is missing', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'fsm-frozen-'))
+  it('fails open to the empty set when the authority (directory) is missing', () => {
+    const root = mkdtempSync(join(tmpdir(), 'frozen-projcache-'))
     try {
-      expect(makeFrozenSetReader({ path: join(dir, 'absent.json') })()).toEqual(new Set())
+      expect(makeFrozenSetReader({ dir: join(root, 'absent') })()).toEqual(new Set())
     } finally {
-      rmSync(dir, { recursive: true, force: true })
+      rmSync(root, { recursive: true, force: true })
     }
   })
 
-  it('fails open to the empty set when the authority is corrupt', () => {
-    const { path, cleanup } = fixture('{not json')
+  it('fails open to the empty set when the only checkpoint is corrupt — and one corrupt file never unfreezes a good one', () => {
+    const broken = fixture({ 'session-bad.json': '{not json' })
     try {
-      expect(makeFrozenSetReader({ path })()).toEqual(new Set())
+      expect(makeFrozenSetReader({ dir: broken.dir })()).toEqual(new Set())
     } finally {
-      cleanup()
+      broken.cleanup()
+    }
+    const mixed = fixture({ 'session-frozen.json': frozenRow('frozen'), 'session-bad.json': '{not json' })
+    try {
+      expect(makeFrozenSetReader({ dir: mixed.dir })()).toEqual(new Set(['session-frozen', 'frozen']))
+    } finally {
+      mixed.cleanup()
     }
   })
 
-  it('serves one file read per TTL window (gate bursts share the snapshot)', () => {
-    const { path, cleanup } = fixture({
-      tasks: { a: { session: { id: 'session-frozen', mode: 'frozen' } } },
-    })
+  it('serves one scan per TTL window (gate bursts share the snapshot)', () => {
+    const { dir, cleanup } = fixture({ 'session-frozen.json': frozenRow('frozen') })
     try {
       const clock = { value: 0 }
-      const read = makeFrozenSetReader({ path, now: () => clock.value })
-      expect(read()).toEqual(new Set(['session-frozen']))
+      const read = makeFrozenSetReader({ dir, now: () => clock.value })
+      expect(read()).toEqual(new Set(['session-frozen', 'frozen']))
       // Within the TTL the file change is invisible (cached snapshot).
-      writeFileSync(path, JSON.stringify({ tasks: {} }), 'utf8')
+      writeFileSync(join(dir, 'session-frozen.json'), JSON.stringify(frozenRow(null)), 'utf8')
       clock.value = 999
-      expect(read()).toEqual(new Set(['session-frozen']))
-      // Past the TTL the next gate call re-reads.
+      expect(read()).toEqual(new Set(['session-frozen', 'frozen']))
+      // Past the TTL the next gate call re-reads (mtime/size moved).
       clock.value = 1_000
       expect(read()).toEqual(new Set())
     } finally {
