@@ -680,7 +680,7 @@ describe('读面换源 (freezeControl / frozen / freezeEnabled 读会话侧 summ
     const store = installSummary({ 'session-1': { freezeControl: 'human-thaw', frozen: null, freezeEnabled: true } })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
-    expect(glyph().textContent).toContain('☀️') // summary human-thaw wins over view auto
+    expect(glyph().textContent).toContain('☀') // summary human-thaw wins over view auto（字形随 tri-sun-dim-1203 dev 现行：去 VS16）
     expect(glyph().closest('[data-fsm-tri]')?.getAttribute('data-fsm-tri')).toBe('human-thaw')
 
     const before = urls().length
