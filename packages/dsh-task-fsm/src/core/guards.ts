@@ -23,7 +23,7 @@ export interface GuardDeps {
   scopeRegistered(scope: string): boolean
   /** G4: machine readings for the acceptance gate (§6.1). */
   acceptanceReadings(): readonly AcceptanceReading[]
-  /** G5: heartbeat liveness + redisp circuit breaker (revive 管线, §7.4). */
+  /** G5: the death evidence this transition carries (`stalled` = 断链判死在场, E13/E14 契约面) + redisp circuit breaker (revive 管线, §7.4). */
   heartbeat(): { stalled: boolean; redisp: number; maxRedisp: number }
   /** G6: who is attempting a terminal write (§6.2 权限账). */
   writer(): 'acceptance-gate' | 'human' | 'other'
@@ -88,13 +88,19 @@ export function g4AcceptanceGate(deps: GuardDeps): GuardResult {
   })
 }
 
-/** G5 心跳验活 — stalled 拒；redisp ≥ N 熔断拒（§7.4 机械重派计数）. */
+/**
+ * G5 心跳验活 — **断链证据在场（stalled=true）才放行**；活链/零证据拒
+ * （fail-closed：无证据不判死。fsm-release-path-1205 极性修正——契约面 =
+ * `sources.ts` evidence.stalled「the host observed a dead chain this
+ * transition (E13/E14 evidence)」+ `stall.ts`「E13 断链 → G5 stalled
+ * evidence」：断链判死在场却拒 E13 = 极性反）；redisp ≥ N 熔断拒（§7.4 不动）.
+ */
 export function g5Heartbeat(deps: GuardDeps): GuardResult {
   return guard('G5', () => {
     const hb = deps.heartbeat()
-    if (hb.stalled) return deny('G5', '心跳超时（断链判死阈值在场）')
+    if (!hb.stalled) return deny('G5', '心跳存活（断链判死阈值缺席）→ 拒断链/重派事件')
     if (hb.redisp >= hb.maxRedisp) return deny('G5', `重派 ${hb.redisp}/${hb.maxRedisp} 已熔断（停手人裁）`)
-    return pass('G5', `心跳存活；重派 ${hb.redisp}/${hb.maxRedisp}`)
+    return pass('G5', `断链判死在场；重派 ${hb.redisp}/${hb.maxRedisp}`)
   })
 }
 

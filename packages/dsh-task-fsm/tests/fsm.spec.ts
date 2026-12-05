@@ -143,30 +143,57 @@ describe('active lifecycle rows', () => {
 })
 
 describe('blocked / waiting rows', () => {
-  it('E13 断链 bumps redisp and lands blocked; G5 blows the cap at N', () => {
-    const alive = applyTransition(record('active'), 'E13', deps(), payload)
-    expect(alive.ok).toBe(true)
-    if (alive.ok) {
-      expect(alive.record.state).toBe('blocked')
-      expect(alive.record.attempts.redisp).toBe(1)
+  it('E13 断链判死（stalled:true）→ blocked + redisp+1 + 释放绑定；活链/熔断帽照拒（fsm-release-path-1205）', () => {
+    const dead = applyTransition(
+      record('active', { session: { id: 'session-dead', mode: 'active', reason: '' } }),
+      'E13',
+      deps({ heartbeat: () => ({ stalled: true, redisp: 0, maxRedisp: 3 }) }),
+      payload,
+    )
+    expect(dead.ok).toBe(true)
+    if (dead.ok) {
+      expect(dead.record.state).toBe('blocked')
+      expect(dead.record.attempts.redisp).toBe(1)
+      expect(dead.record.session?.id).toBe('') // 断链释放：死绑定不再占 409 闸
     }
-    const blown = applyTransition(record('active'), 'E13', deps({ heartbeat: () => ({ stalled: false, redisp: 3, maxRedisp: 3 }) }), payload)
+    const alive = applyTransition(
+      record('active', { session: { id: 'session-live', mode: 'active', reason: '' } }),
+      'E13',
+      deps(),
+      payload,
+    )
+    expect(alive.ok).toBe(false) // 活链（stalled:false）照拒 = 正向不误放
+    if (!alive.ok) expect(alive.guard).toBe('G5')
+    const blown = applyTransition(record('active'), 'E13', deps({ heartbeat: () => ({ stalled: true, redisp: 3, maxRedisp: 3 }) }), payload)
     expect(blown.ok).toBe(false)
     if (!blown.ok) expect(blown.guard).toBe('G5')
   })
 
-  it('E14 机械重派 unblocks when 409+breaker clear, refuses at the cap', () => {
+  it('E14 机械重派（断链证据在场）解阻认领新会话；熔断帽/409 双跑照拒（fsm-release-path-1205）', () => {
     const blocked = record('blocked', { cause: 'chain-dead' })
-    const ok = applyTransition(blocked, 'E14', deps(), payload)
+    const ok = applyTransition(
+      blocked,
+      'E14',
+      deps({ heartbeat: () => ({ stalled: true, redisp: 0, maxRedisp: 3 }) }),
+      { ...payload, sessionId: 'session-new' },
+    )
     expect(ok.ok).toBe(true)
     if (ok.ok) {
       expect(ok.record.state).toBe('active')
       expect(ok.record.cause).toBeUndefined()
+      expect(ok.record.session?.id).toBe('session-new')
     }
-    const cap = applyTransition(blocked, 'E14', deps({ heartbeat: () => ({ stalled: false, redisp: 3, maxRedisp: 3 }) }), payload)
+    const cap = applyTransition(blocked, 'E14', deps({ heartbeat: () => ({ stalled: true, redisp: 3, maxRedisp: 3 }) }), payload)
     expect(cap.ok).toBe(false)
-    const dual = applyTransition(blocked, 'E14', deps({ liveTaskSessions: () => 1 }), payload)
-    expect(dual.ok).toBe(false)
+    if (!cap.ok) expect(cap.guard).toBe('G5')
+    const dual = applyTransition(
+      blocked,
+      'E14',
+      deps({ heartbeat: () => ({ stalled: true, redisp: 0, maxRedisp: 3 }), liveTaskSessions: () => 1 }),
+      payload,
+    )
+    expect(dual.ok).toBe(false) // 旧绑定仍在 → G2 防双跑（释放 ≠ 放开双跑）
+    if (!dual.ok) expect(dual.guard).toBe('G2')
   })
 
   it('E6 前置终态 releases the freeze back to active (wake trigger 1)', () => {
