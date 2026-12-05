@@ -730,7 +730,8 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         // 分期 3 (freeze-exit-fsm-1203): 置活单源在会话侧 —— ⛔ 不再 applyTransition
         // （零 E4/E6 发射），记录侧只做零 history 结构镜像（Wave 2 退役）。
         // 双形键解析（裁定 B）: 会话形 → 本尊 + 按会话找记录；记录形 → 记录 +
-        // 键 = record.session.id；查无 → 404 + hint（语义不变）。
+        // 键 = record.session.id；非会话形查无 → 404 + hint（语义不变）。
+        // 会话形无记录 → 会话侧直判放行（2026-12-05「依赖记录 = 旧判据」）。
         const file = store.load()
         const resolved = SESSION_ID_RE.test(taskRef)
           ? { sessionId: taskRef, record: Object.values(file.tasks).find((r) => r.session?.id === taskRef) }
@@ -738,6 +739,25 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         const bound = resolved.record
         const sessionId = resolved.sessionId
         if (bound === undefined) {
+          // 放行 (2026-12-05 用户裁定「依赖记录 = 旧判据」): 会话形无记录 →
+          // 会话侧直判——置活单源本就在会话侧 (裁定 B), 记录格判只是老 E4/E6
+          // 的记录面遗留; 无记录 = 无生命周期可格, 判「冻着才许醒」即可。
+          // 非会话形查无仍 404 (语义与 hint 不变)。
+          if (SESSION_ID_RE.test(taskRef)) {
+            if (freezeSide.frozenOf(taskRef) === null) {
+              console.warn(`[task-fsm] wake REFUSED status=409 taskRef=${taskRef} trigger=${trigger} detail=not frozen (nothing to wake)`)
+              writeJson(res, 409, { ok: false, error: 'not frozen (nothing to wake)' })
+              return
+            }
+            const thawed = await freezeSide.setFrozen(taskRef, null)
+            if (!thawed.ok) {
+              console.warn(`[task-fsm] wake freeze-side write FAILED taskRef=${taskRef} sessionId=${taskRef} reason=${thawed.reason}`)
+              writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${thawed.reason}` })
+              return
+            }
+            writeJson(res, 200, { ok: true, woke: true, sessionId: taskRef, record: null })
+            return
+          }
           console.warn(`[task-fsm] wake REFUSED status=404 taskRef=${taskRef} trigger=${trigger} detail=unknown taskRef`)
           writeJson(res, 404, { ok: false, error: 'unknown taskRef', hint: HINT_UNKNOWN_TASKREF })
           return
@@ -828,7 +848,8 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
       }
       try {
         // 双形键解析（裁定 B，与老 E7 腿逐字同源）: 记录形 → 键 = 记录 session.id；
-        // 会话形 → 键 = 本尊 + 按会话找记录（格判与回执都要记录）；查无 → 404+hint。
+        // 会话形 → 键 = 本尊 + 按会话找记录（格判与回执都要记录）；非会话形查无 →
+        // 404+hint。会话形无记录 → 会话侧直判放行（2026-12-05「依赖记录 = 旧判据」）。
         const file = store.load()
         const own = file.tasks[taskRef]
         const resolved = own !== undefined
@@ -839,6 +860,26 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         const bound = resolved.record
         const sessionId = resolved.sessionId
         if (bound === undefined) {
+          // 放行 (2026-12-05 用户裁定「依赖记录 = 旧判据」): 会话形无记录 →
+          // 会话侧直判——冻结态单源本就在会话侧 (裁定 B), 记录格判只是老 E7
+          // 的记录面遗留; 无记录 = 无生命周期可格, 判「没冻着才许冻」即可。
+          // 非会话形查无仍 404 (语义与 hint 不变)。
+          if (SESSION_ID_RE.test(taskRef)) {
+            if (freezeSide.frozenOf(taskRef) !== null) {
+              console.warn(`[task-fsm] freeze REFUSED status=409 taskRef=${taskRef} detail=already frozen`)
+              writeJson(res, 409, { ok: false, kind: 'not-applicable', detail: 'already frozen (nothing to freeze)' })
+              return
+            }
+            const bareReason = typeof body?.reason === 'string' ? body.reason : ''
+            const direct = await freezeSide.freeze(taskRef, bareReason, 'human-freeze')
+            if (!direct.ok) {
+              console.warn(`[task-fsm] freeze freeze-side write FAILED taskRef=${taskRef} sessionId=${taskRef} reason=${direct.reason}`)
+              writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${direct.reason}` })
+              return
+            }
+            writeJson(res, 200, { ok: true, record: null, queue: null })
+            return
+          }
           console.warn(`[task-fsm] freeze REFUSED status=404 taskRef=${taskRef} detail=unknown taskRef`)
           writeJson(res, 404, { ok: false, error: 'unknown taskRef', hint: HINT_UNKNOWN_TASKREF })
           return

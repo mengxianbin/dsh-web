@@ -21,8 +21,13 @@
  * Glyphs per §九④ 拍板: ☀ 人解 / ⚙ 托管 / 🔒 人冻 — 托管 now WEARS ⚙ (this
  * seat overturns the 2026-11-27 「托管不放图标」 quiet-absence rule); the
  * leading ❄/🔒 mark still answers 「此刻谁真冻着」 (two icons, two questions).
- * Quiet absence stays: no record, master switch off, blank row. The menu
- * portals to document.body so leaving the row never kills an open menu.
+ * Quiet absence stays: summary row unanswered (store unbound / no freeze
+ * keys), master switch off, blank row. **无记录不再缺席** (2026-12-05 用户
+ * 裁定「原地施工修」+「依赖记录 = 旧判据」): the record leg 404s exactly as
+ * B2 keeps it, but the summary row carries the three freeze keys for EVERY
+ * session, so the button renders from it and writes with the session-form
+ * key. The menu portals to document.body so leaving the row never kills an
+ * open menu.
  * @module @linxin666/dsh-task-fsm/client/FsmTriStateButton
  */
 
@@ -170,18 +175,29 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
     }
   }, [open])
 
-  if (view === undefined || view === null) return null
-  if ((summary?.freezeEnabled ?? view.freezeEnabled) === false) return null // 关态三面同关 (机检③ client face)
-  if (view.taskRef === '') return null
+  // 放行门 (2026-12-05 用户裁定「原地施工修」+「依赖记录 = 旧判据」——四道门
+  // 修订, 取代 freeze-reclaim-design-1127 §6.7.1「四道门零改」与 tri-state-
+  // button.spec「无记录 → 不渲染」旧判据):
+  //   ① 取数在途 (view === undefined) → 仍等首答 (防闪烁乱猜);
+  //   ② 无记录 (view === null) → **不再退场**: 档位三键骑 summary (B2), 只要
+  //      summary 有答就渲染; 仅 summary 也未答 (store 未绑/行无冻键 = 降级面)
+  //      才维持旧静默;
+  //   ③ 总闸关 (freezeEnabled=false) → 三面同关 (机检③ client face) 照旧;
+  //   ④ 写锚: 无记录/无 taskRef → 退用**会话形键** (sessionId)——freeze-
+  //      control / freeze / wake 三写面均按裁定 B 双形键解析会话形, 记录形
+  //      键只在记录在场时优先 (读数语义零改)。
+  if (view === undefined) return null
+  if (view === null && summary === undefined) return null
+  if ((summary?.freezeEnabled ?? view?.freezeEnabled) === false) return null
 
-  const taskRef = view.taskRef
-  const current: Control = summary?.freezeControl ?? view.freezeControl ?? 'auto'
+  const taskRef = view !== null && view.taskRef !== '' ? view.taskRef : sessionId
+  const current: Control = summary?.freezeControl ?? view?.freezeControl ?? 'auto'
   // B2 换源: the summary row's `frozen` answers first (whole-row: null =
   // answered not-frozen), the record mirror keeps the fail-open fallback.
   const frozen = summary !== undefined
     ? summary.frozen !== null
-    : view.session?.mode === 'frozen' || view.session?.mode === 'locked'
-  const state = view.state
+    : view?.session?.mode === 'frozen' || view?.session?.mode === 'locked'
+  const state = view?.state
 
   const fail = (detail: string | undefined): void => {
     setError(`${t('fsm.frozen.fail')}: ${detail ?? 'unknown error'}`)
