@@ -710,7 +710,7 @@ const url = ctx.betterSidebar.hostRouteUrl(
 )
 ```
 
-> 注：内置的 `api.ts` 是 better-sidebar 内部模块，外部插件 **不要** value-import 它（构建纯度门会挡）；按上表模式自己 fetch 即可，路由一律经 `hostRouteUrl()`（或等价的「相对路径 + 页面前缀」解析）。所有 HTTP/WS 路由复用宿主 `ctx.connection.admit(req)`：Host/Origin 与浏览器认证均由宿主裁决，只有返回带 `peer` 的裁决才准入（`requestRejection` 包装已随宿主鉴权重构删除）；同源页面也必须先完成宿主登录。
+> 注：内置的 `api.ts` 是 better-sidebar 内部模块，外部插件 **不要** value-import 它（构建纯度门会挡）；按上表模式自己 fetch 即可，路由一律经 `hostRouteUrl()`（或等价的「相对路径 + 页面前缀」解析）。所有 HTTP/WS 路由复用宿主 `ctx.connection.admit(req)`：Host/Origin 与浏览器认证均由宿主裁决，只有返回带 `peer` 的裁决才准入（`requestRejection` 包装已随宿主鉴权重构删除）；**调用方插件的 `inject` 必须含 `'connection.authentication'`**（`admit` 会读宿主凭据注册表，cordis 守卫按调用方帧校验，缺项 = `cannot get property "connection.authentication" without inject`、全路由 400；宿主先例 = `authentication-token`）；同源页面也必须先完成宿主登录。
 
 ---
 
