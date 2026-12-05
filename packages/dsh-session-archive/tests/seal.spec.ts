@@ -16,6 +16,18 @@ import { analyzeSeal, isGreenSeal, isStaleSeal, latestTranscriptPath, sealMarker
 import { SENTINEL_ERA_START } from '../src/host/seal.ts'
 import { assistantMsg, createFakeHost, userMsg, writeTranscript, type FakeHost } from './fixtures.ts'
 
+/**
+ * `analyzeSeal` minus the archive-seal-criteria-1205 `criteria` field: these
+ * legacy whole-object `toEqual` assertions keep their exact pre-criteria
+ * shape (verdict / detail / lastLine / followUpCount semantics unchanged by
+ * the new field), while the 判据 table itself is asserted in seal-criteria.spec.
+ */
+function legacySeal(...args: Parameters<typeof analyzeSeal>): ReturnType<typeof analyzeSeal> {
+  const { criteria, ...rest } = analyzeSeal(...args)
+  void criteria
+  return rest
+}
+
 function dirOf(host: FakeHost, id: string): string {
   return join(host.home, 'sessions', '--Users-demo--', id.startsWith('session-') ? id.slice('session-'.length) : id)
 }
@@ -99,7 +111,7 @@ describe('seal grouping — green tier', () => {
       userMsg('收口'),
       assistantMsg(endorsedDone(1, [repo.hash])),
     ])
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     expect(result).toEqual({ id: 'session-a', verdict: 'DONE', detail: 'sentinel-ok', lastLine: expect.any(String) })
     expect(isGreenSeal(result.verdict)).toBe(true)
   })
@@ -107,7 +119,7 @@ describe('seal grouping — green tier', () => {
   it('N_A sentinel in the last assistant message reads N_A', () => {
     const host = createFakeHost()
     withTranscript(host, 'session-a', [assistantMsg(SAVE_NA)])
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     expect(result.verdict).toBe('N_A')
     expect(result.detail).toBe('no-artifacts-by-design')
     expect(isGreenSeal(result.verdict)).toBe(true)
@@ -116,7 +128,7 @@ describe('seal grouping — green tier', () => {
   it('no sentinel and no save trace anywhere reads NEUTRAL', () => {
     const host = createFakeHost()
     withTranscript(host, 'session-a', [userMsg('hello'), assistantMsg(CLEAN_REPLY)])
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     expect(result).toEqual({ id: 'session-a', verdict: 'NEUTRAL', detail: 'no-save-trace', lastLine: expect.any(String) })
     expect(isGreenSeal(result.verdict)).toBe(true)
   })
@@ -127,7 +139,7 @@ describe('seal grouping — green tier', () => {
       userMsg('收口了吗'),
       assistantMsg('落点头 = `03a153a0`（修 batch），任务回填进 tasks.md#some-anchor。'),
     ])
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     expect(result).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'work-trace-no-sentinel', lastLine: expect.any(String) })
     expect(isGreenSeal(result.verdict)).toBe(false)
   })
@@ -137,14 +149,14 @@ describe('seal grouping — unsealed tier', () => {
   it('PENDING sentinel in the last assistant message reads sentinel-pending (machine code, no annotation)', () => {
     const host = createFakeHost()
     withTranscript(host, 'session-a', [assistantMsg(SAVE_PENDING)])
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     expect(result).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'sentinel-pending', lastLine: expect.any(String) })
   })
 
   it('save flow stopped in the last assistant message reads save-tail-no-sentinel', () => {
     const host = createFakeHost()
     withTranscript(host, 'session-a', [userMsg('保存'), assistantMsg(SAVE_TAIL)])
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     expect(result).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'save-tail-no-sentinel', lastLine: expect.any(String) })
   })
 
@@ -155,7 +167,7 @@ describe('seal grouping — unsealed tier', () => {
       assistantMsg('收到，等验证结果。'),
       assistantMsg(CLEAN_REPLY),
     ])
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     expect(result).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'save-trace-no-sentinel', lastLine: expect.any(String) })
   })
 
@@ -167,7 +179,7 @@ describe('seal grouping — unsealed tier', () => {
       userMsg('再帮我查一个东西'), // 3
       assistantMsg(CLEAN_REPLY), // 4
     ])
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     // Chat messages strictly after the sentinel-bearing message = 2.
     expect(result).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'sentinel-stale', followUpCount: 2, lastLine: expect.any(String) })
     expect(isStaleSeal(result)).toBe(true)
@@ -179,7 +191,7 @@ describe('seal grouping — legacy cut', () => {
   it('unsealed save session last written before 2026-10-26 reads LEGACY, not UNSEALED', () => {
     const host = createFakeHost()
     withTranscript(host, 'session-a', [assistantMsg(SAVE_TAIL)], { mtimeMs: SENTINEL_ERA_START - 86_400_000 })
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     expect(result).toEqual({ id: 'session-a', verdict: 'LEGACY', detail: 'legacy-save-no-sentinel', lastLine: expect.any(String) })
     expect(isGreenSeal(result.verdict)).toBe(true)
   })
@@ -193,20 +205,20 @@ describe('seal grouping — legacy cut', () => {
       userMsg('隔一轮再问'),
       assistantMsg(CLEAN_REPLY),
     ], { mtimeMs: SENTINEL_ERA_START - 86_400_000 })
-    expect(analyzeSeal('session-a', dirOf(host, 'session-a')).verdict).toBe('LEGACY')
+    expect(legacySeal('session-a', dirOf(host, 'session-a')).verdict).toBe('LEGACY')
   })
 
   it('a pre-cut transcript without any save signal still reads NEUTRAL (the cut only downgrades unsealed)', () => {
     const host = createFakeHost()
     withTranscript(host, 'session-a', [userMsg('hi'), assistantMsg('yo')], { mtimeMs: SENTINEL_ERA_START - 86_400_000 })
-    expect(analyzeSeal('session-a', dirOf(host, 'session-a')).verdict).toBe('NEUTRAL')
+    expect(legacySeal('session-a', dirOf(host, 'session-a')).verdict).toBe('NEUTRAL')
   })
 })
 
 describe('seal grouping — unknown tier (解不出/找不到)', () => {
   it('a session with no directory reads UNKNOWN transcript-not-found', () => {
     const host = createFakeHost()
-    const result = analyzeSeal('session-missing', dirOf(host, 'session-missing'))
+    const result = legacySeal('session-missing', dirOf(host, 'session-missing'))
     expect(result).toEqual({ id: 'session-missing', verdict: 'UNKNOWN', detail: 'transcript-not-found' })
   })
 
@@ -215,7 +227,7 @@ describe('seal grouping — unknown tier (解不出/找不到)', () => {
     const dir = dirOf(host, 'session-a')
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, 'notes.txt'), 'no transcript here')
-    expect(analyzeSeal('session-a', dir).detail).toBe('transcript-not-found')
+    expect(legacySeal('session-a', dir).detail).toBe('transcript-not-found')
   })
 
   it('an undecodable transcript reads UNKNOWN empty-transcript, never a silent pass', () => {
@@ -224,12 +236,12 @@ describe('seal grouping — unknown tier (解不出/找不到)', () => {
     const dirA = dirOf(host, 'session-a')
     mkdirSync(dirA, { recursive: true })
     writeFileSync(join(dirA, 'session.jsonl.zstd'), Buffer.alloc(64, 7))
-    expect(analyzeSeal('session-a', dirA)).toEqual({ id: 'session-a', verdict: 'UNKNOWN', detail: 'empty-transcript' })
+    expect(legacySeal('session-a', dirA)).toEqual({ id: 'session-a', verdict: 'UNKNOWN', detail: 'empty-transcript' })
     // Plain text that parses to no events is "解不出" too.
     const dirB = dirOf(host, 'session-b')
     mkdirSync(dirB, { recursive: true })
     writeFileSync(join(dirB, 'session.jsonl'), 'this is not jsonl at all')
-    expect(analyzeSeal('session-b', dirB)).toEqual({ id: 'session-b', verdict: 'UNKNOWN', detail: 'empty-transcript' })
+    expect(legacySeal('session-b', dirB)).toEqual({ id: 'session-b', verdict: 'UNKNOWN', detail: 'empty-transcript' })
   })
 })
 
@@ -244,7 +256,7 @@ describe('transcript selection — highest generation wins', () => {
       assistantMsg(endorsedDone(1, [repo.hash])),
     ], { version: 4 })
     expect(latestTranscriptPath(dirOf(host, 'session-a'))).toBe(join(dirOf(host, 'session-a'), 'session.v4.jsonl.zstd'))
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     expect(result.verdict).toBe('DONE')
   })
 
@@ -270,7 +282,7 @@ describe('decode — multi-frame transcripts', () => {
       userMsg('帧尾追问'),
       assistantMsg('（帧尾追加）'),
     ], { frames: 2 })
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     expect(result.verdict).toBe('UNSEALED')
     expect(result.detail).toBe('sentinel-stale')
   })
@@ -295,7 +307,7 @@ describe('endorsement recheck — a bare DONE never stays green (seal-noendorse-
       assistantMsg('收口完成。\n\nSAVE_STATUS=DONE'),
     ])
     // When the seal is judged
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     // Then it leaves the green tier with the scanner's no-endorsement reading
     expect(result).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
     expect(isGreenSeal(result.verdict)).toBe(false)
@@ -311,7 +323,7 @@ describe('endorsement recheck — a bare DONE never stays green (seal-noendorse-
       assistantMsg(endorsedDone(1, [repo.hash])),
     ])
     // When the seal is judged, the endorsement recheck finds the hash and its remote ref
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     // Then the DONE verdict stays in the green tier
     expect(result).toEqual({ id: 'session-a', verdict: 'DONE', detail: 'sentinel-ok', lastLine: expect.any(String) })
     expect(isGreenSeal(result.verdict)).toBe(true)
@@ -327,7 +339,7 @@ describe('endorsement recheck — a bare DONE never stays green (seal-noendorse-
     ])
     // When the seal is judged, the endorsement recheck misses the hash
     // Then the endorsement fails and the verdict leaves the green tier
-    expect(analyzeSeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
   })
 
   it('operator gets non-green when one of two endorsed hashes is unreachable', () => {
@@ -340,7 +352,7 @@ describe('endorsement recheck — a bare DONE never stays green (seal-noendorse-
     ])
     // When the seal is judged, the recheck walks every hash in the message
     // Then the whole endorsement fails
-    expect(analyzeSeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
   })
 
   it('operator gets non-green when commits= names no backticked hash at all', () => {
@@ -351,7 +363,7 @@ describe('endorsement recheck — a bare DONE never stays green (seal-noendorse-
     ])
     // When the seal is judged, there is nothing to recheck
     // Then it cannot stay green
-    expect(analyzeSeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
   })
 
   it('operator keeps N_A green without any endorsement recheck', () => {
@@ -362,7 +374,7 @@ describe('endorsement recheck — a bare DONE never stays green (seal-noendorse-
     ])
     // When the seal is judged, N_A never runs the recheck
     // Then it keeps its green tier
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     expect(result).toEqual({ id: 'session-a', verdict: 'N_A', detail: 'no-artifacts-by-design', lastLine: expect.any(String) })
     expect(isGreenSeal(result.verdict)).toBe(true)
   })
@@ -378,7 +390,7 @@ describe('declared-list endorsement — 核验与声明同源 (seal-declare-veri
       assistantMsg(declaredDone([repo.hash], ['f'.repeat(40)])),
     ])
     // When the seal is judged, only the declared list is verified
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     // Then the DONE verdict stays green — 清单外散文 hash 一概不核
     expect(result).toEqual({ id: 'session-a', verdict: 'DONE', detail: 'sentinel-ok', lastLine: expect.any(String) })
     expect(isGreenSeal(result.verdict)).toBe(true)
@@ -392,7 +404,7 @@ describe('declared-list endorsement — 核验与声明同源 (seal-declare-veri
     ])
     // When the seal is judged, the declared hash fails verification
     // Then the endorsement fails and the verdict leaves the green tier
-    expect(analyzeSeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
   })
 
   it('operator gets non-green when commits= length disagrees with the declared list', () => {
@@ -405,7 +417,7 @@ describe('declared-list endorsement — 核验与声明同源 (seal-declare-veri
     ])
     // When the seal is judged, the list cannot back the claimed commits count
     // Then the endorsement fails (防伪：commits 与清单长度不符仍红)
-    expect(analyzeSeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
   })
 
   it('operator keeps the legacy message-wide scan when the tail declares no list', () => {
@@ -418,7 +430,7 @@ describe('declared-list endorsement — 核验与声明同源 (seal-declare-veri
     ])
     // When the seal is judged, the legacy path still scans the whole message
     // Then the dead prose hash fails the endorsement exactly as before
-    expect(analyzeSeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
   })
 })
 
@@ -433,7 +445,7 @@ describe('lexical-decoration stripping — 剥首尾反引号 (seal-hash-backtic
       assistantMsg(`联动腿贴行：\n- **harness（脚本化声明，六维全绿）**：\`SAVE_STATUS=DONE${declaredTail([repo.hash, repo.hash2])}\``),
     ])
     // When the seal is judged, the closing backtick is stripped, not hashed
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     // Then the declared list verifies and DONE stays green
     expect(result).toEqual({ id: 'session-a', verdict: 'DONE', detail: 'sentinel-ok', lastLine: expect.any(String) })
     expect(isGreenSeal(result.verdict)).toBe(true)
@@ -448,7 +460,7 @@ describe('lexical-decoration stripping — 剥首尾反引号 (seal-hash-backtic
       assistantMsg(`落点头已声明。\n\nSAVE_STATUS=DONE${declaredTail([repo.hash, 'zz'], 2)}\``),
     ])
     // When the seal is judged, the invalid item fails closed — never silently dropped
-    expect(analyzeSeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
   })
 
   it('operator keeps DONE green when list items carry their own backticks', () => {
@@ -461,7 +473,7 @@ describe('lexical-decoration stripping — 剥首尾反引号 (seal-hash-backtic
       assistantMsg(`落点头已声明。\n\nSAVE_STATUS=DONE${endorsedTail(2)} hashes=${itemized}`),
     ])
     // When the seal is judged, each item is stripped then verified
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     // Then DONE stays green — 项级剥离
     expect(result).toEqual({ id: 'session-a', verdict: 'DONE', detail: 'sentinel-ok', lastLine: expect.any(String) })
     expect(isGreenSeal(result.verdict)).toBe(true)
@@ -475,7 +487,7 @@ describe('lexical-decoration stripping — 剥首尾反引号 (seal-hash-backtic
     ])
     // When the seal is judged, stripping only repairs formatting, not content
     // Then the dead hash still fails verification (剥离只及排版不及内容)
-    expect(analyzeSeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
   })
 })
 
@@ -493,7 +505,7 @@ describe('in-item truncation — 项内截断 (seal-backtick-miditem-1108)', () 
       ),
     ])
     // When the seal is judged, each item truncates at its first non-hex char
-    const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+    const result = legacySeal('session-a', dirOf(host, 'session-a'))
     // Then the declared list verifies and DONE stays green (三态：中段粘连)
     expect(result).toEqual({ id: 'session-a', verdict: 'DONE', detail: 'sentinel-ok', lastLine: expect.any(String) })
     expect(isGreenSeal(result.verdict)).toBe(true)
@@ -511,6 +523,6 @@ describe('in-item truncation — 项内截断 (seal-backtick-miditem-1108)', () 
       ),
     ])
     // Then the empty truncated item fails closed — never silently dropped
-    expect(analyzeSeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dirOf(host, 'session-a'))).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
   })
 })

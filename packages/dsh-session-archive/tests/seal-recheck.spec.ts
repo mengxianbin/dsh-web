@@ -18,6 +18,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { analyzeSeal, classifyGitRunError, clearSealMemo, sealMemoStats } from '../src/host/seal.ts'
 import { assistantMsg, createFakeHost, userMsg, writeTranscript, type FakeHost } from './fixtures.ts'
 
+/**
+ * `analyzeSeal` minus the archive-seal-criteria-1205 `criteria` field: these
+ * legacy whole-object `toEqual` assertions keep their exact pre-criteria
+ * shape (verdict / detail / lastLine / followUpCount semantics unchanged by
+ * the new field), while the 判据 table itself is asserted in seal-criteria.spec.
+ */
+function legacySeal(...args: Parameters<typeof analyzeSeal>): ReturnType<typeof analyzeSeal> {
+  const { criteria, ...rest } = analyzeSeal(...args)
+  void criteria
+  return rest
+}
+
 function dirOf(host: FakeHost, id: string): string {
   return join(host.home, 'sessions', '--Users-demo--', id.startsWith('session-') ? id.slice('session-'.length) : id)
 }
@@ -86,7 +98,7 @@ describe('gitRun 失败留痕（archive-seal-falsered-1116 段1）', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
       // When the seal is judged
-      const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+      const result = legacySeal('session-a', dirOf(host, 'session-a'))
 
       // Then the red still fails closed…
       expect(result).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
@@ -114,11 +126,11 @@ describe('no-endorsement 不随转录戳粘滞（archive-seal-falsered-1116 段2
       assistantMsg(endorsedDone(1, [repo.hash])),
     ])
     const dir = dirOf(host, 'session-a')
-    expect(analyzeSeal('session-a', dir)).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dir)).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
     expect(sealMemoStats()).toEqual({ hits: 0, misses: 1, size: 1 })
 
     // When the same unchanged transcript is read WITHOUT recheck (the lamp-pull path)
-    expect(analyzeSeal('session-a', dir)).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dir)).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })
     // Then it still serves the memo — lamp checks keep their zero-cost window (四问②：灯查频度与成本不变)
     expect(sealMemoStats()).toEqual({ hits: 1, misses: 1, size: 1 })
 
@@ -126,13 +138,13 @@ describe('no-endorsement 不随转录戳粘滞（archive-seal-falsered-1116 段2
     execFileSync('git', ['-C', repo.dir, 'update-ref', 'refs/remotes/origin/main', repo.hash])
 
     // When the click gate asks with recheck
-    const rechecked = analyzeSeal('session-a', dir, { recheck: true })
+    const rechecked = legacySeal('session-a', dir, { recheck: true })
     // Then the memoized red is re-derived (git re-probed) and the verdict is green — 判红不粘滞
     expect(rechecked).toEqual({ id: 'session-a', verdict: 'DONE', detail: 'sentinel-ok', lastLine: expect.any(String) })
     expect(sealMemoStats()).toEqual({ hits: 1, misses: 2, size: 1 })
 
     // And the healed green refills the memo for the lamp path
-    expect(analyzeSeal('session-a', dir)).toEqual({ id: 'session-a', verdict: 'DONE', detail: 'sentinel-ok', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dir)).toEqual({ id: 'session-a', verdict: 'DONE', detail: 'sentinel-ok', lastLine: expect.any(String) })
     expect(sealMemoStats()).toEqual({ hits: 2, misses: 2, size: 1 })
   })
 
@@ -141,10 +153,10 @@ describe('no-endorsement 不随转录戳粘滞（archive-seal-falsered-1116 段2
     const host = createFakeHost()
     writeTranscript(host, 'session-a', [userMsg('hi'), assistantMsg('还有两步没收口。\n\nSAVE_STATUS=PENDING(2)')])
     const dir = dirOf(host, 'session-a')
-    expect(analyzeSeal('session-a', dir)).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'sentinel-pending', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dir)).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'sentinel-pending', lastLine: expect.any(String) })
 
     // When the click gate asks with recheck
-    expect(analyzeSeal('session-a', dir, { recheck: true })).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'sentinel-pending', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dir, { recheck: true })).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'sentinel-pending', lastLine: expect.any(String) })
 
     // Then no re-probe happened: the stamp-keyed verdict still serves (重探只在判红=git 红时触发)
     expect(sealMemoStats()).toEqual({ hits: 1, misses: 1, size: 1 })
@@ -163,7 +175,7 @@ describe('git 探针失败当场重试一次（archive-seal-falsered-1116 段2b�
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
       // When the seal is judged
-      const result = analyzeSeal('session-a', dirOf(host, 'session-a'))
+      const result = legacySeal('session-a', dirOf(host, 'session-a'))
 
       // Then it still fails closed
       expect(result).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'no-endorsement', lastLine: expect.any(String) })

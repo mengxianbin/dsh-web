@@ -30,6 +30,7 @@ import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { SEAL_RECORD, sessionSealProjection, type SessionSealProjectionState } from './seal-projection.ts'
+import { unknownSealCriteria } from './seal.ts'
 import type { SealCheckResult, SealVerdictPayload } from '../core/types.ts'
 
 /** Worker budget: longer than any observed seal-check (max 13.1s), short enough to fail visible. */
@@ -326,7 +327,7 @@ export function createSealStateSync(ctx: Context, options: SealStateOptions): Se
       // a decode the worker itself returned. UNKNOWN still stamps the row
       // (fail-visible, fail-closed gate) — the ruling's failure semantics.
       const detail = error instanceof SealComputeError ? error.detail : 'worker-error'
-      result = { id, verdict: 'UNKNOWN', detail }
+      result = { id, verdict: 'UNKNOWN', detail, criteria: unknownSealCriteria(detail) }
     }
     if (stopped) return
     // The session may have been disposed or replaced while the worker ran.

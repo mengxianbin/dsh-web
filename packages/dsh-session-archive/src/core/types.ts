@@ -58,6 +58,26 @@ export type SealUnsealedDetail =
   | 'sentinel-stale'
   | 'work-trace-no-sentinel'
 
+/**
+ * One archive-blocking criterion, judged this run (archive-seal-criteria-1205).
+ *
+ * The rule tool owns every word on the wire: `name` / `expected` / `actual`
+ * are Chinese text produced by the judgement itself and `actual` is the
+ * reading taken **at judgement time** (实读末行、事件数、followUpCount、mtime)
+ * — the dialog renders these four slots verbatim and interprets nothing, so a
+ * criteria wording change ships in this package alone with zero UI change.
+ */
+export interface SealCriterion {
+  readonly id: 'readable' | 'sentinel' | 'endorsement' | 'stale' | 'era'
+  /** Dimension name (中文, tool-side single source). */
+  readonly name: string
+  /** 预期 — what the dimension requires (中文, tool-side single source). */
+  readonly expected: string
+  /** 现状 — the reading taken when this verdict was judged (computed, never canned). */
+  readonly actual: string
+  readonly state: 'pass' | 'fail' | 'na'
+}
+
 /** One row served by `POST /seal-check` (contract C1). */
 export interface SealCheckResult {
   readonly id: string
@@ -71,6 +91,16 @@ export interface SealCheckResult {
    * be decoded far enough to have a last line; truncated for the wire.
    */
   readonly lastLine?: string
+  /**
+   * The five judging dimensions of this verdict (archive-seal-criteria-1205),
+   * in fixed order readable → sentinel → endorsement → stale → era. Present
+   * on every verdict this package derives — green tiers and `UNKNOWN` too —
+   * with no tally: the caller counts `state` for 几维/几通过. Existing fields
+   * (`verdict / detail / followUpCount / lastLine`) keep their semantics
+   * untouched; rows produced by a caller that derives its own grouping may
+   * omit the field, so consumers treat it as optional.
+   */
+  readonly criteria?: readonly SealCriterion[]
 }
 
 /**
