@@ -88,6 +88,13 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
     const freezeSide = createFreezeSide(ctx, { freezeEnabled: parsed.sessionFreezeEnabled ?? true })
     void freezeSide.mount()
     void (async () => {
+      // 写面就绪门 (boot 抢跑复盘 2026-12-04 05:43:13): sessionPersistence /
+      // sessionProjectionCache 晚挂时，本 IIFE 曾抢跑 —— 迁移整批撞
+      // 「no session write surface」incomplete、回填静默短路（冷行缺三键）。
+      // 有界轮询（≤30s/250ms，单源在 freeze-side）等写面到位再跑；到界仍缺 =
+      // 现状 fail-open（门内响亮 warn，迁移照跑报账、文件保留下轮重试），
+      // ⛔ 不静默吞、不无限等。⛔ 只挂本 boot IIFE —— 路由/请求路径零等待。
+      await freezeSide.whenWriteSurface()
       // One-shot 老账迁移（半败不半清）: 顶层档位键 + 记录侧残值 + 记录镜像
       // 冻结行 → 会话侧；全部写成功才清文件侧（applyLegacyStrip），失败留
       // 文件下轮重试（loud）。干净账 = 零写零日志。
