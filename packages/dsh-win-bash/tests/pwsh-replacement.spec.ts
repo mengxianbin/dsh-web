@@ -1,9 +1,9 @@
 /**
  * Host pwsh replacement: which sessions lose the host's PowerShell tool once
- * win_bash serves them, which keep it, and what puts it back.
+ * bash serves them, which keep it, and what puts it back.
  *
- * The contract under test is "win_bash can serve this session", NOT "win_bash
- * is mounted": win_bash runs only in a danger-full-access session, so a
+ * The contract under test is "bash can serve this session", NOT "bash
+ * is mounted": bash runs only in a danger-full-access session, so a
  * restricted session must keep pwsh or it would have no shell at all. The fake
  * context therefore carries the sandbox policy service beside the tools
  * registry, and every session carries the mode the policy answers with.
@@ -191,19 +191,19 @@ describe('the host pwsh replacement on Windows', () => {
   it('operator whose session sees pwsh loses that one tool and keeps every other', () => {
     // Given a Windows host whose full-access session surface carries the
     // private shell, the host shell, and an unrelated tool,
-    const { agent, state } = session(['win_bash', 'pwsh', 'read'])
+    const { agent, state } = session(['bash', 'pwsh', 'read'])
     const { ctx } = hostContext([{ agent, state }])
     // When the replacement is installed for Windows,
     installPwshReplacement(ctx, { platform: 'win32' })
     // Then exactly pwsh was withdrawn from that session and nothing else was
     // touched, so the model still sees the shell replacement and the files.
     expect(state.restrictions).toEqual([['pwsh']])
-    expect(state.names).toEqual(['win_bash', 'read'])
+    expect(state.names).toEqual(['bash', 'read'])
   })
 
   it('operator sees the host shell come back when that session is disposed', () => {
     // Given a full-access session whose pwsh was withdrawn,
-    const { agent, state } = session(['win_bash', 'pwsh'])
+    const { agent, state } = session(['bash', 'pwsh'])
     const { ctx } = hostContext([{ agent, state }])
     installPwshReplacement(ctx, { platform: 'win32' })
     // When that session ends,
@@ -211,12 +211,12 @@ describe('the host pwsh replacement on Windows', () => {
     // Then the restriction was lifted exactly once and the host shell is back
     // on the session's surface.
     expect(state.lifts).toBe(1)
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
   })
 
   it('operator whose session never saw pwsh gets no restriction at all', () => {
-    // Given a full-access session whose surface carries win_bash and nothing else,
-    const { agent, state } = session(['win_bash'])
+    // Given a full-access session whose surface carries bash and nothing else,
+    const { agent, state } = session(['bash'])
     const { ctx } = hostContext([{ agent, state }])
     // When the replacement is installed,
     installPwshReplacement(ctx, { platform: 'win32' })
@@ -224,13 +224,13 @@ describe('the host pwsh replacement on Windows', () => {
     // not know the name would refuse the filter, and "not registered" is an
     // ordinary state rather than a defect.
     expect(state.restrictions).toEqual([])
-    expect(state.names).toEqual(['win_bash'])
+    expect(state.names).toEqual(['bash'])
   })
 
   it('operator mounting before the host shell row registers still gets it hidden when it lands', () => {
     // Given a full-access session whose surface does not carry pwsh yet,
     // because the host's own shell row mounts in a later loader group,
-    const { agent, state } = session(['win_bash'])
+    const { agent, state } = session(['bash'])
     const { ctx, recorded } = hostContext([{ agent, state }])
     installPwshReplacement(ctx, { platform: 'win32' })
     expect(recorded.listeners).toContain('tools/change')
@@ -241,15 +241,15 @@ describe('the host pwsh replacement on Windows', () => {
     // Then the session loses pwsh from that moment on, with no boot-time wait
     // and no poll.
     expect(state.restrictions).toEqual([['pwsh']])
-    expect(state.names).toEqual(['win_bash'])
+    expect(state.names).toEqual(['bash'])
   })
 
   it('operator unloading the plugin gets the host shell back for every session it hid', () => {
     // Given two full-access sessions whose pwsh was withdrawn and a third that
     // never had it on the surface,
-    const a = session(['win_bash', 'pwsh'])
-    const b = session(['win_bash', 'pwsh'])
-    const c = session(['win_bash'])
+    const a = session(['bash', 'pwsh'])
+    const b = session(['bash', 'pwsh'])
+    const c = session(['bash'])
     const { ctx, recorded } = hostContext([a, b, c])
     let unload: (() => void) | undefined
     ;(ctx as unknown as { effect: (body: () => unknown) => unknown }).effect = (body) => {
@@ -259,15 +259,15 @@ describe('the host pwsh replacement on Windows', () => {
       return disposer
     }
     installPwshReplacement(ctx, { platform: 'win32' })
-    expect(a.state.names).toEqual(['win_bash'])
+    expect(a.state.names).toEqual(['bash'])
     expect(c.state.restrictions).toEqual([])
     // When the plugin fiber unloads,
     unload?.()
     // Then every session has the host shell back, and the one that never lost
     // it is unchanged.
-    expect(a.state.names).toEqual(['win_bash', 'pwsh'])
-    expect(b.state.names).toEqual(['win_bash', 'pwsh'])
-    expect(c.state.names).toEqual(['win_bash'])
+    expect(a.state.names).toEqual(['bash', 'pwsh'])
+    expect(b.state.names).toEqual(['bash', 'pwsh'])
+    expect(c.state.names).toEqual(['bash'])
   })
 
   it('operator whose session roster cannot be read keeps the host shell and gets a warning', () => {
@@ -282,11 +282,11 @@ describe('the host pwsh replacement on Windows', () => {
     expect(recorded.schemaReads).toBe(0)
   })
 
-  it('operator whose session has no working directory keeps the host shell, because win_bash refuses it too', () => {
+  it('operator whose session has no working directory keeps the host shell, because bash refuses it too', () => {
     // Given a full-access session with no cwd — SessionHeader.cwd is optional in
     // the SDK, and tool.ts refuses exactly this session for exactly this reason,
     const state: Session = {
-      names: ['win_bash', 'pwsh'], restrictions: [], lifts: 0, handlers: new Map(),
+      names: ['bash', 'pwsh'], restrictions: [], lifts: 0, handlers: new Map(),
       mode: 'danger-full-access', session: { id: 'session-no-cwd' },
     }
     const agent = { ctx: { tools: { restrict: (filter: { deny: readonly string[] }) => {
@@ -307,7 +307,7 @@ describe('the host pwsh replacement on Windows', () => {
     // built with a real header so it reaches the scoped-view check rather than
     // being refused earlier for having no working directory.
     const state: Session = {
-      names: ['win_bash', 'pwsh'], restrictions: [], lifts: 0, handlers: new Map(),
+      names: ['bash', 'pwsh'], restrictions: [], lifts: 0, handlers: new Map(),
       mode: 'danger-full-access', session: { id: 'session-no-scope', header: { cwd: 'C:/workspace' } },
     }
     const agent = { ctx: {}, session: state.session }
@@ -321,75 +321,75 @@ describe('the host pwsh replacement on Windows', () => {
   })
 })
 
-describe('the replacement follows whether win_bash can serve the session', () => {
-  it('operator on a read-only session keeps the host shell, because win_bash refuses it', () => {
-    // Given a session the user restricted to read-only, where win_bash refuses
+describe('the replacement follows whether bash can serve the session', () => {
+  it('operator on a read-only session keeps the host shell, because bash refuses it', () => {
+    // Given a session the user restricted to read-only, where bash refuses
     // every call before a process is started,
-    const { agent, state } = session(['win_bash', 'pwsh'], 'read-only')
+    const { agent, state } = session(['bash', 'pwsh'], 'read-only')
     const { ctx } = hostContext([{ agent, state }])
     // When the replacement is installed,
     installPwshReplacement(ctx, { platform: 'win32' })
     // Then pwsh is still there: withdrawing it would leave the session with no
     // shell it can run anything in.
     expect(state.restrictions).toEqual([])
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
   })
 
   it('operator on a workspace-write session keeps the host shell by the same rule', () => {
     // Given a session in the other restricted mode,
-    const { agent, state } = session(['win_bash', 'pwsh'], 'workspace-write')
+    const { agent, state } = session(['bash', 'pwsh'], 'workspace-write')
     const { ctx } = hostContext([{ agent, state }])
     // When the replacement is installed,
     installPwshReplacement(ctx, { platform: 'win32' })
     // Then the answer is the same as for read-only: only danger-full-access is
-    // a session win_bash can serve.
+    // a session bash can serve.
     expect(state.restrictions).toEqual([])
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
   })
 
   it('operator whose deployment composes no policy service keeps the host shell and is warned', () => {
-    // Given a deployment with no sandbox policy service at all, where win_bash
+    // Given a deployment with no sandbox policy service at all, where bash
     // refuses every call for want of an authoritative mode,
-    const { agent, state } = session(['win_bash', 'pwsh'])
+    const { agent, state } = session(['bash', 'pwsh'])
     const { ctx, recorded } = hostContext([{ agent, state }], { policy: 'absent' })
     // When the replacement is installed,
     installPwshReplacement(ctx, { platform: 'win32' })
     // Then pwsh stays, and the operator is told why rather than left to read
     // this as the replacement being broken.
     expect(state.restrictions).toEqual([])
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
     expect(recorded.warnings.join('\n')).toContain('could not be resolved')
   })
 
   it('operator whose policy service throws keeps the host shell', () => {
     // Given a policy service that refuses to answer,
-    const { agent, state } = session(['win_bash', 'pwsh'])
+    const { agent, state } = session(['bash', 'pwsh'])
     const { ctx } = hostContext([{ agent, state }], { policy: 'throws' })
     // When the replacement is installed,
     installPwshReplacement(ctx, { platform: 'win32' })
     // Then an unreadable policy is not treated as a yes: the session keeps the
     // only shell it can be sure of.
     expect(state.restrictions).toEqual([])
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
   })
 
   it('operator whose policy answers outside the closed vocabulary keeps the host shell', () => {
     // Given a policy service that answers with a mode this vocabulary does not
     // contain,
-    const { agent, state } = session(['win_bash', 'pwsh'])
+    const { agent, state } = session(['bash', 'pwsh'])
     const { ctx } = hostContext([{ agent, state }], { policy: 'invalid' })
     // When the replacement is installed,
     installPwshReplacement(ctx, { platform: 'win32' })
     // Then the answer is not read as danger-full-access, and pwsh stays.
     expect(state.restrictions).toEqual([])
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
   })
 
   it('operator whose agent exposes no session keeps the host shell', () => {
     // Given an agent whose session cannot be read, so its mode cannot be asked
     // for at all,
     const state: Session = {
-      names: ['win_bash', 'pwsh'], restrictions: [], lifts: 0, handlers: new Map(),
+      names: ['bash', 'pwsh'], restrictions: [], lifts: 0, handlers: new Map(),
       mode: 'danger-full-access', session: { id: 'session-absent' },
     }
     const calls: string[][] = []
@@ -401,13 +401,13 @@ describe('the replacement follows whether win_bash can serve the session', () =>
     // lists the host shell: without a session there is no mode to verify, and
     // an unverified mode is not a yes.
     expect(calls).toEqual([])
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
   })
 
   it('operator using an injected policy decision has it honoured over the composed service', () => {
     // Given a deployment whose composed service would say full access, and a
     // caller that injects its own authority,
-    const { agent, state } = session(['win_bash', 'pwsh'], 'danger-full-access')
+    const { agent, state } = session(['bash', 'pwsh'], 'danger-full-access')
     const { ctx, recorded } = hostContext([{ agent, state }])
     // When the replacement is installed with an injected read-only verdict,
     installPwshReplacement(ctx, {
@@ -417,7 +417,7 @@ describe('the replacement follows whether win_bash can serve the session', () =>
     // Then the injected authority decided and the composed service was never
     // consulted: the decision is injectable, and it is the one that counts.
     expect(state.restrictions).toEqual([])
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
     expect(recorded.policyReads).toBe(0)
   })
 })
@@ -425,80 +425,80 @@ describe('the replacement follows whether win_bash can serve the session', () =>
 describe('the replacement follows a mode switch made mid-session', () => {
   it('operator restricting a running session gets the host shell back immediately', () => {
     // Given a full-access session whose pwsh was already withdrawn,
-    const { agent, state } = session(['win_bash', 'pwsh'])
+    const { agent, state } = session(['bash', 'pwsh'])
     const { ctx, recorded } = hostContext([{ agent, state }])
     installPwshReplacement(ctx, { platform: 'win32' })
-    expect(state.names).toEqual(['win_bash'])
+    expect(state.names).toEqual(['bash'])
     // When the user switches that session to read-only, which the host records
     // as one sandbox/mode event on that session's log,
     switchMode(state, recorded, 'read-only')
     // Then the restriction is lifted at once: the session has its shell back
-    // for the whole time win_bash refuses it.
+    // for the whole time bash refuses it.
     expect(state.lifts).toBe(1)
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
     expect(state.restrictions).toEqual([['pwsh']])
   })
 
   it('operator returning a session to full access gets the host shell withdrawn again', () => {
     // Given a session that started restricted, so pwsh was never withdrawn,
-    const { agent, state } = session(['win_bash', 'pwsh'], 'read-only')
+    const { agent, state } = session(['bash', 'pwsh'], 'read-only')
     const { ctx, recorded } = hostContext([{ agent, state }])
     installPwshReplacement(ctx, { platform: 'win32' })
     expect(state.restrictions).toEqual([])
     // When the user grants that session danger-full-access,
     switchMode(state, recorded, 'danger-full-access')
-    // Then win_bash can serve it from that moment, and pwsh comes off the
+    // Then bash can serve it from that moment, and pwsh comes off the
     // surface without waiting for a remount.
     expect(state.restrictions).toEqual([['pwsh']])
-    expect(state.names).toEqual(['win_bash'])
+    expect(state.names).toEqual(['bash'])
   })
 
   it('operator switching one session leaves another session of the same host alone', () => {
     // Given two full-access sessions whose pwsh was withdrawn,
-    const a = session(['win_bash', 'pwsh'])
-    const b = session(['win_bash', 'pwsh'])
+    const a = session(['bash', 'pwsh'])
+    const b = session(['bash', 'pwsh'])
     const { ctx, recorded } = hostContext([a, b])
     installPwshReplacement(ctx, { platform: 'win32' })
     // When only the first is restricted,
     switchMode(a.state, recorded, 'read-only')
     // Then only that session's shell came back: the mode event belongs to one
     // session, and so does the restriction.
-    expect(a.state.names).toEqual(['win_bash', 'pwsh'])
-    expect(b.state.names).toEqual(['win_bash'])
+    expect(a.state.names).toEqual(['bash', 'pwsh'])
+    expect(b.state.names).toEqual(['bash'])
     expect(b.state.lifts).toBe(0)
   })
 
   it('operator switching modes on an unrelated session leaves this one untouched', () => {
     // Given a withdrawn full-access session and a different session's log,
-    const { agent, state } = session(['win_bash', 'pwsh'])
-    const other = session(['win_bash', 'pwsh'], 'read-only')
+    const { agent, state } = session(['bash', 'pwsh'])
+    const other = session(['bash', 'pwsh'], 'read-only')
     const { ctx, recorded } = hostContext([{ agent, state }, other])
     installPwshReplacement(ctx, { platform: 'win32' })
-    expect(state.names).toEqual(['win_bash'])
+    expect(state.names).toEqual(['bash'])
     // When that other session switches mode,
     switchMode(other.state, recorded, 'danger-full-access')
     // Then this session's restriction is neither lifted nor re-installed.
-    expect(state.names).toEqual(['win_bash'])
+    expect(state.names).toEqual(['bash'])
     expect(state.lifts).toBe(0)
   })
 
-  it('operator switching a session that win_bash still cannot serve changes nothing', () => {
+  it('operator switching a session that bash still cannot serve changes nothing', () => {
     // Given a restricted session whose pwsh was deliberately kept,
-    const { agent, state } = session(['win_bash', 'pwsh'], 'read-only')
+    const { agent, state } = session(['bash', 'pwsh'], 'read-only')
     const { ctx, recorded } = hostContext([{ agent, state }])
     installPwshReplacement(ctx, { platform: 'win32' })
     // When it switches to the other restricted mode,
     switchMode(state, recorded, 'workspace-write')
     // Then nothing is withdrawn and nothing is lifted: both restricted modes
-    // are sessions win_bash refuses.
+    // are sessions bash refuses.
     expect(state.restrictions).toEqual([])
     expect(state.lifts).toBe(0)
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
   })
 
   it('operator relies on a global mode listener, because the log event is not scoped to this plugin', () => {
     // Given an installed replacement,
-    const { agent, state } = session(['win_bash', 'pwsh'])
+    const { agent, state } = session(['bash', 'pwsh'])
     const { ctx, recorded } = hostContext([{ agent, state }])
     // When the install registered its listeners,
     installPwshReplacement(ctx, { platform: 'win32' })
@@ -512,7 +512,7 @@ describe('the replacement follows a mode switch made mid-session', () => {
   it('operator restarting a session leaves no stale restriction behind', () => {
     // Given a full-access session whose pwsh was withdrawn and then restored by
     // a switch to read-only,
-    const { agent, state } = session(['win_bash', 'pwsh'])
+    const { agent, state } = session(['bash', 'pwsh'])
     const { ctx, recorded } = hostContext([{ agent, state }])
     installPwshReplacement(ctx, { platform: 'win32' })
     switchMode(state, recorded, 'read-only')
@@ -522,7 +522,7 @@ describe('the replacement follows a mode switch made mid-session', () => {
     // Then exactly one new restriction was installed, and the session is back
     // to the hidden state with no double restriction and no leaked disposer.
     expect(state.restrictions).toEqual([['pwsh'], ['pwsh']])
-    expect(state.names).toEqual(['win_bash'])
+    expect(state.names).toEqual(['bash'])
     expect(state.lifts).toBe(1)
   })
 })
@@ -531,7 +531,7 @@ describe('the host pwsh replacement off Windows', () => {
   it('operator on a POSIX host gets no listener, no effect and no restriction', () => {
     // Given a POSIX host whose full-access session surface would match the deny
     // name,
-    const { agent, state } = session(['win_bash', 'pwsh'])
+    const { agent, state } = session(['bash', 'pwsh'])
     const { ctx, recorded } = hostContext([{ agent, state }])
     // When the replacement is installed there,
     installPwshReplacement(ctx, { platform: 'linux' })
@@ -544,7 +544,7 @@ describe('the host pwsh replacement off Windows', () => {
     expect(recorded.rosterReads).toBe(0)
     expect(recorded.policyReads).toBe(0)
     expect(state.restrictions).toEqual([])
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
   })
 
   it('operator on macOS gets the same total no-op, and a later session is unaffected', () => {
@@ -552,18 +552,18 @@ describe('the host pwsh replacement off Windows', () => {
     const { ctx, recorded } = hostContext([])
     installPwshReplacement(ctx, { platform: 'darwin' })
     // When a session starts afterwards and the host would have announced it,
-    const { agent, state } = session(['win_bash', 'pwsh'])
+    const { agent, state } = session(['bash', 'pwsh'])
     recorded.sessions.push({ agent, state })
     // Then there is no listener registered to receive that event, so the later
     // session keeps the surface it was composed with.
     expect(recorded.listeners).toEqual([])
     expect(recorded.effects).toBe(0)
     expect(state.restrictions).toEqual([])
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
   })
 })
 
-describe('the replacement follows the win_bash mount', () => {
+describe('the replacement follows the bash mount', () => {
   const gateIt = isWindowsX64 ? it : it.skip
 
   /**
@@ -572,7 +572,7 @@ describe('the replacement follows the win_bash mount', () => {
    * @returns the context, the registered names, and the session's state.
    */
   function mountContext(declaring: boolean) {
-    const { agent, state } = session(['win_bash', 'pwsh'])
+    const { agent, state } = session(['bash', 'pwsh'])
     const { ctx } = hostContext([{ agent, state }])
     const registered: string[] = []
     const context = {
@@ -587,21 +587,21 @@ describe('the replacement follows the win_bash mount', () => {
     return { context, registered, state }
   }
 
-  gateIt('operator whose gate admits win_bash gets the host pwsh tool withdrawn in the same mount', async () => {
+  gateIt('operator whose gate admits bash gets the host pwsh tool withdrawn in the same mount', async () => {
     // Given a Windows deployment that declares the liangshen preset and serves
     // a full-access session,
     const { context, registered, state } = mountContext(true)
     if ('code' in runtime) throw new Error('this host cannot serve the vendored payload')
     // When the entry mounts,
     await mountWithGate(context, resolveConfig(undefined), runtime, FAST_GATE)
-    // Then win_bash is on the wire and pwsh is not: the ladder's top rung is
+    // Then bash is on the wire and pwsh is not: the ladder's top rung is
     // the only shell the session is offered.
-    expect(registered).toEqual(['win_bash'])
+    expect(registered).toEqual(['bash'])
     expect(state.restrictions).toEqual([['pwsh']])
-    expect(state.names).toEqual(['win_bash'])
+    expect(state.names).toEqual(['bash'])
   })
 
-  gateIt('operator whose gate refuses win_bash keeps the host pwsh tool untouched', async () => {
+  gateIt('operator whose gate refuses bash keeps the host pwsh tool untouched', async () => {
     // Given a Windows deployment whose roster declares no liangshen preset,
     const { context, registered, state } = mountContext(false)
     if ('code' in runtime) throw new Error('this host cannot serve the vendored payload')
@@ -612,7 +612,7 @@ describe('the replacement follows the win_bash mount', () => {
     // would leave the session with neither.
     expect(registered).toEqual([])
     expect(state.restrictions).toEqual([])
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
   })
 
   gateIt('operator turning replacement off gets both shells side by side', async () => {
@@ -621,10 +621,10 @@ describe('the replacement follows the win_bash mount', () => {
     if ('code' in runtime) throw new Error('this host cannot serve the vendored payload')
     // When the entry mounts,
     await mountWithGate(context, resolveConfig({ replacePwsh: false }), runtime, FAST_GATE)
-    // Then win_bash registers and pwsh stays exactly where it was.
-    expect(registered).toEqual(['win_bash'])
+    // Then bash registers and pwsh stays exactly where it was.
+    expect(registered).toEqual(['bash'])
     expect(state.restrictions).toEqual([])
-    expect(state.names).toEqual(['win_bash', 'pwsh'])
+    expect(state.names).toEqual(['bash', 'pwsh'])
   })
 })
 
@@ -639,7 +639,7 @@ describe('the shipped description states the shell preference', () => {
     expect(visible).toContain('pinned bash shell')
     expect(visible).toContain('prefer it over pwsh')
     // And the full text still carries the persistence guarantee it shipped with.
-    expect(description).toContain('persist across win_bash calls')
+    expect(description).toContain('persist across bash calls')
     expect(description).toContain('real exit code')
     // And the background usage is stated in the same description, so a model
     // that needs a job knows the parameter exists without a schema read.

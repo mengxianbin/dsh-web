@@ -1,5 +1,5 @@
 /**
- * The win_bash frame protocol: the module that decides where one command's
+ * The bash frame protocol: the module that decides where one command's
  * output ends inside the shell's continuous byte stream. Every case here is a
  * shape the vendored shell was measured producing, not a guess.
  *
@@ -61,7 +61,7 @@ describe('frame rendering', () => {
     expect(frame.split('\n')).toContain(marker.end)
     expect(frame.endsWith('\n')).toBe(true)
     expect(frame).toContain("printf '\\n%s\\n' '" + marker.begin + "'")
-    expect(frame).toContain('__dsh_win_bash_status=$?')
+    expect(frame).toContain('__dsh_bash_status=$?')
   })
 
   it('user submitting a command containing its own heredoc gets it delivered unchanged', () => {

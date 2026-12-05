@@ -1,5 +1,5 @@
 /**
- * Background execution for win_bash: one command in its OWN pinned bash
+ * Background execution for bash: one command in its OWN pinned bash
  * process, registered with the host's job registry (`ctx.jobs`) so the model
  * can collect it with `job_output` and stop it with `job_kill`.
  *

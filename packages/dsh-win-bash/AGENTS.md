@@ -24,8 +24,11 @@ packages/AGENTS.md 的全局/包级规则。
   `GATE_DECLARATION_WAIT_MS` 内重读——声明方插件在自己的激活返回之后才发布预设，两者
   先后不固定，迟到的声明不能被判成拒绝。两段都有界，任何一段超时都不挂死宿主启动。
   `GateOptions` 是测试缩减这些时限的唯一入口，不要在测试里用真实秒级等待。
-- **工具名固定 `win_bash`，行 id 固定 `dsh-win-bash`**，且行的 `name` 恰好等于包名。
-  改名会撞上宿主自带的 `bash`/`pwsh` 行，或让 loader 静默丢弃同行 id 的其它行
+- **工具名固定 `bash`（2026-12-05 正名，toolname-normalize-1205，取代旧名
+  `win_bash`），行 id 固定 `dsh-win-bash`**，且行的 `name` 恰好等于包名。
+  本部署在 `bash` 名下不挂宿主自带行（win32 原生 tool-bash 路径已判死停用），故不撞；
+  若某部署又挂了同名宿主行，同名要么覆盖别人、要么被别人覆盖（静默），改名前先核
+  宿主行面，或让 loader 静默丢弃同行 id 的其它行
   （见 packages/AGENTS.md 的行 id 纪律）。
 - **随包载荷不许回退**：shell 只从 `runtime/win32-x64` 里按绝对路径解析，绝不查 `PATH`。
   任何「顺手用系统 Git 的 bash」的改动都违反本包存在的理由。
@@ -58,15 +61,15 @@ packages/AGENTS.md 的全局/包级规则。
   `sandbox/mode` 优先于部署默认；不带会话去读，用户已限制的会话就会经由部署默认摸到这个
   shell。`tests/sandbox-mode.spec.ts` 有一条用例专门钉这个（部署默认 full-access + 会话
   覆盖 read-only → 必须被拒）。
-- **回退契约：win_bash 是首选 shell，不是唯一 shell**。凡是它服务不了的场合，都必须有一条
+- **回退契约：bash 是首选 shell，不是唯一 shell**。凡是它服务不了的场合，都必须有一条
   通往该平台原生 shell 工具的可见退路，两层都要守：
-  ① **能力层**——pwsh 的撤下必须跟随「win_bash 是否真能服务这个会话」，而不是「是否已
-  挂载」。`src/pwsh-replacement.ts` 的 `servingVerdict` 是唯一的判定点，它必须覆盖 win_bash
+  ① **能力层**——pwsh 的撤下必须跟随「bash 是否真能服务这个会话」，而不是「是否已
+  挂载」。`src/pwsh-replacement.ts` 的 `servingVerdict` 是唯一的判定点，它必须覆盖 bash
   的**每一条**拒绝理由，目前两条：会话模式不是 `danger-full-access`；以及**会话没有工作
   目录**（`SessionHeader.cwd` 在 SDK 里是可选的，而 `tool.ts` 会因此拒绝——只看模式会漏掉
   这条，会话读作 full-access 却一条命令都跑不了）。判定为 `unknown`（读不到策略服务、
   无会话、`resolve` 抛错、模式不在词表内）时与 `refuses` 同样处理，绝不撤下。
-  漏掉任一条 = 会话既看不到 pwsh 又用不了 win_bash，一个 shell 都没有。
+  漏掉任一条 = 会话既看不到 pwsh 又用不了 bash，一个 shell 都没有。
   ② **消息层**——每一条模型可见的拒绝/失败（`SANDBOX_UNSUPPORTED`、
   `BACKGROUND_UNAVAILABLE`、无策略服务、`ShellUnavailableError` 的握手类）都必须指明退路
   （`src/shell.ts` 的 `NATIVE_FALLBACK_HINT`），否则模型会反复重试一个不会恢复的 shell。
