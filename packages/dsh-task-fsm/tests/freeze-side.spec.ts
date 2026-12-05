@@ -18,7 +18,10 @@
  *     carrying both dims;
  *  ⑤ cold writes read the log's whole value, flush, then MUST write the
  *     checkpoint back (`coldSnapshot`) even when nothing changed;
- *  ⑥ backfill seeds the index from checkpoints WITHOUT clobbering a write;
+ *  ⑥ backfill seeds the index from checkpoints WITHOUT clobbering a write,
+ *     and WRITES THE CHECKPOINT BACK for a cold Session missing the three
+ *     freeze keys (absent keys never cue the controller's cold repair —
+ *     class-projection lesson) with ZERO log mutation;
  *  ⑦ migration: gear map + record residue + record-mirror frozen rows land
  *     session-side; session-side first (已存在条目胜); only a fully-ok run
  *     hands `commitStrip` a plan (半败不半清); malformed ledger fails loud
@@ -53,6 +56,7 @@ import {
 
 const SID = 'session-11111111-2222-3333-4444-555555555555'
 const SID_B = 'session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+const SID_C = 'session-bbbbbbbb-cccc-dddd-eeee-ffffffffffff'
 
 /** `init`'s real signature carries header/floor; fixtures pass placeholders. */
 function initOf<S>(init: (header: SessionHeader, inheritedEventCount: SessionLogOffset) => S): S {
@@ -244,6 +248,7 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
     await side.mount()
     for (let i = 0; i < 105; i += 1) {
       const control = i % 2 === 0 ? 'human-thaw' : 'auto'
+      // oxlint-disable-next-line eslint/no-await-in-loop -- 串行逐次改档即夹具本意：审计序列顺序必须逐个落地（并发改会打乱 who 序）
       await side.setControl(SID, control, `probe-${i}`)
     }
     const audit = side.auditOf(SID)
@@ -298,48 +303,82 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
     expect(side.controlOf(SID)).toBe('human-freeze')
     side.dispose()
   })
+
+  it('backfill writes the checkpoint back for a cold Session missing the three keys (zero log mutation)', async () => {
+    const host = makeFakeHost()
+    // No checkpoint, no log events: the blank shape a pre-existing Session
+    // ships when this feature never wrote it (its list row carried no gear).
+    seedStored(host, SID, [])
+    // Covered checkpoint: three keys in place → zero-I/O fast-path skip.
+    seedStored(host, SID_B, [], { freezeControl: 'auto', frozen: null, freezeEnabled: true, sessionClass: 'bot-boss' })
+    // Live Session missing keys: the registry's fold owns its checkpoint → skip.
+    seedStored(host, SID_C, [])
+    host.live.set(SID_C, {
+      id: SID_C,
+      appended: [] as { type: string; data: unknown }[],
+      append(type: string, data: unknown, opts?: { readonly ignorable: true }) {
+        if (opts?.ignorable !== true) return undefined
+        return { ignorable: true as const }
+      },
+    })
+    const side = createFreezeSide(host.ctx)
+    await side.mount()
+    await side.backfill()
+
+    expect(host.coldWrites.map((write) => write.id)).toEqual([SID])
+    // ⛔ No fabricated history: the write-back refolds the log, never appends.
+    expect(host.stored.get(SID)?.events).toHaveLength(0)
+    // Hydration stays fail-open: an empty refold cut answers 分档 default / 无冻.
+    expect(side.controlOf(SID)).toBe('human-thaw')
+    expect(side.frozenOf(SID)).toBeNull()
+    // Second boot: the checkpoint now covers the keys → the pass writes nothing.
+    await side.backfill()
+    expect(host.coldWrites).toHaveLength(1)
+    side.dispose()
+  })
 })
 
+/** The retired-ledger fixture file: gear map + record residue + mirror rows. */
+function legacyFile(): FsmFile {
+  const residue = task('content/tech/ai/dsh/tasks.md#residue', {
+    session: { id: SID_B, mode: 'active', reason: '' },
+    freezeControl: 'human-freeze',
+  })
+  // The retired audit array rides as record residue (its schema declaration
+  // left with the retirement): assigned structurally, migrated+stripped by
+  // the boot pass (validation happens there, fail-loud).
+  ;(residue as { controlAudit?: unknown }).controlAudit = [
+    { who: 'web-ui', when: '2026-12-01T00:00:00.000Z', from: 'auto', to: 'human-freeze' },
+  ]
+  const file: FsmFile = {
+    version: 1,
+    scopes: {},
+    tasks: {
+      'content/tech/ai/dsh/tasks.md#residue': residue,
+      'content/tech/ai/dsh/tasks.md#mirror': task('content/tech/ai/dsh/tasks.md#mirror', {
+        session: { id: SID, mode: 'frozen', reason: '机冻排队' },
+      }),
+      'content/tech/ai/dsh/tasks.md#unbound': task('content/tech/ai/dsh/tasks.md#unbound', {
+        session: { id: '', mode: 'active', reason: '' },
+        freezeControl: 'human-thaw',
+      }),
+    },
+  }
+  // The retired top-level gear map rides as an unknown key (parse passes it
+  // through); tests seed it through the assembled constant (grep contract).
+  ;(file as unknown as Record<string, unknown>)[LEGACY_GEAR_KEY] = {
+    [SID]: { freezeControl: 'human-thaw', controlAudit: [{ who: 'boot', when: '2026-11-30T00:00:00.000Z', from: 'auto', to: 'human-thaw' }] },
+  }
+  return file
+}
+
+/** Capture the strip plan or fail the test (no `!` assertions). */
+function planOrThrow(plan: Parameters<typeof applyLegacyStrip>[1] | undefined): NonNullable<typeof plan> {
+  if (plan === undefined) throw new Error('commitStrip never fired')
+  return plan
+}
+
 describe('freeze-side 启动迁移 (migrateLegacyLedger, 半败不半清)', () => {
-  function legacyFile(): FsmFile {
-    const residue = task('content/tech/ai/dsh/tasks.md#residue', {
-      session: { id: SID_B, mode: 'active', reason: '' },
-      freezeControl: 'human-freeze',
-    })
-    // The retired audit array rides as record residue (its schema declaration
-    // left with the retirement): assigned structurally, migrated+stripped by
-    // the boot pass (validation happens there, fail-loud).
-    ;(residue as { controlAudit?: unknown }).controlAudit = [
-      { who: 'web-ui', when: '2026-12-01T00:00:00.000Z', from: 'auto', to: 'human-freeze' },
-    ]
-    const file: FsmFile = {
-      version: 1,
-      scopes: {},
-      tasks: {
-        'content/tech/ai/dsh/tasks.md#residue': residue,
-        'content/tech/ai/dsh/tasks.md#mirror': task('content/tech/ai/dsh/tasks.md#mirror', {
-          session: { id: SID, mode: 'frozen', reason: '机冻排队' },
-        }),
-        'content/tech/ai/dsh/tasks.md#unbound': task('content/tech/ai/dsh/tasks.md#unbound', {
-          session: { id: '', mode: 'active', reason: '' },
-          freezeControl: 'human-thaw',
-        }),
-      },
-    }
-    // The retired top-level gear map rides as an unknown key (parse passes it
-    // through); tests seed it through the assembled constant (grep contract).
-    ;(file as unknown as Record<string, unknown>)[LEGACY_GEAR_KEY] = {
-      [SID]: { freezeControl: 'human-thaw', controlAudit: [{ who: 'boot', when: '2026-11-30T00:00:00.000Z', from: 'auto', to: 'human-thaw' }] },
-    }
-    return file
-  }
-
-  /** Capture the strip plan or fail the test (no `!` assertions). */
-  function planOrThrow(plan: Parameters<typeof applyLegacyStrip>[1] | undefined): NonNullable<typeof plan> {
-    if (plan === undefined) throw new Error('commitStrip never fired')
-    return plan
-  }
-
   it('migrates gear map + record residue + record-mirror frozen rows, then strips the file side only when every write landed', async () => {
     const host = makeFakeHost()
     seedStored(host, SID)

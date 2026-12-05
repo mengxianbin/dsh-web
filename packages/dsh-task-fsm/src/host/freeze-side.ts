@@ -79,7 +79,7 @@
  * createFreezeSide(ctx, { freezeEnabled? }) → FreezeSide
  *   mount(): Promise<void>                     // register the 3 keys BEFORE any read/write
  *   whenWriteSurface(timeoutMs?, intervalMs?): Promise<boolean>  // boot 写面门: 有界轮询 persistence+cache 到位/到界 false
- *   backfill(): Promise<void>                  // boot: projection checkpoints → live index (fail-open)
+ *   backfill(): Promise<void>                  // boot: checkpoint → live index + WRITE-BACK the three keys for cold Sessions missing them (class-projection lesson; fail-open)
  *   migrateLegacyLedger(file, commitStrip): Promise<LegacyMigrationReport>
  *   setControl(id, control, actor): Promise<FreezeWriteResult>
  *   setFrozen(id, frozen | null): Promise<FreezeWriteResult>
@@ -419,8 +419,24 @@ interface PersistenceFace {
 /** The persisted projection-cache face (structural, probed by name). */
 interface ProjectionCacheFace {
   cachedSnapshot(header: SessionHeader, keys?: readonly string[]): { readonly values: Partial<Record<string, unknown>> } | undefined
-  coldSnapshot(header: SessionHeader, inheritedEventCount: SessionLogOffset, events: readonly SessionEvent[]): unknown
+  /**
+   * The full-log refold: folds the supplied events through the registered
+   * defs and writes the checkpoint back (fire-and-forget inside the cache).
+   * The return is the freshly folded cut — {@link FreezeSide.backfill}
+   * hydrates from it because the durable `put` it kicks off may still be in
+   * flight right after the call returns.
+   */
+  coldSnapshot(header: SessionHeader, inheritedEventCount: SessionLogOffset, events: readonly SessionEvent[]): { readonly values: Partial<Record<string, unknown>> }
 }
+
+/**
+ * The three keys a checkpoint must carry before a cold row can list its gear
+ * at all — an ABSENT one never cues the controller's cold repair
+ * (`staleSnapshotKeys` names mismatched rows, never absent ones), so the boot
+ * backfill's write-back below is what makes those sessions listable
+ * (class-projection backfill lesson, same spelling).
+ */
+const FREEZE_CHECKPOINT_KEYS = ['freezeControl', 'frozen', 'freezeEnabled'] as const
 
 /** The session store face used to tell a live Session from a cold one. */
 interface SessionStoreFace {
@@ -857,13 +873,60 @@ export function createFreezeSide(
       console.warn(`[freeze-side] backfill list failed (fail-open): ${errorDetail(error)}`)
       return
     }
+    // Checkpoint write-back (class-projection backfill lesson, 分期 4 收口):
+    // an absent freeze key NEVER cues the controller's cold repair, so a
+    // pre-existing Session that never took a freeze write would stay blank
+    // forever — its `session/list` row would carry no gear and the client's
+    // fail-open fallback (record view, 404 for a record-less Session) would
+    // hide the button. So for every cold Session missing one of the three
+    // keys: read its log whole, refold (the registered defs resolve the
+    // 分档 default), write the checkpoint back. ZERO log mutation — unlike
+    // the class backfill there is no ledger value to mirror, the default is
+    // the fold's own `init` + `wire.view`. Converges: a session that carries
+    // the keys costs one zero-I/O `cachedSnapshot` skip from then on.
+    // Gated on the registry: a refold before `mount` lands would write rows
+    // without our units (loud skip, retried next boot — never a silent one).
+    const canRefold = registry !== undefined
+    if (!canRefold) {
+      // One loud line, not one per Session (retried next boot — same stance
+      // as the migration's incomplete report).
+      console.warn('[freeze-side] checkpoint write-back skipped this boot: projection registry not mounted yet (retried next boot)')
+    }
+    let refreshed = 0
     for (const snapshot of snapshots) {
+      if (disposed) break
       const id = snapshot.header.id
       try {
         if (index.has(id)) continue // a live write this boot is newer than any checkpoint
-        const served = projectionCache.cachedSnapshot(snapshot.header, ['freezeControl', 'frozen', 'sessionClass'])
-        if (served === undefined) continue
-        const values = served.values
+        let values = projectionCache.cachedSnapshot(snapshot.header, [...FREEZE_CHECKPOINT_KEYS, 'sessionClass'])?.values ?? {}
+        const covered = FREEZE_CHECKPOINT_KEYS.every((key) => key in values)
+        if (!covered) {
+          if (canRefold && sessionStore()?.get?.(id) === undefined) {
+            try {
+              // eslint-disable-next-line no-await-in-loop -- 逐会话串行回填即契约: 每拍一次日志整读+重折+检查点写回, 半败归因到单会话
+              const handle = await store.open(id, 'read')
+              try {
+                // eslint-disable-next-line no-await-in-loop -- 同上（同一会话的一次读, 顺序不可并）
+                const { events } = await handle.read()
+                values = projectionCache.coldSnapshot(handle.header, handle.inheritedEventCount, events).values
+                refreshed += 1
+              } finally {
+                // eslint-disable-next-line no-await-in-loop -- 同上（句柄收尾）
+                await handle.close()
+              }
+            } catch (error) {
+              // One unreadable log is that Session's own problem (fail-open):
+              // it keeps serving whatever the cache still holds.
+              console.warn(`[freeze-side] checkpoint write-back failed session=${id} (skipped): ${errorDetail(error)}`)
+            }
+            // Pacing yield: one Session's read+refold+checkpoint at a time, then
+            // hand the loop back to the boot event loop (migration stance).
+            // eslint-disable-next-line no-await-in-loop -- 串行回填即契约: 每会话一次日志整读, 半败归因到单会话
+            await new Promise<void>((resolve) => { setImmediate(resolve) })
+          }
+          // else: registry not mounted (one loud line above) or a live Session
+          // whose registry fold owns the checkpoint (the list reads it live).
+        }
         const control = toControl(values.freezeControl)
         const frozen = toFrozen(values.frozen)
         const sessionClass = toClass(values.sessionClass)
@@ -880,6 +943,9 @@ export function createFreezeSide(
         // One bad Session never stops the pass (fail-open, per-session).
         console.warn(`[freeze-side] backfill row failed session=${id} (skipped): ${errorDetail(error)}`)
       }
+    }
+    if (refreshed > 0) {
+      console.warn(`[freeze-side] checkpoint write-back: refolded ${refreshed} cold session(s) missing freeze keys (rows list their gear from the next list)`)
     }
   }
 
