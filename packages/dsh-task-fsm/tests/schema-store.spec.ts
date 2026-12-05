@@ -3,12 +3,15 @@
  * schema-retirement contract (freeze-exit-fsm-1203 分期 3), and the store
  * round-trip (atomic save, absent file → empty, corrupt → throw) plus the
  * boot-chain integration: legacy ledger → parse (pass-through) →
- * `FreezeSide.migrateLegacyLedger` → strip → persist.
+ * `FreezeSide.migrateLegacyLedger` → strip → persist — plus the boot
+ * write-surface race fixtures (抢跑复盘 2026-12-04 05:43:13: 服务延迟到位 →
+ * `whenWriteSurface` 门放行、迁移成功磁盘清零；永不到 → 有界到界 false +
+ * 既有 loud incomplete 形一字不变).
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { emptyFsmFile, parseFsmFile, type FsmFile } from '../src/core/schema.ts'
 import { FsmStore, defaultFsmPath } from '../src/host/store.ts'
 import { LEGACY_GEAR_KEY, applyLegacyStrip, createFreezeSide } from '../src/host/freeze-side.ts'
@@ -369,5 +372,82 @@ describe('启动迁移落盘链 (freeze-side × FsmStore: 老账进 → 会话�
     expect(report.failures.join(' ')).toContain(SID_B)
     expect(stripped).toBe(0)
     expect(readFileSync(path, 'utf8')).toBe(before) // 文件侧零改动（下轮重试）
+  })
+
+  it('写面延迟到位（boot 抢跑修复, 复盘 05:43:13）：门等到就绪 → 迁移成功、磁盘清零、回填放行', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-fsm-race-'))
+    dirs.push(dir)
+    const path = join(dir, 'task-fsm-state.json')
+    writeLegacy(path)
+    const store = new FsmStore(path)
+    // 慢插件挂载形: persistence/cache +60ms 才进 ctx（生产 = 服务晚于本 IIFE）。
+    const host = makeFakeHost({ writeSurface: 60 })
+    host.stored.set(SID, { header: { id: SID } as never, events: [] })
+    host.stored.set(SID_B, { header: { id: SID_B } as never, events: [] })
+    // 缺陷第二半腿的冷行: 有检查点、零事件 → 回填后读面必须见键。
+    const SID_C = 'session-cccc0000-1111-2222-3333-444444444444'
+    host.stored.set(SID_C, { header: { id: SID_C } as never, events: [] })
+    host.checkpoints.set(SID_C, { freezeControl: 'human-freeze' })
+    const side = createFreezeSide(host.ctx)
+    await side.mount()
+
+    // boot IIFE 的新门：等到写面到位才放行（首查在前，就绪态零延迟）。
+    expect(await side.whenWriteSurface(5_000, 10)).toBe(true)
+
+    const report = await side.migrateLegacyLedger(store.load(), (plan) => {
+      store.update((f) => { applyLegacyStrip(f, plan); return true })
+    })
+    expect(report.ok).toBe(true)
+    expect(report.failures).toEqual([])
+    expect(report.migratedControls).toBe(2)
+    expect(report.migratedFrozen).toBe(1)
+
+    // 磁盘归零（与既有落盘链腿同形）。
+    const onDisk = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+    expect(onDisk[LEGACY_GEAR_KEY]).toBeUndefined()
+    const diskTasks = onDisk.tasks as Record<string, Record<string, unknown>>
+    expect(diskTasks['content/tech/ai/dsh/tasks.md#demo'].freezeControl).toBeUndefined()
+
+    // 回填同门放行：冷行检查点 → live index（原静默短路面）。
+    await side.backfill()
+    expect(side.controlOf(SID_C)).toBe('human-freeze')
+  })
+
+  it('写面永不到（抢跑复盘的超时面）：门有界到界 false + 迁移照跑响亮 incomplete，文件侧一字不动', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-fsm-race-never-'))
+    dirs.push(dir)
+    const path = join(dir, 'task-fsm-state.json')
+    writeLegacy(path)
+    const before = readFileSync(path, 'utf8')
+    const store = new FsmStore(path)
+    const host = makeFakeHost({ writeSurface: 'never' })
+    host.stored.set(SID, { header: { id: SID } as never, events: [] })
+    host.stored.set(SID_B, { header: { id: SID_B } as never, events: [] })
+    const side = createFreezeSide(host.ctx)
+    await side.mount()
+
+    // 有界等待：到界放行 false（⛔ 不无限等），且超时不静默（门内响亮 warn）。
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const started = Date.now()
+      expect(await side.whenWriteSurface(40, 10)).toBe(false)
+      expect(Date.now() - started).toBeLessThan(2_000)
+      expect(
+        warn.mock.calls.map(([m]) => String(m)).some((m) => m.includes('write surface not ready after 40ms')),
+      ).toBe(true)
+
+      // 既有 loud incomplete 形不变：照跑 → 每 sid 撞生产同款 reason，
+      // 半败不半清（strip 空、文件侧保账下轮重试）。
+      const report = await side.migrateLegacyLedger(store.load(), (plan) => {
+        store.update((f) => { applyLegacyStrip(f, plan); return true })
+      })
+      expect(report.ok).toBe(false)
+      expect(report.failures.join('; ')).toContain('no session write surface (sessionPersistence/sessionProjectionCache absent)')
+      expect(report.failures.length).toBeGreaterThan(0)
+      expect(report.strip).toEqual({ gearKeys: [], recordRefs: [] })
+      expect(readFileSync(path, 'utf8')).toBe(before)
+    } finally {
+      warn.mockRestore()
+    }
   })
 })

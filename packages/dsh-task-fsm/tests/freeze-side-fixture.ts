@@ -71,6 +71,7 @@ export function makeFakeFreezeSide(): FakeFreezeSide {
     get failNext() { return holder.failNext },
     set failNext(value: string | undefined) { holder.failNext = value },
     async mount() { /* fixture context serves no cordis surface */ },
+    async whenWriteSurface() { return true /* permissive face: this fixture always serves a write surface */ },
     async backfill() { /* fixtures seed `state` directly */ },
     async migrateLegacyLedger(): Promise<LegacyMigrationReport> {
       return { ok: true, migratedControls: 0, migratedFrozen: 0, deadSkipped: 0, strip: { gearKeys: [], recordRefs: [] }, failures: [] }
@@ -178,14 +179,29 @@ function headerFor(id: string): SessionHeader {
 }
 
 /**
+ * Options for {@link makeFakeHost}.
+ * @property bare - drops the `sessionProjections` service (mount fail-open).
+ * @property writeSurface - write-surface timing for the boot-race fixtures
+ *   (抢跑复盘 2026-12-04 05:43:13): `'ready'` (default) serves
+ *   `sessionPersistence` + `sessionProjectionCache` immediately; a number =
+ *   attach after that many ms (slow service-mount shape); `'never'` keeps
+ *   them absent (the deadline path — the migration's loud incomplete report
+ *   must stay byte-identical).
+ */
+export interface FakeHostOptions {
+  bare?: boolean
+  writeSurface?: 'ready' | 'never' | number
+}
+
+/**
  * A permissive cordis-shaped ctx for `createFreezeSide`: `get` serves the
  * three fake services, `inject` runs the callback against a fake registry
  * that captures registrations (and can be omitted via `bare` to exercise the
  * plugin-absent mount path).
- * @param options - `bare` drops the `sessionProjections` service.
+ * @param options - see {@link FakeHostOptions}.
  * @returns the fake host surface.
  */
-export function makeFakeHost(options: { bare?: boolean } = {}): FakeHost {
+export function makeFakeHost(options: FakeHostOptions = {}): FakeHost {
   const registered: { key: string }[] = []
   const live = new Map<string, FakeSession>()
   const stored = new Map<string, FakeStored>()
@@ -193,17 +209,37 @@ export function makeFakeHost(options: { bare?: boolean } = {}): FakeHost {
   const coldWrites: { id: string; events: readonly SessionEvent[] }[] = []
   const failingStat = new Set<string>()
 
-  const makeSession = (id: string): FakeSession => {
-    const appended: { type: string; data: unknown }[] = []
-    return {
-      id,
-      appended,
-      append(type, data, opts) {
-        if (opts?.ignorable !== true) return undefined
-        appended.push({ type, data })
-        return { ignorable: true as const }
-      },
-    }
+  const persistenceFace = {
+    async stat(id: string) {
+      if (failingStat.has(id)) throw new Error(`stat refused: ${id}`)
+      const row = stored.get(id)
+      return row === undefined ? undefined : { header: row.header }
+    },
+    async open(id: string) {
+      const row = stored.get(id)
+      if (row === undefined) throw new Error(`no stored session: ${id}`)
+      return {
+        header: row.header,
+        inheritedEventCount: 0 as unknown as SessionLogOffset,
+        async read() { return { events: [...row.events] } },
+        async append(events: readonly SessionEvent[]) { row.events.push(...events) },
+        async flush() { /* fixture: append already landed */ },
+        async close() { /* fixture: nothing to release */ },
+      }
+    },
+    async list() {
+      return [...stored.values()].map((row) => ({ header: row.header }))
+    },
+  }
+  const cacheFace = {
+    cachedSnapshot(header: SessionHeader) {
+      const values = checkpoints.get(header.id)
+      return values === undefined ? undefined : { values }
+    },
+    coldSnapshot(header: SessionHeader, _floor: SessionLogOffset, events: readonly SessionEvent[]) {
+      coldWrites.push({ id: header.id, events })
+      return { values: {} }
+    },
   }
 
   const services: Record<string, unknown> = {
@@ -211,39 +247,15 @@ export function makeFakeHost(options: { bare?: boolean } = {}): FakeHost {
       get: (id: string) => live.get(id),
       list: () => [...live.values()],
     },
-    sessionPersistence: {
-      async stat(id: string) {
-        if (failingStat.has(id)) throw new Error(`stat refused: ${id}`)
-        const row = stored.get(id)
-        return row === undefined ? undefined : { header: row.header }
-      },
-      async open(id: string) {
-        const row = stored.get(id)
-        if (row === undefined) throw new Error(`no stored session: ${id}`)
-        return {
-          header: row.header,
-          inheritedEventCount: 0 as unknown as SessionLogOffset,
-          async read() { return { events: [...row.events] } },
-          async append(events: readonly SessionEvent[]) { row.events.push(...events) },
-          async flush() { /* fixture: append already landed */ },
-          async close() { /* fixture: nothing to release */ },
-        }
-      },
-      async list() {
-        return [...stored.values()].map((row) => ({ header: row.header }))
-      },
-    },
-    sessionProjectionCache: {
-      cachedSnapshot(header: SessionHeader) {
-        const values = checkpoints.get(header.id)
-        return values === undefined ? undefined : { values }
-      },
-      coldSnapshot(header: SessionHeader, _floor: SessionLogOffset, events: readonly SessionEvent[]) {
-        coldWrites.push({ id: header.id, events })
-        return { values: {} }
-      },
-    },
   }
+  const attachWriteSurface = (): void => {
+    services.sessionPersistence = persistenceFace
+    services.sessionProjectionCache = cacheFace
+  }
+  const timing = options.writeSurface ?? 'ready'
+  if (timing === 'ready') attachWriteSurface()
+  else if (typeof timing === 'number') setTimeout(attachWriteSurface, timing)
+  // 'never' → the two probes stay absent (boot-race deadline fixture).
 
   const registry = {
     register(definition: { key: string }) {

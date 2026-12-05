@@ -78,6 +78,7 @@
  * ```
  * createFreezeSide(ctx, { freezeEnabled? }) → FreezeSide
  *   mount(): Promise<void>                     // register the 3 keys BEFORE any read/write
+ *   whenWriteSurface(timeoutMs?, intervalMs?): Promise<boolean>  // boot 写面门: 有界轮询 persistence+cache 到位/到界 false
  *   backfill(): Promise<void>                  // boot: projection checkpoints → live index (fail-open)
  *   migrateLegacyLedger(file, commitStrip): Promise<LegacyMigrationReport>
  *   setControl(id, control, actor): Promise<FreezeWriteResult>
@@ -481,6 +482,24 @@ export interface FreezeSide {
   /** Arm the registration fiber; resolves once the three keys are mounted (or the mount failed). */
   mount(): Promise<void>
   /**
+   * Boot write-surface gate (抢跑复盘 2026-12-04 05:43:13): bounded-poll
+   * until `sessionPersistence` + `sessionProjectionCache` both probe ready.
+   * The boot migration/backfill await this BEFORE running — a slow service
+   * mount used to let both race ahead: migration reported a full
+   * `no session write surface` incomplete batch and backfill silently
+   * short-circuited (cold rows missing the three checkpoint keys).
+   * Resolves `true` when ready (first probe, zero delay in the common case)
+   * or `false` at the deadline — a `false` never swallows anything: the gate
+   * warns loud itself and the caller keeps today's fail-open (migration
+   * reports its failures, file kept, retried next boot). ⛔ Boot IIFE only —
+   * never awaited on a route/request path. The null face answers `false` at
+   * once (no plugin system will ever attach a surface).
+   * @param timeoutMs - deadline in ms (default 30s; the boot contract keeps it bounded).
+   * @param intervalMs - poll period in ms (default 250ms).
+   * @returns whether the write surface answered within the deadline.
+   */
+  whenWriteSurface(timeoutMs?: number, intervalMs?: number): Promise<boolean>
+  /**
    * Boot backfill: every stored Session's projection checkpoints → the live
    * index (async, fail-open — no surface or a bad row warns and moves on;
    * un-backfilled sessions read as 无控制态 → 缺省分档, 无冻结).
@@ -803,6 +822,26 @@ export function createFreezeSide(
     return mounted
   }
 
+  const whenWriteSurface = async (timeoutMs = 30_000, intervalMs = 250): Promise<boolean> => {
+    // Null face: no plugin system exists to ever attach a surface — answer at
+    // once (the caller's loud fail-open path still runs, unchanged).
+    if (ctx === undefined) return false
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      if (disposed) return false
+      // First probe runs before any sleep: the common ready case costs zero delay.
+      if (persistence() !== undefined && cache() !== undefined) return true
+      if (Date.now() >= deadline) {
+        // Bounded wait expiring is NEVER silent (⛔ 不得静默吞) — the migration
+        // keeps its own loud incomplete report on top of this line.
+        console.warn(`[freeze-side] write surface not ready after ${timeoutMs}ms (boot proceeds fail-open: migration/backfill report loud, retried next boot)`)
+        return false
+      }
+      // eslint-disable-next-line no-await-in-loop -- 有界轮询即门契约: boot 写面到位探测, 非请求路径, 到界必停
+      await new Promise<void>((resolve) => { setTimeout(resolve, intervalMs) })
+    }
+  }
+
   const backfill = async (): Promise<void> => {
     const store = persistence()
     const projectionCache = cache()
@@ -983,6 +1022,7 @@ export function createFreezeSide(
 
   return {
     mount,
+    whenWriteSurface,
     backfill,
     migrateLegacyLedger,
     setControl,
