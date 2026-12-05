@@ -60,6 +60,13 @@ export type GuardId =
 export interface CellEffects {
   /** D 机看态: freeze (❄️/🔒), release to active, or clear the session mark. */
   sessionMode?: 'frozen' | 'active' | 'cleared'
+  /**
+   * 断链释放（fsm-release-path-1205）：E13 判死时清空 session.id（活口径 =
+   * 非终态 ∧ id 非空——不清 id 死绑定永远占着派发 409 闸）；session 节点保留
+   * （id:'' = dispatch attach 路认领的空洞形状）。⛔ 与 sessionMode:'cleared'
+   * （清冻结标、保留 id，E8 归档腿靠它取 id）语义不同，互不替代。
+   */
+  releaseSession?: true
   /** B/C axis cause id — the derived-queue input (queue is a derived field). */
   cause?: string
   /** Clear the stored cause (ruling / wake paths). */
@@ -190,8 +197,8 @@ export const MATRIX: Readonly<Record<State, StateCells>> = {
       },
       E13: {
         kind: 'transfer', to: 'blocked', guards: ['G5'],
-        note: 'host 心跳超时判死（chain-liveness）（§2.3 设计行，重派计数 +1）',
-        effects: { counters: ['redisp'], cause: 'chain-dead' },
+        note: 'host 心跳超时判死（chain-liveness）（§2.3 设计行，重派计数 +1；释放 session.id——fsm-release-path-1205）',
+        effects: { counters: ['redisp'], cause: 'chain-dead', releaseSession: true },
       },
       E15: {
         kind: 'transfer', to: 'cancelled', guards: ['G6'],
@@ -231,8 +238,8 @@ export const MATRIX: Readonly<Record<State, StateCells>> = {
       },
       E13: {
         kind: 'transfer', to: 'blocked', guards: ['G5'],
-        note: '补格：等待中会话断链同走心跳判死（重派计数 +1）',
-        effects: { counters: ['redisp'], cause: 'chain-dead' },
+        note: '补格：等待中会话断链同走心跳判死（重派计数 +1；释放 session.id——fsm-release-path-1205）',
+        effects: { counters: ['redisp'], cause: 'chain-dead', releaseSession: true },
       },
       E15: {
         kind: 'transfer', to: 'cancelled', guards: ['G6'],
@@ -283,8 +290,8 @@ export const MATRIX: Readonly<Record<State, StateCells>> = {
       },
       E13: {
         kind: 'transfer', to: 'blocked', guards: ['G5'],
-        note: '补格：阻塞中断链重派计数 +1（G5 熔断拒 → 不转移）',
-        effects: { counters: ['redisp'] },
+        note: '补格：阻塞中断链重派计数 +1（G5 熔断拒 → 不转移；释放 session.id——fsm-release-path-1205）',
+        effects: { counters: ['redisp'], releaseSession: true },
       },
       E14: {
         kind: 'transfer', to: 'active', guards: ['G2', 'G5'],

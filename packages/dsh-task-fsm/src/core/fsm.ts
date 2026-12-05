@@ -127,6 +127,13 @@ export function applyTransition(
     next.session = { id: record.session.id, mode: 'active', reason: '' }
   }
 
+  // 断链释放（fsm-release-path-1205）：E13 判死 → session.id 清空（G2/闸① 活
+  // 口径 = 非终态 ∧ id 非空，不清 id 死绑定永远占着派发 409、E14 的 G2 永拒）。
+  // session 节点保留 {id:''} = dispatch attach 路认领的空洞形状（e1-burn-fix 同形）。
+  if (effects?.releaseSession === true && record.session !== undefined) {
+    next.session = { id: '', mode: 'active', reason: '' }
+  }
+
   // B/C 轴 cause (derived-queue input).
   if (effects?.cause !== undefined) next.cause = effects.cause
   if (effects?.clearCause === true) delete next.cause
