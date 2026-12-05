@@ -269,6 +269,12 @@ describe('structured refusals (never silent)', () => {
   })
 })
 
+/** History entries minus the `stage` carrier (module scope: captures nothing). */
+const stripStage = (entries: TaskRecord['history']) => entries.map((entry) => {
+  const { stage: _stage, ...rest } = entry
+  return rest
+})
+
 describe('stage evidence carrier (分期证据, legA-stage-overreach-1203)', () => {
   it('persists payload.stage into the appended history entry (append-only fact)', () => {
     const result = applyTransition(record('active'), 'E8', deps(), { ...payload, stage: { i: 2, n: '写码' } })
@@ -294,10 +300,6 @@ describe('stage evidence carrier (分期证据, legA-stage-overreach-1203)', () 
     expect(without.ok).toBe(true)
     if (!withStage.ok || !without.ok) return
     expect(withStage.record.state).toBe(without.record.state)
-    const strip = (entries: TaskRecord['history']) => entries.map((entry) => {
-      const { stage: _stage, ...rest } = entry
-      return rest
-    })
-    expect(strip(withStage.record.history)).toEqual(strip(without.record.history))
+    expect(stripStage(withStage.record.history)).toEqual(stripStage(without.record.history))
   })
 })

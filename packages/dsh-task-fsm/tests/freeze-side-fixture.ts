@@ -238,7 +238,35 @@ export function makeFakeHost(options: FakeHostOptions = {}): FakeHost {
     },
     coldSnapshot(header: SessionHeader, _floor: SessionLogOffset, events: readonly SessionEvent[]) {
       coldWrites.push({ id: header.id, events })
-      return { values: {} }
+      // Faithful cut (the real cache's `restore` + write-back): seed from the
+      // stored rows, let the log's own freeze/attention records win per dim,
+      // resolve the 分档 default at the view, then PERSIST — so a re-run of
+      // the boot backfill sees the keys and takes its zero-I/O skip.
+      const previous = checkpoints.get(header.id) ?? {}
+      let control: unknown = typeof previous.freezeControl === 'string' ? previous.freezeControl : null
+      let frozen: unknown = 'frozen' in previous ? previous.frozen ?? null : null
+      let sessionClass: unknown = typeof previous.sessionClass === 'string' ? previous.sessionClass : null
+      for (const event of events) {
+        const { type, data } = event as { type?: unknown; data?: unknown }
+        if (typeof type !== 'string' || typeof data !== 'object' || data === null) continue
+        if (type === 'plugin:dsh-task-fsm/freeze') {
+          const payload = data as { freezeControl?: unknown; frozen?: unknown }
+          if (payload.freezeControl === 'auto' || payload.freezeControl === 'human-freeze' || payload.freezeControl === 'human-thaw') control = payload.freezeControl
+          if (payload.frozen === null || (typeof payload.frozen === 'object' && payload.frozen !== null)) frozen = payload.frozen
+        } else if (type === 'plugin:session-dispatch/attention') {
+          const cls = (data as { class?: unknown }).class
+          if (cls === 'human' || cls === 'bot-boss' || cls === 'bot-worker') sessionClass = cls
+        }
+      }
+      const values: Record<string, unknown> = {
+        ...previous,
+        freezeControl: control ?? defaultFreezeControl(sessionClass as Parameters<typeof defaultFreezeControl>[0]),
+        frozen: frozen ?? null,
+        freezeEnabled: previous.freezeEnabled ?? true,
+        ...(sessionClass === null || sessionClass === undefined ? {} : { sessionClass }),
+      }
+      checkpoints.set(header.id, values)
+      return { values }
     },
   }
 

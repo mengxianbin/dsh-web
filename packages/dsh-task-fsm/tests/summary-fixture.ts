@@ -29,7 +29,9 @@ export function installSummary(rows: Record<string, Record<string, unknown>> = {
   const data = new Map<string, Record<string, unknown>>(Object.entries(rows))
   const listeners = new Set<() => void>()
   const notify = (): void => {
-    for (const listener of [...listeners]) listener()
+    // Set iteration is well-defined under mutation (same rule as the client's
+    // notifySummary): a listener removed mid-notify is simply not visited.
+    for (const listener of listeners) listener()
   }
   const face: SessionListFace = {
     getSnapshot: () => ({

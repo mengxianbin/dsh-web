@@ -165,11 +165,13 @@ function serveReal(): RealServer {
  * id, born active) through the SAME wired routes — 记录腿 e2e 的前置。
  * @returns nothing.
  */
+/** POST one seed call through the wired routes (module scope: captures nothing). */
+async function post(path: string, payload: Record<string, unknown>): Promise<void> {
+  const response = await fetchMock(path, { method: 'POST', body: JSON.stringify(payload) }) as unknown as Response
+  expect(response.ok, `seed ${path}`).toBe(true)
+}
+
 async function seedReal(): Promise<void> {
-  const post = async (path: string, payload: Record<string, unknown>): Promise<void> => {
-    const response = await fetchMock(path, { method: 'POST', body: JSON.stringify(payload) }) as unknown as Response
-    expect(response.ok, `seed ${path}`).toBe(true)
-  }
   await post('/api/task-fsm/scope', { key: SCOPE, prio: 'yellow', intent: '三态按钮 e2e 夹具' })
   await post('/api/task-fsm/create', {
     taskRef: E2E_REF,
@@ -314,6 +316,7 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
 
       // FSM 文件: 档位键零写（A案键退役, 拼装形过 closeout grep）, 记录只留
       // 零 history 结构镜像。
+      // oxlint-disable-next-line eslint/no-useless-concat -- 刻意拼装：判据③ B 口径要求 `sessionControls` 字面全仓恒 0（closeout grep 扫测试文件），字面直写即破读数
       const LEGACY_GEAR = 'session' + 'Controls'
       const onDisk = JSON.parse(readFileSync(server.statePath, 'utf8')) as Record<string, unknown> & {
         tasks?: Record<string, { freezeControl?: string; session?: { mode?: string }; cause?: string; history?: unknown[] }>
