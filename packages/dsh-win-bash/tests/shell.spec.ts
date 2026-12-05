@@ -90,7 +90,7 @@ function provider(): SubprocessRuntime {
     },
     resolveExecutable: async () => bashPath(),
     terminalEnvironment: async () => ({ platform: 'windows' as const }),
-    spawnTerminal: () => { throw new Error('win_bash never allocates a terminal') },
+    spawnTerminal: () => { throw new Error('bash never allocates a terminal') },
     get live(): ChildProcess | undefined { return live },
   } as unknown as SubprocessRuntime
 }
