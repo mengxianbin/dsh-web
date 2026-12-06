@@ -231,14 +231,31 @@ export interface SealCheckResult {
    */
   readonly handoffVerdict?: HandoffReading['verdict']
   /**
-   * Enforcement preview (report-only, archive-handoff-gate-1206): `true`
-   * exactly when the handoff verdict is RED or UNKNOWN — i.e. the
-   * enforcement leg WOULD refuse this row if `handoffEnforce` were ON.
-   * A pure function of {@link handoffVerdict}; ⛔ the gate never reads it,
-   * so under the default OFF a `wouldBlock: true` row still archives on the
-   * four-tuple path (只报不拦, and a test pins that).
+   * The session-layer slice of {@link handoff} (formula 乙分层,
+   * callId `call_00dda47be4f24dd1ad78fba1`, archive-handoff-gate-1206):
+   * the S1–S4 verdict folded from the face's `layer: 'session'` rows only —
+   * the layer the enforcement leg hard-decides on when `handoffEnforce`
+   * resolves ON. Report-only, present exactly when `handoff` is.
+   */
+  readonly handoffSessionVerdict?: HandoffReading['verdict']
+  /**
+   * Enforcement preview (report-only, formula 乙分层, callId
+   * `call_00dda47be4f24dd1ad78fba1`): `true` exactly when the **session**
+   * verdict is RED or UNKNOWN — i.e. the enforcement leg WOULD refuse this
+   * row if `handoffEnforce` were ON. 线级 red does NOT set it (线级只报不拦,
+   * see {@link lineRedCount}). A pure function of
+   * {@link handoffSessionVerdict}; ⛔ the gate never reads it, so under the
+   * default OFF a `wouldBlock: true` row still archives on the four-tuple
+   * path (只报不拦, and a test pins that).
    */
   readonly wouldBlock?: boolean
+  /**
+   * How many line-layer (q1–q6) rows read `fail` (formula 乙, callId
+   * `call_00dda47be4f24dd1ad78fba1`): 线级红只报不拦 — the report-only
+   * carrier for line red, never an admission input. Present exactly when
+   * `handoff` is; `0` when no line row failed.
+   */
+  readonly lineRedCount?: number
 }
 
 /**

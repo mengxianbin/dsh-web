@@ -52,7 +52,7 @@ import { mayArchive, readIdentityTable, resolveActorClass, type IdentityClass } 
 import { readFreezeControls, readManaged, resolveManaged, writeManaged, type FreezeControlMap, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { computeFourTuple, createVerdictSources, fourTupleRefOf, unresolvedReadings, type ArchiveVerdict, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
-import { HANDOFF_DEFAULT, HANDOFF_ENFORCE_DEFAULT, assembleHandoff, readHandoff, runHandoffReader, type HandoffRunner } from './handoff.ts'
+import { HANDOFF_DEFAULT, HANDOFF_ENFORCE_DEFAULT, assembleHandoff, lineRedCountOf, readHandoff, runHandoffReader, sessionVerdictOf, type HandoffRunner } from './handoff.ts'
 import { DirIndexCache } from './dir-index-cache.ts'
 import { AsyncTtlMemo } from './ttl-memo.ts'
 import { InventoryResponseCache, type InventoryResponseServe } from './inventory-response-cache.ts'
@@ -148,20 +148,23 @@ export interface ArchiveGate {
    * Enforcement switch for the handoff readings (执行面,
    * archive-handoff-gate-1206). Absent = {@link HANDOFF_ENFORCE_DEFAULT}
    * (**OFF** = 只报不拦: the seal-required decision walks the four-tuple
-   * path byte-identically, zero reader spawn). ON = the admission decision
-   * reads the row's handoff verdict — GREEN admits, RED and UNKNOWN
-   * (fail-closed) refuse with `seal-required` — computed through the SAME
-   * {@link HandoffRunner} seam and spawn the readings face uses (⛔ no new
-   * spawn point; it runs only on a row that is about to pass the four-tuple
-   * gate). `force` still overrides everything (the human channel), and the
-   * four-tuple `verdict`/`detail`/行灯/台账/stopTurn paths stay read-only
-   * consumers (foldFourTuple 语义零改).
+   * path byte-identically, zero reader spawn). ON = **formula 乙分层**
+   * (T2 裁定, callId `call_00dda47be4f24dd1ad78fba1`「3. Q1 乙」): the
+   * admission decision reads the **session-layer** verdict — 会话级 GREEN
+   * admits, 会话级 RED and UNKNOWN (fail-closed) refuse with
+   * `seal-required`; 线级 red is report-only (`lineRedCount`) and never
+   * blocks — computed through the SAME {@link HandoffRunner} seam and spawn
+   * the readings face uses (⛔ no new spawn point; it runs only on a row that
+   * is about to pass the four-tuple gate). `force` still overrides
+   * everything (the human channel), and the four-tuple
+   * `verdict`/`detail`/行灯/台账/stopTurn paths stay read-only consumers
+   * (foldFourTuple 语义零改).
    */
   readonly handoffEnforce?: boolean
 }
 
 /** The actionable receipt for a handoff-red refusal (执行面, archive-handoff-gate-1206); UNKNOWN carries no remedy (查不清不是动作能修的), same doctrine as the four-tuple receipt. */
-const HANDOFF_REMEDY = '交接读数红（两层总纲任一问 fail）：按弹窗 criteria 逐维补齐交接后重试；确需强归走 force+reason。'
+const HANDOFF_REMEDY = '交接会话级读数红（S1–S4 五清/ctx/交接块/转录任一 fail）：按弹窗 criteria 逐维补齐交接后重试；确需强归走 force+reason。'
 
 /**
  * The `seal-required` receipt for a refusal the handoff verdict decided
@@ -172,11 +175,13 @@ const HANDOFF_REMEDY = '交接读数红（两层总纲任一问 fail）：按弹
  * face mapped onto the C2 vocabulary (RED → `UNSEALED`, UNKNOWN →
  * `UNKNOWN`, fail-closed) with machine details no `TUPLE_REMEDIES` key
  * matches (⚠️ deliberate: that table stays four-tuple-only data, 零改).
- * @param handoff - the assembled reading whose verdict refused.
+ * Formula 乙 (callId `call_00dda47be4f24dd1ad78fba1`): the argument is the
+ * **session-layer** verdict — 线级红只报不拦 never reaches this receipt.
+ * @param sessionVerdict - the session-layer verdict that refused.
  * @returns the receipt the caller surfaces on `skipped / seal-required`.
  */
-function handoffRefOf(handoff: HandoffReading): SealRef {
-  return handoff.verdict === 'RED'
+function handoffRefOf(sessionVerdict: HandoffReading['verdict']): SealRef {
+  return sessionVerdict === 'RED'
     ? { verdict: 'UNSEALED', detail: 'handoff-red', remedy: HANDOFF_REMEDY }
     : { verdict: 'UNKNOWN', detail: 'handoff-unknown' }
 }
@@ -1239,18 +1244,24 @@ export class ArchiveService {
     // a missing id still gets a reading, never an absent field). 批3 归位:
     // the reading is assembled from the reader answer + this row's four-tuple
     // (§⑦ — 四元组降为 Q1/Q2/Q4 数据源, verdict = 两层二值 AND; row.verdict 不动).
-    // 执行面只报面 (archive-handoff-gate-1206): the flat `handoffVerdict` +
-    // `wouldBlock` report fields ride the reading — pure functions of its
-    // verdict, ⛔ never read back by the gate (default OFF = 只报不拦), so a
+    // 执行面只报面 (archive-handoff-gate-1206): the flat report fields ride
+    // the reading — `handoffVerdict` = 两层 AND mirror, `handoffSessionVerdict`
+    // + `wouldBlock` = 会话级 slice (formula 乙分层, callId
+    // `call_00dda47be4f24dd1ad78fba1` — wouldBlock = session RED/UNKNOWN),
+    // `lineRedCount` = 线级红计数（只报不拦）. All pure functions of the
+    // reading, ⛔ never read back by the gate (default OFF = 只报不拦), so a
     // `wouldBlock: true` row still archives on today's four-tuple path.
     // oxlint-disable-next-line oxc/no-map-spread -- 行级字段增补（不可变拷贝），批2 既有形态（形态清账，语义零改）
     return Promise.all(rows.map(async (row): Promise<ArchiveVerdict> => {
       const handoff = await this.readHandoffFor(row, mode)
+      const sessionVerdict = sessionVerdictOf(handoff)
       const reported: ArchiveVerdict = {
         ...row,
         handoff,
         handoffVerdict: handoff.verdict,
-        wouldBlock: handoff.verdict !== 'GREEN',
+        handoffSessionVerdict: sessionVerdict,
+        wouldBlock: sessionVerdict !== 'GREEN',
+        lineRedCount: lineRedCountOf(handoff),
       }
       return reported
     }))
@@ -1343,8 +1354,9 @@ export class ArchiveService {
    * (门 = 现算): this helper only FOLDS it, so a standard change upstream
    * lands on every leg at once — ⛔ no imported judge, no copied criterion.
    * Enforcement leg (archive-handoff-gate-1206): with `handoffEnforce` ON
-   * the green-tier admission additionally reads the handoff verdict (see
-   * the branch below); OFF (default) walks the four-tuple path untouched.
+   * the green-tier admission additionally reads the **session-layer**
+   * handoff verdict (formula 乙分层 — 线级只报不拦, see the branch below);
+   * OFF (default) walks the four-tuple path untouched.
    * @param id - canonical session id.
    * @param gate - the {@link ArchiveGate} the caller passed (may carry `force`).
    * @param memo - per-request source dedup (never crosses a request).
@@ -1372,16 +1384,19 @@ export class ArchiveService {
     }
     if (isGreenSeal(seal.verdict)) {
       // Enforcement leg (执行面, archive-handoff-gate-1206): the switch
-      // resolves ON → the ADMISSION decision reads the handoff verdict —
-      // GREEN admits, RED refuses, UNKNOWN fail-closed refuses. The spawn
-      // runs only HERE (a row about to be admitted) through the readings
-      // face's own seam/runner — ⛔ no new spawn point; OFF (default) skips
-      // this block entirely, so the four-tuple path is untouched. The
-      // four-tuple verdict stays the read-only source below for stopTurn,
-      // the ledger marker and the行灯 — foldFourTuple 语义零改.
+      // resolves ON → the ADMISSION decision reads the **session-layer**
+      // verdict (formula 乙分层, callId `call_00dda47be4f24dd1ad78fba1`):
+      // 会话级 GREEN admits, 会话级 RED refuses, 会话级 UNKNOWN fail-closed
+      // refuses; 线级 red is report-only (`lineRedCount`) and never blocks.
+      // The spawn runs only HERE (a row about to be admitted) through the
+      // readings face's own seam/runner — ⛔ no new spawn point; OFF
+      // (default) skips this block entirely, so the four-tuple path is
+      // untouched. The four-tuple verdict stays the read-only source below
+      // for stopTurn, the ledger marker and the行灯 — foldFourTuple 语义零改.
       if ((gate.handoffEnforce ?? HANDOFF_ENFORCE_DEFAULT) === true) {
         const handoff = await this.readHandoffFor(seal, 'block')
-        if (handoff.verdict !== 'GREEN') return { refused: true, seal: handoffRefOf(handoff) }
+        const sessionVerdict = sessionVerdictOf(handoff)
+        if (sessionVerdict !== 'GREEN') return { refused: true, seal: handoffRefOf(sessionVerdict) }
       }
       // Green tier: archives exactly as before — no seal field.
       return { refused: false, forced: false, stopTurn: seal.verdict === 'DONE' || seal.verdict === 'N_A' }

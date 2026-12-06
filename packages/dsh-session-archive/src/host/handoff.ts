@@ -77,13 +77,19 @@ export const HANDOFF_DEFAULT = false
  * Default of the archive gate's `handoffEnforce` switch (执行面,
  * archive-handoff-gate-1206): **OFF** — seal-required keeps deciding on the
  * four-tuple and the handoff readings only report (`handoffVerdict` /
- * `wouldBlock` ride the seal-check response). Flipping this to `true` is the
- * reserved 翻闸 action (T2 归用户, 本单不执行、不改默认): the gate's admission
- * decision then reads the handoff verdict — GREEN admits, RED and UNKNOWN
- * (fail-closed) refuse with `seal-required`. Cost shape is bounded either
- * way: the reader spawn happens only when the switch resolves ON *and* the
- * row is about to pass the four-tuple gate (the readings face's own seam —
- * ⛔ no new spawn point, and OFF spawns nothing new at all).
+ * `wouldBlock` / `handoffSessionVerdict` / `lineRedCount` ride the
+ * seal-check response). Flipping this to `true` is the reserved 翻闸 action
+ * (T2 归用户, 本单不执行、不改默认).
+ *
+ * ON semantics = **formula 乙分层 enforcement** (T2 裁定, callId
+ * `call_00dda47be4f24dd1ad78fba1`「3. Q1 乙」, steer = 2026-12-06):
+ * 会话级 (S1–S4, {@link sessionVerdictOf}) hard-decides — GREEN admits,
+ * RED / UNKNOWN (fail-closed) refuse with `seal-required`; 线级 (q1–q6)
+ * **只报不拦** (line red rides `lineRedCount`, never the admission). Cost
+ * shape is bounded either way: the reader spawn happens only when the switch
+ * resolves ON *and* the row is about to pass the four-tuple gate (the
+ * readings face's own seam — ⛔ no new spawn point, and OFF spawns nothing
+ * new at all).
  */
 export const HANDOFF_ENFORCE_DEFAULT = false
 
@@ -508,6 +514,34 @@ export function assembleHandoff(raw: RawHandoffReading, options: AssembleOptions
     criteria,
     mode: raw.mode,
   }
+}
+
+/**
+ * 会话级 verdict of an assembled reading (formula 乙分层, callId
+ * `call_00dda47be4f24dd1ad78fba1`): fold ONLY the face's `layer: 'session'`
+ * rows (S1–S4) with the reader's own state order — copied rule-for-rule from
+ * {@link aggregateFace} (fail > unreadable; GREEN needs ≥1 session pass), ⛔
+ * no re-definition. This is the layer the enforcement leg blocks on; an empty
+ * session slice stays fail-closed UNKNOWN (never green).
+ * @param reading - the assembled reading.
+ * @returns GREEN | RED | UNKNOWN of the session layer.
+ */
+export function sessionVerdictOf(reading: HandoffReading): HandoffReading['verdict'] {
+  return aggregateFace(reading.criteria.filter((row) => row.layer === 'session'))
+}
+
+/**
+ * Count of line-layer `fail` rows on an assembled reading (formula 乙, callId
+ * `call_00dda47be4f24dd1ad78fba1`): 线级红只报不拦 — this number is the
+ * report-only carrier (`lineRedCount`), never an admission input.
+ * @param reading - the assembled reading.
+ * @returns how many q1–q6 rows across all lines read `fail`.
+ */
+export function lineRedCountOf(reading: HandoffReading): number {
+  return reading.criteria.reduce(
+    (count, row) => count + (row.layer === 'line' && row.state === 'fail' ? 1 : 0),
+    0,
+  )
 }
 
 /** Fold the four-tuple data source into one reader question of the bound line (§⑦ 归位表). */

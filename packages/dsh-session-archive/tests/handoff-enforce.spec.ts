@@ -1,17 +1,20 @@
 // @vitest-environment node
 /**
  * 执行面 enforcement 腿 (archive-handoff-gate-1206): the `handoffEnforce`
- * switch on the archive gate + the report-only `handoffVerdict`/`wouldBlock`
- * fields on the seal-check response.
+ * switch on the archive gate + the report-only handoff fields on the
+ * seal-check response.
  *
  *  ① 默认 OFF（翻闸位预留）: seal-required walks the four-tuple path with
  *     ZERO reader spawn, the response still reports `handoffVerdict` +
- *     `wouldBlock` (只报不拦 — a `wouldBlock: true` row archives anyway),
- *     and `HANDOFF_ENFORCE_DEFAULT` is pinned `false` (反例 = 默认改 ON
+ *     `handoffSessionVerdict` + `wouldBlock` + `lineRedCount` (只报不拦 —
+ *     a `wouldBlock: true` row archives anyway), and
+ *     `HANDOFF_ENFORCE_DEFAULT` is pinned `false` (反例 = 默认改 ON
  *     未观察先硬拦);
- *  ② ON: the admission decision reads the handoff verdict — GREEN admits,
- *     RED refuses with `handoff-red`, UNKNOWN (spawn 失败 / 非 JSON) fails
- *     closed with `handoff-unknown`; `force` still overrides, and a
+ *  ② ON = **formula 乙分层** (T2 裁定, callId `call_00dda47be4f24dd1ad78fba1`
+ *     「3. Q1 乙」): 会话级 GREEN admits, 会话级 RED refuses with
+ *     `handoff-red`, 会话级 UNKNOWN (spawn 失败 / 非 JSON / 形状坏) fails
+ *     closed with `handoff-unknown`; **线级红只报不拦** (会话级绿+线级红 →
+ *     放行且报告带线级红, `lineRedCount`); `force` still overrides, and a
  *     four-tuple red keeps its ORIGINAL receipt without paying a spawn;
  *  ③ 四元组零回归锚: foldFourTuple/TUPLE_REMEDIES stay the receipt data
  *     source (the 4t-red receipt under ON is byte-identical to OFF).
@@ -138,6 +141,14 @@ const greenAnswer = (sessionId: string, ref = GREEN_REF): string =>
 const redAnswer = (sessionId: string): string =>
   readerAnswer({ sessionId, session: { 'five-clean': 'fail' }, info: 'na', lines: { [GREEN_REF]: {} } })
 
+/** Formula 乙 case: 会话级全绿 + 线级一问红（线级只报不拦的主用例）。 */
+const sessionGreenLineRedAnswer = (sessionId: string): string =>
+  readerAnswer({ sessionId, info: 'na', lines: { [GREEN_REF]: { q3: 'fail' } } })
+
+/** Formula 乙 case: 会话级全绿 + 线级一问 unreadable（线级 UNKNOWN 同样只报不拦）。 */
+const sessionGreenLineUnreadableAnswer = (sessionId: string): string =>
+  readerAnswer({ sessionId, info: 'na', lines: { [GREEN_REF]: { q5: 'unreadable' } } })
+
 function serviceWith(
   reader: (id: string, root: string) => Promise<string>,
   ids: string[] = ['session-green', 'session-red'],
@@ -174,9 +185,11 @@ describe('① 默认 OFF — seal-required 走旧四元组路径、读数只报'
     servers.push(server)
 
     const row = (await post(url, '/api/dsh-session-archive/seal-check', { ids: ['session-green'], handoff: true })).body.results[0]
-    // 只报面：读数随行带出，RED/UNKNOWN → wouldBlock true（纯上报）
+    // 只报面：读数随行带出，会话级 RED → wouldBlock true（纯上报，公式乙）
     expect(row.handoffVerdict).toBe('RED')
+    expect(row.handoffSessionVerdict).toBe('RED')
     expect(row.wouldBlock).toBe(true)
+    expect(row.lineRedCount).toBe(0) // 线级全 pass
     // 四元组行语义零动（report = 只报不拦）
     expect(row.verdict).toBe('DONE')
     expect(row.detail).toBe('4t-pass')
@@ -187,16 +200,19 @@ describe('① 默认 OFF — seal-required 走旧四元组路径、读数只报'
     const green = serviceWith(async (id) => greenAnswer(id))
     const [greenRow] = await green.sealCheck(['session-green'], { handoff: true })
     expect(greenRow.handoffVerdict).toBe('GREEN')
+    expect(greenRow.handoffSessionVerdict).toBe('GREEN')
     expect(greenRow.wouldBlock).toBe(false)
+    expect(greenRow.lineRedCount).toBe(0)
 
     const dead = serviceWith(() => Promise.reject(new Error('timeout')))
     const [deadRow] = await dead.sealCheck(['session-green'], { handoff: true })
     expect(deadRow.handoffVerdict).toBe('UNKNOWN')
+    expect(deadRow.handoffSessionVerdict).toBe('UNKNOWN')
     expect(deadRow.wouldBlock).toBe(true)
     expect(deadRow.verdict).toBe('DONE') // 行灯四元组照旧
   })
 
-  it('未 ask handoff = 两字段都不出、零 spawn（行灯载荷零动）', async () => {
+  it('未 ask handoff = 报告字段全不出、零 spawn（行灯载荷零动）', async () => {
     const reader = vi.fn(async (id: string) => greenAnswer(id))
     const service = serviceWith(reader)
     const { server, url } = await startServer(makeArchiveRoutes(service))
@@ -205,7 +221,9 @@ describe('① 默认 OFF — seal-required 走旧四元组路径、读数只报'
     const row = (await post(url, '/api/dsh-session-archive/seal-check', { ids: ['session-green'] })).body.results[0]
     expect(row.handoff).toBeUndefined()
     expect(row.handoffVerdict).toBeUndefined()
+    expect(row.handoffSessionVerdict).toBeUndefined()
     expect(row.wouldBlock).toBeUndefined()
+    expect(row.lineRedCount).toBeUndefined()
     expect(reader).not.toHaveBeenCalled()
   })
 
@@ -241,9 +259,9 @@ describe('① 默认 OFF — seal-required 走旧四元组路径、读数只报'
   })
 })
 
-// ── ② ON — admission 读 handoffVerdict ────────────────────────────────
+// ── ② ON — admission 读会话级 verdict（formula 乙分层, callId call_00dda47be4f24dd1ad78fba1） ──
 
-describe('② handoffEnforce ON — GREEN 放 / RED 拦 / UNKNOWN fail-closed 拦', () => {
+describe('② handoffEnforce ON — 会话级绿放 / 会话级红拦 / 会话级 UNKNOWN fail-closed 拦（线级只报不拦）', () => {
   it('GREEN：放行归档，读取器经既有 seam 跑一次', async () => {
     const reader = vi.fn(async (id: string) => greenAnswer(id))
     const service = serviceWith(reader)
@@ -253,7 +271,7 @@ describe('② handoffEnforce ON — GREEN 放 / RED 拦 / UNKNOWN fail-closed �
     expect(reader).toHaveBeenCalledWith('session-green', expect.any(String))
   })
 
-  it('RED：拦，回执 handoff-red（四元组绿档才走到这条），不落台账', async () => {
+  it('会话级 RED：拦，回执 handoff-red（四元组绿档才走到这条），不落台账', async () => {
     const reader = vi.fn(async (id: string) => redAnswer(id))
     const service = serviceWith(reader)
     const result = await archiveId(service, 'session-green', { handoffEnforce: true })
@@ -261,12 +279,39 @@ describe('② handoffEnforce ON — GREEN 放 / RED 拦 / UNKNOWN fail-closed �
       id: 'session-green',
       status: 'skipped',
       reason: 'seal-required',
-      seal: { verdict: 'UNSEALED', detail: 'handoff-red', remedy: expect.stringContaining('交接读数红') },
+      seal: { verdict: 'UNSEALED', detail: 'handoff-red', remedy: expect.stringContaining('会话级读数红') },
     }])
     expect(service.ledgerSnapshot().entries['session-green']).toBeUndefined()
   })
 
-  it('UNKNOWN：spawn 失败与非 JSON 都 fail-closed 拦（handoff-unknown，无 remedy）', async () => {
+  it('会话级绿 + 线级红 → 放行（线级只报不拦），报告字段带线级红', async () => {
+    const reader = vi.fn(async (id: string) => sessionGreenLineRedAnswer(id))
+    const service = serviceWith(reader)
+    // 放行腿：门只读会话级，线级红不参与判定
+    const result = await archiveId(service, 'session-green', { handoffEnforce: true })
+    expect(result.results).toEqual([{ id: 'session-green', status: 'ok' }])
+    // 报告腿：线级红随行带出（handoffVerdict 两层 AND = RED，但 wouldBlock 只看会话级）
+    const [row] = await service.sealCheck(['session-green'], { handoff: true })
+    expect(row.handoffSessionVerdict).toBe('GREEN')
+    expect(row.wouldBlock).toBe(false)
+    expect(row.handoffVerdict).toBe('RED')
+    expect(row.lineRedCount).toBe(1)
+    expect(row.verdict).toBe('DONE') // 行灯四元组照旧
+  })
+
+  it('会话级绿 + 线级 UNKNOWN → 同样放行（线级不可读也只报不拦）', async () => {
+    const reader = vi.fn(async (id: string) => sessionGreenLineUnreadableAnswer(id))
+    const service = serviceWith(reader)
+    const result = await archiveId(service, 'session-green', { handoffEnforce: true })
+    expect(result.results).toEqual([{ id: 'session-green', status: 'ok' }])
+    const [row] = await service.sealCheck(['session-green'], { handoff: true })
+    expect(row.handoffSessionVerdict).toBe('GREEN')
+    expect(row.wouldBlock).toBe(false)
+    expect(row.handoffVerdict).toBe('UNKNOWN') // 两层 AND 镜像照实报
+    expect(row.lineRedCount).toBe(0)
+  })
+
+  it('会话级 UNKNOWN：spawn 失败与非 JSON 都 fail-closed 拦（handoff-unknown，无 remedy）', async () => {
     const cases: readonly ((id: string, root: string) => Promise<string>)[] = [
       () => Promise.reject(new Error('timeout')),
       async () => 'not json at all',
@@ -347,6 +392,8 @@ describe('③ wouldBlock 只读 + 四元组回执零回归', () => {
     expect(reading?.verdict).toBe('RED')
     expect(reading?.criteria).toHaveLength(4 + 6 * 1)
     expect(row.handoffVerdict).toBe(reading?.verdict)
+    expect(row.handoffSessionVerdict).toBe('RED')
     expect(row.wouldBlock).toBe(true)
+    expect(row.lineRedCount).toBe(0)
   })
 })
