@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { createOutputCapture } from './console-output.ts'
 import { withIdentityEncoding } from './http.ts'
+import { recordKillIntent, recordKillOutcome } from './kill-audit.ts'
 
 /** npm registry base used for version probes. */
 export const NPM_REGISTRY = 'https://registry.npmjs.org'
@@ -687,6 +688,12 @@ export interface UpdateRunDeps {
   platform?: NodeJS.Platform
   /** Process-group kill seam (defaults to process.kill; test seam). */
   killImpl?: KillImpl
+  /**
+   * kill-audit.log seat for the intent-before-kill line of the timeout kill
+   * (kill-preaudit-1204). Production passes `resolveKillAuditPath()`;
+   * `null`/absent disables the write (tests stay write-free).
+   */
+  killAuditPath?: string | null
 }
 
 /** Cap on captured pnpm output (keeps error payloads bounded). */
@@ -805,6 +812,8 @@ export function runUpdate(deps: UpdateRunDeps): Promise<UpdateRunResult> {
       output = capOutput(output, capture.read())
     }
     let currentChild: ReturnType<typeof spawnImpl> | undefined
+    /** Command line of the running candidate (the intent row's `cmd` face). */
+    let currentCommand = ''
     // Terminal guard: once a result is produced the promise is settled and no
     // further candidate is started (a killed child's late close must not
     // respawn anything after a timeout resolution).
@@ -817,17 +826,40 @@ export function runUpdate(deps: UpdateRunDeps): Promise<UpdateRunResult> {
     }
     const timer = setTimeout(() => {
       if (finished) return
+      const pid = (currentChild as { pid?: number } | undefined)?.pid
+      // intent-before-kill（kill-preaudit-1204）：超时杀动手前先落 outcome=pending
+      // 意图行（actor=dsh-update，单账本 ~/.dsh/kill-audit.log）；recordKillIntent
+      // fail-open —— 写账失败/未接座位绝不挡杀。outcome 由 killer/child 的 close
+      // 观测补行（观测不到 = 留 pending，不伪造结果）。
+      const intent = pid !== undefined && pid > 0
+        ? {
+            path: deps.killAuditPath,
+            actor: 'dsh-update',
+            pid,
+            cmd: currentCommand,
+            reason: 'update:timeout',
+          }
+        : null
+      if (intent !== null) recordKillIntent(intent)
       if (platform === 'win32') {
         // cmd.exe under shell:true only kills the shell wrapper; kill the whole
         // process tree best-effort so pnpm/npx do not keep running.
-        const pid = (currentChild as { pid?: number } | undefined)?.pid
-        if (pid !== undefined && pid > 0) {
+        if (intent !== null) {
           try {
             // A spawn failure arrives as an asynchronous 'error' event, which
             // the try/catch cannot see; an emitter with no error listener throws
             // and would take the host process down on this path.
             const killer = spawnImpl('taskkill', ['/pid', String(pid), '/t', '/f'], { stdio: 'ignore' })
-            killer.on?.('error', () => {})
+            let outcomeSettled = false
+            const settle = (outcome: 'killed' | 'kill-failed', detail: string): void => {
+              if (outcomeSettled) return
+              outcomeSettled = true
+              recordKillOutcome({ ...intent, outcome, detail })
+            }
+            killer.on?.('close', (code: number | null) =>
+              settle(code === 0 ? 'killed' : 'kill-failed', `taskkill rc=${String(code)}`))
+            killer.on?.('error', (error: Error) =>
+              settle('kill-failed', `taskkill error=${error.message}`))
           } catch {
             // Best-effort kill; fall through to the timeout result.
           }
@@ -836,8 +868,14 @@ export function runUpdate(deps: UpdateRunDeps): Promise<UpdateRunResult> {
         // Detached child: its process-group id is its pid, so the negative pid
         // reaches pnpm's grandchildren too. A group kill throws when the child
         // already exited; fall back to the direct kill.
-        const pid = (currentChild as { pid?: number } | undefined)?.pid
         if (pid !== undefined && pid > 0) {
+          // intent 行已在上方落（两分支共用一行）；SIGTERM 落地 = 子进程退出，
+          // close 观测补 outcome（already-gone 形留 pending，不伪造）。
+          currentChild?.once?.('close', (code: number | null) => {
+            if (intent !== null) {
+              recordKillOutcome({ ...intent, outcome: 'killed', detail: `SIGTERM; child closed code=${String(code)}` })
+            }
+          })
           try {
             killImpl(-pid, 'SIGTERM')
           } catch {
@@ -863,6 +901,7 @@ export function runUpdate(deps: UpdateRunDeps): Promise<UpdateRunResult> {
         return
       }
       const candidate = candidates[index]
+      currentCommand = [candidate.command, ...candidate.args].join(' ')
       capture = createOutputCapture(OUTPUT_CAP)
       candidateFolded = false
       const child = spawnImpl(candidate.command, candidate.args, spawnOptions)

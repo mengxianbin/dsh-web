@@ -143,6 +143,16 @@ const MANIFEST = [
     ],
   },
   {
+    // kill-audit.log intent face (kill-preaudit-1204): the host-side actors
+    // that append pending/killed pairs to the single python-authored account.
+    file: 'kill-audit.ts',
+    source: 'shared/host/kill-audit.ts',
+    targets: [
+      'packages/dsh-task-fsm/src/host/kill-audit.ts',
+      'packages/dsh-update/src/kill-audit.ts',
+    ],
+  },
+  {
     // Tool-surface conventions: the prompt-section order band, the
     // visibility-gated guidance provider, and the per-agent scoped install
     // lifecycle shared by every package that registers model-facing tools.

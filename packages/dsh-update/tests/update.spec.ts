@@ -2,7 +2,7 @@
  * registry checks, and the pnpm run (all seams injected — no real disk,
  * network, or process access beyond the temporary fixture directory). */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from "node:events"
@@ -28,6 +28,25 @@ import {
 
 /** One temp fixture root per suite; removed after each test. */
 let fixture: string | undefined
+
+/** One kill-audit.log row (kill-preaudit-1204 intent face). */
+interface KillAuditRow {
+  ts: string
+  actor: string
+  pid: number
+  creation_ft: number
+  name: string
+  cmd: string
+  reason: string
+  outcome: string
+  detail?: string
+}
+
+/** Read the audit seat (absent file = zero rows). */
+function readSeat(seat: string): KillAuditRow[] {
+  if (!existsSync(seat)) return []
+  return readFileSync(seat, 'utf8').split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as KillAuditRow)
+}
 
 function makeFixture(): string {
   fixture = mkdtempSync(join(tmpdir(), 'dsh-update-test-'))
@@ -776,6 +795,92 @@ describe("runUpdate", () => {
     expect(order).toEqual(["pnpm", "corepack", "taskkill"])
     expect(result.ok).toBe(false)
     expect(result.errorCode).toBe("timeout")
+    vi.useRealTimers()
+  })
+
+  // ——— intent-before-kill（kill-preaudit-1204）：dsh-update 超时杀路径不再零账 ———
+  it("writes the pending intent row before the timeout taskkill and closes it with the outcome", async () => {
+    vi.useFakeTimers()
+    const root = makeFixture()
+    const seat = join(root, "kill-audit.log")
+    const pnpmError = Object.assign(new Error("spawn pnpm ENOENT"), { code: "ENOENT" })
+    const pnpm = new FakeChild(null)
+    const corepack = new FakeChild(null)
+    const taskkill = new FakeChild(0)
+    corepack.pid = 4242
+    let seatAtSpawn: KillAuditRow[] = []
+    const spawnImpl = ((command: string, _args: unknown, _options: unknown) => {
+      if (command === "taskkill") seatAtSpawn = readSeat(seat) // 回读：spawn 时刻账本已有什么
+      return command === "pnpm" ? pnpm : command === "corepack" ? corepack : taskkill
+    }) as never
+    const promise = runUpdate({ profileDir: "/p", packages: ["a"], spawnImpl, platform: "win32", timeoutMs: 1000, killAuditPath: seat })
+    pnpm.fail(pnpmError)
+    vi.advanceTimersByTime(1000)
+    // 先写后杀：taskkill spawn 那一刻 pending 意图行已在账本
+    const pendingAtSpawn = seatAtSpawn.filter((row) => row.outcome === "pending" && row.pid === 4242)
+    expect(pendingAtSpawn).toHaveLength(1)
+    expect(pendingAtSpawn[0]).toMatchObject({ actor: "dsh-update", reason: "update:timeout", creation_ft: 0 })
+    expect(pendingAtSpawn[0].cmd).toContain("pnpm update --latest")
+    // 杀后补 outcome：taskkill 退出 0 → killed 行闭合（pending 先于 killed）
+    taskkill.emit("close", 0)
+    const rows = readSeat(seat)
+    const pendingIdx = rows.findIndex((row) => row.outcome === "pending")
+    const killedIdx = rows.findIndex((row) => row.outcome === "killed")
+    expect(pendingIdx).toBeGreaterThanOrEqual(0)
+    expect(killedIdx).toBeGreaterThan(pendingIdx)
+    expect(rows[killedIdx]).toMatchObject({ actor: "dsh-update", pid: 4242, outcome: "killed" })
+    const result = await promise
+    expect(result.errorCode).toBe("timeout")
+    vi.useRealTimers()
+  })
+
+  it("a failed timeout taskkill still leaves the intent row — pending → kill-failed pair", async () => {
+    vi.useFakeTimers()
+    const root = makeFixture()
+    const seat = join(root, "kill-audit.log")
+    const pnpmError = Object.assign(new Error("spawn pnpm ENOENT"), { code: "ENOENT" })
+    const pnpm = new FakeChild(null)
+    const corepack = new FakeChild(null)
+    const taskkill = new FakeChild(null)
+    corepack.pid = 4343
+    const spawnImpl = ((command: string) =>
+      command === "pnpm" ? pnpm : command === "corepack" ? corepack : taskkill) as never
+    const promise = runUpdate({ profileDir: "/p", packages: ["a"], spawnImpl, platform: "win32", timeoutMs: 1000, killAuditPath: seat })
+    pnpm.fail(pnpmError)
+    vi.advanceTimersByTime(1000)
+    taskkill.emit("close", 1) // taskkill rc=1 → kill-failed，intent 行仍在场
+    const rows = readSeat(seat)
+    expect(rows.filter((row) => row.outcome === "pending")).toHaveLength(1)
+    const failed = rows.filter((row) => row.outcome === "kill-failed" && row.pid === 4343)
+    expect(failed).toHaveLength(1)
+    expect(failed[0].detail).toContain("taskkill rc=1")
+    const result = await promise
+    expect(result.errorCode).toBe("timeout")
+    vi.useRealTimers()
+  })
+
+  it("an unwritable audit seat never blocks the timeout kill (fail-open)", async () => {
+    vi.useFakeTimers()
+    const root = makeFixture()
+    const seat = join(root, "no-such-dir", "kill-audit.log") // 父目录不存在 → 写必失败
+    const pnpmError = Object.assign(new Error("spawn pnpm ENOENT"), { code: "ENOENT" })
+    const pnpm = new FakeChild(null)
+    const corepack = new FakeChild(null)
+    const taskkill = new FakeChild(0)
+    corepack.pid = 4444
+    const order: string[] = []
+    const spawnImpl = ((command: string) => {
+      order.push(command)
+      return command === "pnpm" ? pnpm : command === "corepack" ? corepack : taskkill
+    }) as never
+    const promise = runUpdate({ profileDir: "/p", packages: ["a"], spawnImpl, platform: "win32", timeoutMs: 1000, killAuditPath: seat })
+    pnpm.fail(pnpmError)
+    vi.advanceTimersByTime(1000)
+    const result = await promise
+    // fail-open：写账失败不挡杀、不改超时结果
+    expect(order).toContain("taskkill")
+    expect(result.errorCode).toBe("timeout")
+    expect(existsSync(seat)).toBe(false)
     vi.useRealTimers()
   })
 })

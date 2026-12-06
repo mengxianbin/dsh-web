@@ -138,6 +138,87 @@ describe('reclaimKillTick (档2)', () => {
     })
   })
 
+  // ——— intent-before-kill（kill-preaudit-1204）：kill-audit 单账本 pending→outcome 成对 ———
+  interface KillAuditRow {
+    ts: string
+    actor: string
+    pid: number
+    creation_ft: number
+    name: string
+    cmd: string
+    reason: string
+    outcome: string
+    detail?: string
+  }
+  const readKillAudit = (seat: string): KillAuditRow[] =>
+    existsSync(seat)
+      ? readFileSync(seat, 'utf8').split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as KillAuditRow)
+      : []
+
+  it('writes the pending intent row before the executor runs and closes it with an outcome (kill-preaudit-1204)', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
+    armSignal(f)
+    const seat = join(f.dshHome, 'kill-audit.log')
+    let atKill: KillAuditRow[] = []
+    const killPid = vi.fn(() => {
+      atKill = readKillAudit(seat) // 回读：executor 落地时刻账本已有什么
+      return true
+    })
+    const result = reclaimKillTick(makeTick(f, { killPid, killAuditPath: seat }))
+    expect(result.killed).toBe(101)
+    // 先写后杀：taskkill 落地时 pending 意图行已在场
+    const pendingAtKill = atKill.filter((row) => row.outcome === 'pending' && row.pid === 101)
+    expect(pendingAtKill).toHaveLength(1)
+    expect(pendingAtKill[0]).toMatchObject({
+      actor: 'reclaim-kill',
+      reason: 'mem-reclaim:hard-floor',
+      creation_ft: 0,
+      cmd: 'pnpm run build',
+    })
+    // 杀后补 outcome 成对（pending 先于 killed，同 actor+pid）
+    const rows = readKillAudit(seat)
+    const pendingIdx = rows.findIndex((row) => row.outcome === 'pending' && row.pid === 101)
+    const killedIdx = rows.findIndex((row) => row.outcome === 'killed' && row.pid === 101)
+    expect(pendingIdx).toBeGreaterThanOrEqual(0)
+    expect(killedIdx).toBeGreaterThan(pendingIdx)
+    expect(rows[killedIdx]).toMatchObject({ actor: 'reclaim-kill', pid: 101, outcome: 'killed' })
+  })
+
+  it('a failed kill still leaves the intent row — pending → kill-failed pair (反例: 杀失败零账被破)', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
+    armSignal(f)
+    const seat = join(f.dshHome, 'kill-audit.log')
+    const result = reclaimKillTick(makeTick(f, { killPid: () => false, killAuditPath: seat }))
+    expect(result.killed).toBe(101) // 失败照耗预算（语义零改）
+    const rows = readKillAudit(seat)
+    expect(rows.filter((row) => row.outcome === 'pending')).toHaveLength(1)
+    expect(rows.filter((row) => row.outcome === 'kill-failed')).toHaveLength(1)
+  })
+
+  it('an unwritable audit seat never blocks the kill (fail-open)', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
+    armSignal(f)
+    // 父目录不存在 → appendFileSync ENOENT → recordKillIntent/Outcome 吞掉
+    const seat = join(f.dshHome, 'no-such-dir', 'kill-audit.log')
+    const killPid = vi.fn(() => true)
+    const result = reclaimKillTick(makeTick(f, { killPid, killAuditPath: seat }))
+    expect(result.killed).toBe(101)
+    expect(killPid).toHaveBeenCalledTimes(1)
+    expect(existsSync(seat)).toBe(false)
+  })
+
+  it('no seat passed → zero kill-audit writes (tests stay write-free by default)', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
+    armSignal(f)
+    const seat = join(f.dshHome, 'kill-audit.log')
+    reclaimKillTick(makeTick(f, { killPid: () => true, killAuditPath: null }))
+    expect(existsSync(seat)).toBe(false)
+  })
+
   it('three kills with no recovery → the 4th tick stops and escalates (D7 · acceptance ④)', () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000), metric(102, 'git push origin main', 800, 60_000)])
