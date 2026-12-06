@@ -196,6 +196,16 @@ export interface VerdictSources {
 /** One session's four-tuple verdict: the C1 row plus the per-dim readings. */
 export interface ArchiveVerdict extends SealCheckResult {
   readonly readings: FourTuple
+  /**
+   * The taskRef this row's four-tuple keyed on — the 归位映射 anchor (批3
+   * §⑦, archive-handoff-gate-brief-1205): the readings face folds
+   * `contract`/`e8 ∧ pushed`/`debt` into Q1/Q2/Q4 of exactly this line, so
+   * gate and reader agree on one line identity (⚠️ `(B)` 接线待拍 — additive
+   * field, nothing existing reads it). Absent when the row resolved no task
+   * (非任务 / `session-not-found`): the vacuous four-tuple then has no line
+   * home, which is how `4t-non-task` 空转绿 dies in this face.
+   */
+  readonly taskRef?: string
 }
 
 /**
@@ -527,7 +537,7 @@ export async function computeFourTuple(
   }
 
   const readings: FourTuple = { contract, e8, pushed, debt }
-  return { id, ...foldFourTuple(readings), readings }
+  return { id, ...foldFourTuple(readings), readings, ...(taskRef === undefined ? {} : { taskRef }) }
 }
 
 /** All-unreadable readings for a session the lookup itself could not resolve. */

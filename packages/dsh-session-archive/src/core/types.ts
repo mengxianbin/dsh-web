@@ -79,33 +79,61 @@ export interface SealCriterion {
 }
 
 /**
- * One criterion of the session-local handoff readings (批2 数据面; spec =
- * m-note `content/tech/ai/dsh/handoff-standard-twolevel-1205.md` §五, whose
- * reader is `scripts/dsh/handoff-check.py`).
+ * One criterion of the handoff readings face (批2 数据面 + 批3 结构归位;
+ * spec = m-note `content/tech/ai/dsh/handoff-standard-twolevel-1205.md` §五,
+ * reader = `scripts/dsh/handoff-check.py`; 归位表 = m-note
+ * `content/tech/ai/dsh/archive-handoff-gate-brief-1205.md` §⑦ 结构裁定,
+ * 2026-12-06 T2 用户拍定「按两层总纲归位」).
  *
  * The first five fields are **name-identical** to {@link SealCriterion} — the
  * reader and this gate share one shape, so the dialog renders both through the
  * same slots (契约对照 = the spec's §五 table, reproduced in this file's
- * {@link HandoffReading} docs). Two fields are the reader's own increments:
- * `layer` (session-level constant vs line-level six-question) and `lineRef`
- * (the taskRef a line-level row judges; absent on session rows). `state`
- * widens the seal vocabulary by `unreadable` — the reader's fail-closed
- * value, which folds to verdict `UNKNOWN` and never passes.
+ * {@link HandoffReading} docs). `state` widens the seal vocabulary by
+ * `unreadable` — the fail-closed value, which folds to verdict `UNKNOWN` and
+ * never passes.
+ *
+ * 批3 结构归位增量（§⑦ 归位表）:
+ * - `question` — the 总纲 slot this row answers: `s1`–`s4` = session-level
+ *   constant items, `q1`–`q6` = the six questions per line. Every row on the
+ *   wire carries exactly one; the merged face is **4 session + 6×N line rows,
+ *   zero duplicates** (多算自查: `e8`/`pushed`/`contract`/`debt` never appear
+ *   as their own rows — they ride Q1/Q2/Q4 as data sources, counted once).
+ * - `sources` — machine-checkable source anchors (`bindings` / `fsm` /
+ *   `save-status` / `debt-scan` / `handoff-check` / `grep-presence` …).
+ * - `layer` — `session` vs `line` (line rows carry `lineRef`), and `lineRef`
+ *   (the taskRef a line-level row judges).
  */
 export interface HandoffCriterion {
   readonly id: string
-  /** 维度名（中文，读取器单源）。 */
+  /** 维度名（中文，读取器单源；fail-closed 合成行 = 门侧口径）。 */
   readonly name: string
-  /** 预期（中文，读取器单源）。 */
+  /** 预期（中文，读取器单源；fail-closed 合成行 = 门侧口径）。 */
   readonly expected: string
-  /** 现状（判定当刻现算读数，读取器单源）。 */
+  /** 现状（判定当刻现算读数；线级归位行含四元组并入读数）。 */
   readonly actual: string
   readonly state: 'pass' | 'fail' | 'na' | 'unreadable'
+  /** The 总纲 slot (§⑦ 归位表): `s1`–`s4` 会话级常数项, `q1`–`q6` 线级六问。 */
+  readonly question: HandoffQuestion
+  /** Machine-checkable source anchors this reading came from (§⑦ 归位表 数据源列). */
+  readonly sources: readonly string[]
   /** `session` = 会话级常数项; `line` = 线级六问（该行才有 `lineRef`）。 */
   readonly layer?: 'session' | 'line'
-  /** 线级才有：本条判的 taskRef（复合键 = `layer` + `lineRef` + `id`）。 */
+  /** 线级才有：本条判的 taskRef（复合键 = `layer` + `lineRef` + `question`）。 */
   readonly lineRef?: string
 }
+
+/** The 总纲 question slots (§⑦ 归位表): 会话级 S1–S4 常数项 + 线级六问 Q1–Q6. */
+export type HandoffQuestion =
+  | 's1'
+  | 's2'
+  | 's3'
+  | 's4'
+  | 'q1'
+  | 'q2'
+  | 'q3'
+  | 'q4'
+  | 'q5'
+  | 'q6'
 
 /**
  * The handoff verdict switch on `POST /seal-check` (批2,留位两态):
@@ -121,19 +149,33 @@ export interface HandoffCriterion {
 export type HandoffMode = 'report' | 'block'
 
 /**
- * The handoff readings appended to one `POST /seal-check` row (批2). The
- * reader's JSON travels verbatim in `sessionId` / `verdict` / `criteria`;
- * `mode` echoes the switch that produced it and `error` carries the
- * fail-closed reason when the reader itself could not be trusted (absent on a
- * normal answer).
+ * The handoff readings appended to one `POST /seal-check` row (批2 数据面 +
+ * 批3 结构归位). The reader's JSON travels through `sessionId`; `criteria` is
+ * the **merged 归位 face** (§⑦, 2026-12-06 T2 拍定) — 会话级 4 问 (s1–s4) +
+ * 每线 6 问 (q1–q6) × N, zero duplicates, every row carrying `question` +
+ * `sources`; `verdict` is the **两层二值 AND**: 会话级全 AND ∧ (每线六问
+ * AND) ∧ 各线 AND — 二值、不做分级 (分级否决判据源 = 2026-12-03).
+ *
+ * 归位 mapping: the four-tuple readings stay computed (`SealCheckResult.
+ * readings`) but act **only as data sources** — `contract`→Q1, `e8 ∧ pushed`
+ * (二值 AND, 只计一次)→Q2, `debt ∧ handoff-Q4`→Q4; `4t-*` no longer feeds
+ * this face directly, and `4t-non-task` 的空转绿在本面作废 (N=0 只走会话级,
+ * 仍能红). `mode` echoes the switch; `error` carries the fail-closed reason
+ * when the reader itself could not be trusted (absent on a normal answer).
  *
  * Fail-closed by construction: a spawn failure, a timeout, a non-JSON or a
- * shape-invalid answer becomes `verdict: 'UNKNOWN'` with one `unreadable`
- * row — ⛔ never a green, never an omitted field.
+ * shape-invalid answer becomes `verdict: 'UNKNOWN'` with the 4 session rows
+ * all `unreadable` — ⛔ never a green, never an omitted field.
+ *
+ * ⚠️ 批3 (A) 定案 (2026-12-06): this face is **report-only**; the four-tuple
+ * `SealCheckResult.verdict` + `4t-*` detail + the archive 拒收面 are NOT
+ * touched by the restructure (公式本体 = T2, (B) 接线列入待拍清单).
  */
 export interface HandoffReading {
   readonly sessionId: string
+  /** 两层二值 AND (§⑦ 聚合式): RED = 任一 fail, UNKNOWN = 无 fail 有 unreadable, GREEN = 全 pass|na 且会话级 ≥1 pass. */
   readonly verdict: 'GREEN' | 'RED' | 'UNKNOWN'
+  /** 归位 face: 4 + 6×N rows, each carrying `question`/`sources`; zero duplicates. */
   readonly criteria: readonly HandoffCriterion[]
   readonly mode: HandoffMode
   /** Why this reading is synthetic (reader failed / timed out / bad shape); absent on a real answer. */

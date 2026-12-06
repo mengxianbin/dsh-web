@@ -52,7 +52,7 @@ import { mayArchive, readIdentityTable, resolveActorClass, type IdentityClass } 
 import { readFreezeControls, readManaged, resolveManaged, writeManaged, type FreezeControlMap, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { computeFourTuple, createVerdictSources, fourTupleRefOf, unresolvedReadings, type ArchiveVerdict, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
-import { HANDOFF_DEFAULT, readHandoff, runHandoffReader, type HandoffRunner } from './handoff.ts'
+import { HANDOFF_DEFAULT, assembleHandoff, readHandoff, runHandoffReader, type HandoffRunner } from './handoff.ts'
 import { DirIndexCache } from './dir-index-cache.ts'
 import { AsyncTtlMemo } from './ttl-memo.ts'
 import { InventoryResponseCache, type InventoryResponseServe } from './inventory-response-cache.ts'
@@ -1200,33 +1200,38 @@ export class ArchiveService {
     // bounded by the reader's own timeout and answers fail-closed on its own,
     // so one broken session can neither stall the batch nor green-wash it.
     // It attaches to EVERY row — including `session-not-found` (批2 测试③:
-    // a missing id still gets a reading, never an absent field).
+    // a missing id still gets a reading, never an absent field). 批3 归位:
+    // the reading is assembled from the reader answer + this row's four-tuple
+    // (§⑦ — 四元组降为 Q1/Q2/Q4 数据源, verdict = 两层二值 AND; row.verdict 不动).
     return Promise.all(rows.map(async (row): Promise<ArchiveVerdict> => ({
       ...row,
-      handoff: await this.readHandoffFor(row.id, mode),
+      handoff: await this.readHandoffFor(row, mode),
     })))
   }
 
   /**
    * One row's handoff reading: resolve the session's workspace root (the
    * reader's cwd = `workspace.path`, the m-note checkout), then run the
-   * reader through the seam — `readHandoff` itself never throws and folds
-   * every broken leg to `UNKNOWN` + one `unreadable` row.
-   * @param id - the row's session id (the gate's spelling).
+   * reader through the seam and merge its answer with the row's four-tuple
+   * by the 归位表 (批3 §⑦) — `readHandoff` itself never throws and folds every
+   * broken leg to a fail-closed raw answer; {@link assembleHandoff} then
+   * renders the merged face (4 + 6×N rows, `question`/`sources`, 两层 AND).
+   * @param row - the seal-check row (its `readings`/`taskRef` anchor the merge).
    * @param mode - the report/block switch the row was asked under.
    * @returns the reading to attach.
    */
-  private async readHandoffFor(id: string, mode: HandoffMode): Promise<HandoffReading> {
+  private async readHandoffFor(row: ArchiveVerdict, mode: HandoffMode): Promise<HandoffReading> {
     let root: string | undefined
     try {
-      const workspaceId = this.verdictSources.workspaceOf(id)
+      const workspaceId = this.verdictSources.workspaceOf(row.id)
       root = workspaceId === undefined || workspaceId === null
         ? undefined
         : this.verdictSources.workspaceRoot(workspaceId)
     } catch {
       root = undefined
     }
-    return readHandoff(id, root, mode, this.handoffReader)
+    const raw = await readHandoff(row.id, root, mode, this.handoffReader)
+    return assembleHandoff(raw, { fourTuple: row.readings, taskRef: row.taskRef })
   }
 
   /** Loopback origin of this host; `undefined` before listen = every loopback source unreadable (fail-closed). */

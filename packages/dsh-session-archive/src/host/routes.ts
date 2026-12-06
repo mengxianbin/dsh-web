@@ -268,7 +268,13 @@ export function makeSealCheckRoute(service: ArchiveService): WebRoute {
           ...(handoffMode !== undefined ? { handoffMode } : {}),
         }
         const results = await service.sealCheck(ids, options)
-        writeJson(res, 200, { results }, { 'cache-control': 'no-store' })
+        // 批3: `taskRef` is the in-house 归位 anchor (the merged readings fold
+        // the four-tuple into that line inside janitor) — NOT a wire field.
+        // The served shape stays 批2-identical + `handoff` (the face contract
+        // the UI parses); strip before serialize so seal-gate's whole-row
+        // contract test keeps passing untouched.
+        const wire = results.map(({ taskRef: _anchor, ...row }) => row)
+        writeJson(res, 200, { results: wire }, { 'cache-control': 'no-store' })
       } catch (error) {
         writeJson(res, 500, { ok: false, error: errorDetail(error) })
       }
