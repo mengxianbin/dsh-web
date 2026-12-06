@@ -50,6 +50,7 @@ import { SETTINGS_READ_TTL_MS, makeTtlReader, planNudgeDelay, planProbeTimer, wa
 import { ReviveV2StateWriter } from './v2-state.ts'
 import { RevivePendingWriter, readPendingEntries } from './pending-state.ts'
 import { createLoopbackChainPorts, runArchiveRelayChain } from './v2-chain.ts'
+import { createLoopbackRedispatchPorts, createRedispatchLeg, type RedispatchLeg, type RedispatchObserved } from './redispatch.ts'
 import { runTranscriptFirstGate } from './v2-transcript.ts'
 import { makeFrozenSetReader } from './fsm-frozen.ts'
 import { makeAskPendingReader } from './ask-pending.ts'
@@ -252,8 +253,17 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
     // One structured JSON line per record, stamped with the active mode so a
     // grep can split shadow evidence from live sends. v2 machine records ride
     // the same line shape (kind `v2-*`).
+    /**
+     * fsm-e14-redispatch-1205 发射腿 — late-bound so every record below can
+     * feed it through this one funnel (stall readings, policy decisions and
+     * nudge outcomes all pass `log`); constructed after the loopback ports.
+     */
+    let redispatch: RedispatchLeg | undefined
     const log = (record: PolicyRecord | V2Record): void => {
       ctx.logger.info(`dsh-session-revive ${JSON.stringify({ mode: resolved.mode, ...record })}`)
+      void redispatch?.observe(record as unknown as RedispatchObserved).catch((error: unknown) => {
+        ctx.logger.warn(`dsh-session-revive redispatch observe failed: ${String(error).slice(0, 200)}`)
+      })
     }
 
     // ── Stall probes (pure-worker-migration-1123 §三 缺项①②, design §7.4) ──
@@ -295,11 +305,27 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
         for (const death of ruledStallDeaths(stallRecords)) {
           const origin = childHeaders.get(death.sessionId)?.origin
           applyV2(machine.onDeath({ sessionId: death.sessionId, at }))
-          applyRecords(
-            policy.onStall({ sessionId: death.sessionId, at, ...(origin === undefined ? {} : { origin }) }),
-          )
+          const policyRecords = policy.onStall({ sessionId: death.sessionId, at, ...(origin === undefined ? {} : { origin }) })
+          applyRecords(policyRecords)
           armWake()
+          // fsm-e14-redispatch-1205 发射腿（施工图 Q1=B）：四闸决定**先**跑完，
+          // 腿只接力 —— skip = 救不活立刻 E13→E14→派新；revive/hold = 零写挂起
+          // 等结果；relay 意图在飞（闸3）= 让路防双派。
+          void redispatch
+            ?.onStallDeath({
+              sessionId: death.sessionId,
+              at,
+              records: policyRecords as unknown as readonly RedispatchObserved[],
+              relaying: machine.isRelaying(death.sessionId),
+            })
+            .catch((error: unknown) => {
+              ctx.logger.warn(`dsh-session-revive redispatch chain failed: ${String(error).slice(0, 200)}`)
+            })
         }
+        // 救援窗口耗尽复查（骑既有 sweep tick，零新增定时器）。
+        void redispatch?.tick(at).catch((error: unknown) => {
+          ctx.logger.warn(`dsh-session-revive redispatch tick failed: ${String(error).slice(0, 200)}`)
+        })
         armStall()
       }, Math.max(0, deadline - Date.now()))
     }
@@ -363,6 +389,15 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
     })
     const v2Writer = new ReviveV2StateWriter()
     const chainPorts = createLoopbackChainPorts({ apiBase: `http://127.0.0.1:${ctx.webServer.port}` })
+    // fsm-e14-redispatch-1205 发射腿挂载：同 loopback base（单写者 = transition
+    // POST），live 才动作（与发 nudge 同门），救援窗口 = turnOpenMs 既有配置。
+    redispatch = createRedispatchLeg(createLoopbackRedispatchPorts(`http://127.0.0.1:${ctx.webServer.port}`), {
+      enabled: resolved.mode === 'live',
+      turnOpenMs: resolved.stall.turnOpenMs,
+      log: (line) => {
+        ctx.logger.info(`dsh-session-revive ${JSON.stringify({ mode: resolved.mode, ...line })}`)
+      },
+    })
     ctx.logger[firstGate.ok ? 'info' : 'warn'](
       `dsh-session-revive-v2 first gate ${firstGate.ok ? 'PASS' : 'FAIL'}: ${firstGate.detail}` +
         (firstGate.ok ? '' : ' - revival attempts stay halted until this proves readable'),
