@@ -76,6 +76,7 @@ import {
   type KillTickResult,
 } from './reclaim-kill.ts'
 import { recordReclaimAudit } from './reclaim-audit.ts'
+import { resolveKillAuditPath } from './kill-audit.ts'
 
 /** 频率有界（板行判据③ + D1 拍频 10s, 回执「10s 拍频 ok」）：周期下限 10s — smaller config values clamp here. */
 export const MIN_WATCH_PERIOD_MS = 10_000
@@ -470,6 +471,9 @@ export class MemFloorWatcher {
         timeAxisMs: this.timeAxisMs,
         enterLineBytes: ENTER_LINE_BYTES,
         state: this.killState,
+        // intent-before-kill 座位（kill-preaudit-1204）：单账本 env 覆盖同款解析，
+        // 写账 fail-open、不入本文件 spawn 面（本文件仍零子进程）。
+        killAuditPath: resolveKillAuditPath(),
       })
       this.killState = kill.state
       return this.emit({ ...base, free, total, floor, readMs, zoneHeldMs, verdict: 'below-enter', frozen })

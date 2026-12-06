@@ -43,6 +43,7 @@ import {
   type KillCandidate,
 } from './freeze-order.ts'
 import { recordReclaimAudit } from './reclaim-audit.ts'
+import { recordKillIntent, recordKillOutcome } from './kill-audit.ts'
 import type { PidSessionTable } from './pid-session-map.ts'
 
 const MB = 1024 * 1024
@@ -205,6 +206,12 @@ export interface KillTickInput {
   readonly isAlive?: (pid: number) => boolean
   /** Kill executor seam (default win32 `taskkill /T /F`). */
   readonly killPid?: (pid: number) => boolean
+  /**
+   * kill-audit.log seat for the intent-before-kill line (kill-preaudit-1204).
+   * The watcher passes `resolveKillAuditPath()` in production; `null`/absent
+   * disables the intent write (tests seat their own file or stay write-free).
+   */
+  readonly killAuditPath?: string | null
 }
 
 /** Outcome of one kill tick — the watcher stores `state` back. */
@@ -282,9 +289,33 @@ export function reclaimKillTick(input: KillTickInput): KillTickResult {
     return { state: input.state, killed: null, escalated: false } // 池空：无尝试、不耗预算
   }
 
+  // intent-before-kill（kill-preaudit-1204）：动手前先落 outcome=pending 意图行
+  // （谁/杀谁/为什么/当时长什么样），杀后由下方既有 recordReclaimAudit 补结果行。
+  // recordKillIntent fail-open：写账失败绝不挡杀（与 reclaim-audit 同裁）。
+  recordKillIntent({
+    path: input.killAuditPath ?? null,
+    actor: 'reclaim-kill',
+    pid: target.pid,
+    cmd: target.cmd,
+    reason: 'mem-reclaim:hard-floor',
+    now: input.now,
+  })
+
   const killPid = input.killPid ?? defaultKillPid
   const ok = killPid(target.pid)
   const streak = input.state.streak + 1
+  // 杀后补 outcome（同 kill-audit 单账本、同 actor+pid+cmd 配对闭合 intent 行）；
+  // 与下方 mem-reclaim 账并行不改其字段语义（两账各司其职）。
+  recordKillOutcome({
+    path: input.killAuditPath ?? null,
+    actor: 'reclaim-kill',
+    pid: target.pid,
+    cmd: target.cmd,
+    reason: 'mem-reclaim:hard-floor',
+    now: input.now,
+    outcome: ok ? 'killed' : 'kill-failed',
+    detail: `ok=${String(ok)} streak=${streak}`,
+  })
   recordReclaimAudit(input.dshHome, {
     ts: new Date(input.now).toISOString(),
     action: 'kill',
