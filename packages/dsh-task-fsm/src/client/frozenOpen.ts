@@ -20,23 +20,34 @@
  * the harness session store, so freeze state reaches the chain through the
  * pending-interaction slot — `ConversationContent` re-renders on every
  * sessionStatus change, which re-runs the selectors. The data path is the
- * existing page cache: the row hover fetches it (B2), the boot wiring
- * catches up on anything already warm, and {@link FsmFrozenWatcher}'s poll
- * (immediate + every 5 s while a conversation is open) drives every later
- * transition — freeze landing while the user watches, wake clearing it,
- * reason/mode changes.
+ * session-list summary projection (freeze-exit-fsm-1203 分期 3 · §6.7.3 ⑩d):
+ * `freezeControl` / `frozen` / `freezeEnabled` ride every catalog row and
+ * push through its subscription — the bridge re-evaluates on every push and
+ * catches up on rows landed before this wiring mounted, so a freeze landing
+ * while the user watches, a wake clearing it and reason/mode changes all
+ * publish with ZERO fetches. The 5 s freshness poll (FsmFrozenWatcher) and
+ * its `conversation.input.overlay` seat retired with the same swap: no
+ * timer, no seat, no per-row read. A deployment without the summary store
+ * keeps the pre-swap page-cache path (resolved view fetches) as the
+ * fail-open fallback.
  *
  * Degradation: no `uiSession` service means no publishing and therefore no
- * takeover — the seats still register, the selector just never matches.
- * Nothing here touches the freeze mechanism itself (D axis / wake triggers
- * shipped with B2) or the four-state checkbox values.
+ * takeover — the composer seat still registers, the selector just never
+ * matches. Nothing here touches the freeze mechanism itself (D axis / wake
+ * triggers shipped with B2) or the four-state checkbox values.
  * @module @linxin666/dsh-task-fsm/client/frozenOpen
  */
 
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import { fsmCachedSessionIds, peekFsmView, subscribeFsmViews, type FsmSessionView } from './api.ts'
 import { FsmFrozenComposer, type FsmFrozenMatch } from './FsmFrozenComposer.tsx'
-import { FsmFrozenWatcher } from './FsmFrozenWatcher.tsx'
+import {
+  frozenOfView,
+  freezeSummarySessionIds,
+  readFreezeSummary,
+  subscribeSummary,
+  type SummaryFrozen,
+} from './freezeSummary.ts'
 import { NS } from './locales.ts'
 
 /** Pending-interaction kind this face publishes (the sidebar row's `visiblePendingKind` whitelist ignores it — zero badge change). */
@@ -50,15 +61,11 @@ export const FROZEN_KIND = 'task-fsm-frozen'
 export const FROZEN_PRIORITY = -20
 /** Cross-domain precedence: beats question plan-review (2), question (1), approval (0). */
 export const FROZEN_PRECEDENCE = 10
-/** Seat occupant id of the freshness watcher. */
-const WATCHER_ID = 'task-fsm-frozen-watcher'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
     /** Selector-routed composer takeover: the frozen readonly card. */
     'conversation.composer': { kind: 'chain'; scope: 'session'; owner: FrozenComposerOwner }
-    /** Floating overlay inside the resident input card: the invisible freshness watcher. */
-    'conversation.input.overlay': { kind: 'list'; scope: 'session' }
   }
 }
 
@@ -103,9 +110,18 @@ export function selectFrozenReadonly(owner: FrozenComposerOwner): FsmFrozenMatch
   }
 }
 
-function frozenModeOf(view: FsmSessionView | null): 'frozen' | 'locked' | undefined {
-  const mode = view?.session?.mode
-  return mode === 'frozen' || mode === 'locked' ? mode : undefined
+/**
+ * One session's frozen state: the summary row answers when the catalog
+ * carries it (B2 换源 — a push, no fetch), the last resolved view otherwise
+ * (fail-open: the pre-swap page-cache path).
+ * @param sessionId - the bound session id.
+ * @param view - the view the triggering read resolved (or the cache's).
+ * @returns the frozen state, or undefined when neither source answers one.
+ */
+function frozenStateOf(sessionId: string, view: FsmSessionView | null): SummaryFrozen | undefined {
+  const summary = readFreezeSummary(sessionId)
+  if (summary !== undefined) return summary.frozen ?? undefined
+  return frozenOfView(view)
 }
 
 interface PublishedFreeze {
@@ -123,9 +139,11 @@ let frozenPublishSeq = 0
 
 /**
  * The react-bridge: keep one published interaction per frozen session in
- * step with resolved view fetches (publish on freeze, release on wake, and
- * re-key on a frozen↔locked mode change; a reason refresh rides the view
- * itself, which the panel reads live — no republish flicker).
+ * step with the summary pushes (publish on freeze, release on wake, and
+ * re-key on a frozen↔locked mode change; a reason refresh rides the read
+ * itself, which the panel reads live — no republish flicker). Summary rows
+ * answer first; resolved view fetches keep the fail-open fallback for a
+ * deployment without the summary store.
  * @param ctx - client root context (owns the effect lifetime).
  * @param uiSession - the pending-interaction service face.
  */
@@ -134,37 +152,45 @@ function startPublishing(ctx: ClientContext, uiSession: UiSessionFace): void {
   // slot once; every publish/release below rides the returned publisher).
   const publish = uiSession.registerPendingInteraction<FrozenReadonlyInteraction>(() => FROZEN_PRECEDENCE)
   const published = new Map<string, PublishedFreeze>()
-  const applyView = (sessionId: string, view: FsmSessionView | null): void => {
-    const mode = frozenModeOf(view)
+  const applyState = (sessionId: string, view: FsmSessionView | null): void => {
+    const frozen = frozenStateOf(sessionId, view)
     const existing = published.get(sessionId)
-    if (mode === undefined) {
+    if (frozen === undefined) {
       existing?.dispose()
       published.delete(sessionId)
       return
     }
-    const reason = typeof view?.session?.reason === 'string' ? view.session.reason : ''
-    if (existing !== undefined && existing.mode === mode) return // same state: reason rides the view
+    if (existing !== undefined && existing.mode === frozen.mode) return // same state: reason rides the read
     existing?.dispose()
     const dispose = publish(
       {
         key: `frozen:${sessionId}#${frozenPublishSeq++}`,
         kind: FROZEN_KIND,
         sessionId,
-        mode,
-        reason,
+        mode: frozen.mode,
+        reason: frozen.reason,
       },
       async () => undefined,
     )
-    published.set(sessionId, { dispose, mode })
+    published.set(sessionId, { dispose, mode: frozen.mode })
   }
-  const unsubscribe = subscribeFsmViews(applyView)
-  // Catch-up: views resolved before this wiring mounted (test seams, reloads).
-  for (const sessionId of fsmCachedSessionIds()) {
-    const view = peekFsmView(sessionId)
-    if (view !== undefined) applyView(sessionId, view)
+  const unsubscribeView = subscribeFsmViews(applyState)
+  // Summary push: every catalog row re-evaluates, plus whatever is still
+  // published (its row vanishing must reach the release leg, not strand
+  // the takeover).
+  const unsubscribeSummary = subscribeSummary(() => {
+    const ids = new Set(freezeSummarySessionIds())
+    for (const sessionId of published.keys()) ids.add(sessionId)
+    for (const sessionId of ids) applyState(sessionId, peekFsmView(sessionId) ?? null)
+  })
+  // Catch-up: rows and views resolved before this wiring mounted (test seams, reloads).
+  const warm = new Set([...freezeSummarySessionIds(), ...fsmCachedSessionIds()])
+  for (const sessionId of warm) {
+    applyState(sessionId, peekFsmView(sessionId) ?? null)
   }
   ctx.effect(() => () => {
-    unsubscribe()
+    unsubscribeView()
+    unsubscribeSummary()
     for (const entry of published.values()) entry.dispose()
     published.clear()
   }, 'dsh-task-fsm: frozen-open publish')
@@ -182,9 +208,10 @@ function serviceOf(ctx: ClientContext): UiSessionFace | undefined {
 }
 
 /**
- * Register the two seats and the pending-interaction publish bridge.
- * Quiet degradation throughout (this package's seat style): a missing seat
- * or a missing service skips that leg instead of failing the plugin.
+ * Register the composer takeover seat and the pending-interaction publish
+ * bridge. Quiet degradation throughout (this package's seat style): a
+ * missing seat or a missing service skips that leg instead of failing the
+ * plugin.
  * @param ctx - client root context.
  */
 export function wireFrozenOpen(ctx: ClientContext): void {
@@ -204,23 +231,10 @@ export function wireFrozenOpen(ctx: ClientContext): void {
       return () => {}
     }
   })
-  // The invisible freshness watcher inside the resident input card.
-  ctx.slots.inject('conversation.input.overlay', () => {
-    try {
-      const unregister = ctx.slots.register({
-        name: 'conversation.input.overlay',
-        id: WATCHER_ID,
-        order: 20,
-        locale: NS,
-        inject: (sessionId: string) => ({ sessionId }),
-      }, FsmFrozenWatcher)
-      return () => {
-        unregister()
-      }
-    } catch {
-      return () => {}
-    }
-  })
+  // The invisible freshness watcher's `conversation.input.overlay` seat is
+  // retired with it (freeze-exit-fsm-1203 分期 3 · §6.7.3 ⑩d): the summary
+  // push above carries every later transition, so no timer and no seat
+  // remain.
   const start = (): void => {
     const service = serviceOf(ctx)
     if (service !== undefined) startPublishing(ctx, service)

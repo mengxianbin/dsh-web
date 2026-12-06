@@ -183,16 +183,19 @@
   align-items: center;
 }
 
-/* The ONE narrow icon-slot box (☀️/⚙️/🔒 glyph; 整钮 = 下拉热区):
- * 2026-12-03 第二轮返工「更窄 + 去掉倒三角」— padding收至 3px、min-width 随
- * caret 退役一并摘掉, 盒宽只由字形决定. */
+/* The ONE narrow icon-slot box (整钮 = 下拉热区):
+ * 2026-12-03 第二轮返工「更窄 + 去掉倒三角」— padding 收至 0、min-width 随
+ * caret 退役一并摘掉; 2026-12-04 方案C 定宽图标槽: 盒宽固定 24px (border-box,
+ * 与字形步进解耦 — 旧盒宽随字形在 18.1/24.5px 间跳), 字形居中. */
 .triBtn {
   position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  box-sizing: border-box;
+  width: 24px;
   height: 20px;
-  padding: 0 3px;
+  padding: 0;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.5));
   border-radius: 6px;
   background: var(--dsw-alias-bg-base, rgba(128, 128, 128, 0.06));
@@ -218,15 +221,15 @@
   cursor: default;
 }
 
+/* 方案C 三态同色同滤 (2026-12-04 拍板 C + V6, 承接 tri-sun-dim-1203 的 A 亮度;
+ * 回执 sun-dim-confirm「A 的亮度 + C 的 新太阳图标」): 人解/托管文字形与人冻
+ * SVG 锁统一 #b8913f + 同一 filter — 亮度不再因态而异. 字形在定宽槽内居中. */
 .triStateIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: 12px;
   line-height: 1;
-}
-
-/* ☀ 人解字形调暗 (tri-sun-dim-1203, 2026-12-04 确认门回执 sun-dim-confirm:
- * 「A 的亮度 + C 的 新太阳图标」= 案A filter 整条 + 案C 自着色) —
- * 只暗 human-thaw 一态, ⚙️🔒 与布局零碰; 字面去 VS16 见 iconOf(). */
-[data-fsm-tri='human-thaw'] .triStateIcon {
   color: #b8913f;
   filter: saturate(.5) brightness(.66);
 }
@@ -276,12 +279,16 @@
   background: color-mix(in srgb, var(--dsw-alias-label-primary, #e6e6e6) 8%, transparent);
 }
 
+/* 菜单字形槽 (与行尾同源 iconOf: 文字形 + SVG 锁) — inline-flex 居中让
+ * 文字形与 12px SVG 在 16px 槽内同轴, 亮度随 .triItem 文字色 (菜单三态同色). */
 .triIcon {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 16px;
   font-size: 13px;
   line-height: 1;
-  text-align: center;
 }
 
 .triTx {

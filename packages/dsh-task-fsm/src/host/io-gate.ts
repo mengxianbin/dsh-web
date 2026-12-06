@@ -117,6 +117,7 @@ async function readWaiters(env: NodeJS.ProcessEnv): Promise<IoGateWaiter[]> {
     for (const name of names) {
       if (!name.endsWith('.json')) continue
       try {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- sequential queue scan is this file's own IO-budget pacing; parallel reads would defeat it.
         const parsed = JSON.parse(await readFile(join(dir, name), 'utf8')) as Record<string, unknown>
         const pid = typeof parsed.pid === 'number' ? parsed.pid : undefined
         const seq = typeof parsed.seq === 'number' ? parsed.seq : undefined

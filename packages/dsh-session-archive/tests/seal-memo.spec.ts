@@ -16,6 +16,18 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { analyzeSeal, clearSealMemo, sealMemoStats } from '../src/host/seal.ts'
 import { assistantMsg, createFakeHost, userMsg, writeTranscript, type FakeHost } from './fixtures.ts'
 
+/**
+ * `analyzeSeal` minus the archive-seal-criteria-1205 `criteria` field: these
+ * legacy whole-object `toEqual` assertions keep their exact pre-criteria
+ * shape (verdict / detail / lastLine / followUpCount semantics unchanged by
+ * the new field), while the 判据 table itself is asserted in seal-criteria.spec.
+ */
+function legacySeal(...args: Parameters<typeof analyzeSeal>): ReturnType<typeof analyzeSeal> {
+  const { criteria, ...rest } = analyzeSeal(...args)
+  void criteria
+  return rest
+}
+
 const CLEAN_REPLY = '这是最后一条普通回复，不含任何保存信号。'
 const PENDING_REPLY = '还有两步没收口。\n\nSAVE_STATUS=PENDING(2)'
 
@@ -33,12 +45,12 @@ describe('seal result memo (seal-analyzeseal-cache-1110)', () => {
     const host = createFakeHost()
     writeTranscript(host, 'session-a', [userMsg('hi'), assistantMsg(CLEAN_REPLY)])
     const dir = dirOf(host, 'session-a')
-    const first = analyzeSeal('session-a', dir)
+    const first = legacySeal('session-a', dir)
     expect(first).toEqual({ id: 'session-a', verdict: 'NEUTRAL', detail: 'no-save-trace', lastLine: expect.any(String) })
     expect(sealMemoStats()).toEqual({ hits: 0, misses: 1, size: 1 })
 
     // When the same unchanged transcript is analysed again
-    const second = analyzeSeal('session-a', dir)
+    const second = legacySeal('session-a', dir)
 
     // Then the verdict comes from the memo (one derivation, one hit)
     expect(second).toEqual(first)
@@ -50,7 +62,7 @@ describe('seal result memo (seal-analyzeseal-cache-1110)', () => {
     const host = createFakeHost()
     const file = writeTranscript(host, 'session-a', [userMsg('hi'), assistantMsg(CLEAN_REPLY)])
     const dir = dirOf(host, 'session-a')
-    expect(analyzeSeal('session-a', dir).verdict).toBe('NEUTRAL')
+    expect(legacySeal('session-a', dir).verdict).toBe('NEUTRAL')
     expect(sealMemoStats()).toEqual({ hits: 0, misses: 1, size: 1 })
 
     // When the transcript gains a new frame whose last assistant message ends
@@ -60,7 +72,7 @@ describe('seal result memo (seal-analyzeseal-cache-1110)', () => {
 
     // Then the memo key (mtime + size) no longer matches and the verdict
     // recomputes to the appended truth — never the stale green reading.
-    expect(analyzeSeal('session-a', dir)).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'sentinel-pending', lastLine: expect.any(String) })
+    expect(legacySeal('session-a', dir)).toEqual({ id: 'session-a', verdict: 'UNSEALED', detail: 'sentinel-pending', lastLine: expect.any(String) })
     expect(sealMemoStats()).toEqual({ hits: 0, misses: 2, size: 1 })
   })
 
@@ -69,10 +81,10 @@ describe('seal result memo (seal-analyzeseal-cache-1110)', () => {
     const host = createFakeHost()
     writeTranscript(host, 'session-a', [userMsg('hi'), assistantMsg(CLEAN_REPLY)])
     const dir = dirOf(host, 'session-a')
-    const first = analyzeSeal('session-a', dir)
+    const first = legacySeal('session-a', dir)
 
     // When the same file is asked for under another id spelling
-    const second = analyzeSeal('session-b', dir)
+    const second = legacySeal('session-b', dir)
 
     // Then the memo hit carries the requested id and the same judgement
     expect(second).toEqual({ id: 'session-b', verdict: first.verdict, detail: first.detail, lastLine: first.lastLine })
@@ -84,13 +96,13 @@ describe('seal result memo (seal-analyzeseal-cache-1110)', () => {
     const host = createFakeHost()
     writeTranscript(host, 'session-a', [userMsg('hi'), assistantMsg(CLEAN_REPLY)])
     const dir = dirOf(host, 'session-a')
-    analyzeSeal('session-a', dir)
+    legacySeal('session-a', dir)
 
     // When the same transcript is read 30 more times
     const durations: number[] = []
     for (let i = 0; i < 30; i++) {
       const at = performance.now()
-      analyzeSeal('session-a', dir)
+      legacySeal('session-a', dir)
       durations.push(performance.now() - at)
     }
 
@@ -99,5 +111,24 @@ describe('seal result memo (seal-analyzeseal-cache-1110)', () => {
     const p95 = durations[Math.ceil(0.95 * durations.length) - 1]
     expect(p95).toBeLessThanOrEqual(200)
     expect(sealMemoStats().hits).toBe(30)
+  })
+
+  it('operator 的判据表跟着 memo 热路一起出（archive-seal-criteria-1205，memo 键不变）', () => {
+    // Given a cold derive that built its five-row 判据表 from the transcript
+    const host = createFakeHost()
+    writeTranscript(host, 'session-a', [userMsg('hi'), assistantMsg(CLEAN_REPLY)])
+    const dir = dirOf(host, 'session-a')
+    const first = analyzeSeal('session-a', dir)
+    expect(first.criteria).toHaveLength(5)
+
+    // When the same unchanged transcript is served warm from the memo
+    const second = analyzeSeal('session-a', dir)
+
+    // Then the hot path carries the identical table (memo key = transcript
+    // stamp, unchanged; criteria rides the memoized result as one package)
+    expect(sealMemoStats()).toEqual({ hits: 1, misses: 1, size: 1 })
+    expect(second.criteria).toEqual(first.criteria)
+    expect(second.criteria?.map(criterion => criterion.id)).toEqual(['readable', 'sentinel', 'endorsement', 'stale', 'era'])
+    expect(second.criteria?.every(criterion => criterion.state !== 'fail')).toBe(true)
   })
 })

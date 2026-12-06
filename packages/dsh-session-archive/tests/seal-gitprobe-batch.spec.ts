@@ -19,6 +19,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { analyzeSeal, clearSealMemo } from '../src/host/seal.ts'
 import { assistantMsg, createFakeHost, userMsg, writeTranscript, type FakeHost } from './fixtures.ts'
 
+/**
+ * `analyzeSeal` minus the archive-seal-criteria-1205 `criteria` field: these
+ * legacy whole-object `toEqual` assertions keep their exact pre-criteria
+ * shape (verdict / detail / lastLine / followUpCount semantics unchanged by
+ * the new field), while the 判据 table itself is asserted in seal-criteria.spec.
+ */
+function legacySeal(...args: Parameters<typeof analyzeSeal>): ReturnType<typeof analyzeSeal> {
+  const { criteria, ...rest } = analyzeSeal(...args)
+  void criteria
+  return rest
+}
+
 /** git spawn 计数（只数 execFileSync('git', …)；夹具建仓的 git 也在内 → 断言前清零）。 */
 const gitSpawns = vi.hoisted(() => ({ n: 0 }))
 
@@ -93,7 +105,7 @@ describe('批量化快路 — 探针次数断言（archive-seal-gitprobe-1117 �
       assistantMsg(declaredDone(repo.hashes)),
     ])
     gitSpawns.n = 0
-    const result = analyzeSeal('session-batch', dirOf(host, 'session-batch'))
+    const result = legacySeal('session-batch', dirOf(host, 'session-batch'))
     // Then the verdict stays green …
     expect(result.verdict).toBe('DONE')
     // … and the whole judgment cost exactly the two batched probes
@@ -112,7 +124,7 @@ describe('批量化快路 — 探针次数断言（archive-seal-gitprobe-1117 �
     ])
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     gitSpawns.n = 0
-    const result = analyzeSeal('session-fallback', dirOf(host, 'session-fallback'))
+    const result = legacySeal('session-fallback', dirOf(host, 'session-fallback'))
     const lines = warn.mock.calls.map((call) => String(call[0] ?? ''))
     warn.mockRestore()
     // Then the endorsement fails closed to the scanner's red …
@@ -149,7 +161,7 @@ describe.runIf(existsSync(join(MNOTE, '.git')))('沙箱 seal-check 尖峰（m-no
     for (let round = 0; round < 21; round++) {
       clearSealMemo() // 每轮清 memo → 强制全探针（冷判口径，等价重启后首判）
       const started = performance.now()
-      const result = analyzeSeal('session-spike', dir)
+      const result = legacySeal('session-spike', dir)
       samples.push(performance.now() - started)
       expect(result.verdict).toBe('DONE')
     }

@@ -9,14 +9,20 @@
  * keeps only the info + pointer lines. It carries the freeze notice + state
  * snapshot + wake triggers, and the publish bridge drives it through the
  * pending-interaction channel ahead of the ask card.
- * The non-frozen half of the acceptance is selector null + watcher silence:
- * a plain session elects nothing and renders exactly as before.
+ * The non-frozen half of the acceptance is selector null + retirement
+ * silence: a plain session elects nothing and renders exactly as before.
+ *
+ * freeze-exit-fsm-1203 分期 3 (§6.7.3 ⑩d): the publish bridge reads the
+ * session-list summary rows (a push, no fetch) and the 5 s FsmFrozenWatcher
+ * poll + its overlay seat are RETIRED — this file's retirement block pins
+ * both halves (module gone, apply starts zero timers, no overlay seat).
  */
+import { existsSync, readdirSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { act, cleanup, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apply } from '../src/client/index.ts'
 import { FsmFrozenComposer, type FsmFrozenMatch } from '../src/client/FsmFrozenComposer.tsx'
-import { FROZEN_POLL_MS, FsmFrozenWatcher } from '../src/client/FsmFrozenWatcher.tsx'
 import {
   FROZEN_KIND,
   FROZEN_PRECEDENCE,
@@ -25,6 +31,8 @@ import {
   type FrozenReadonlyInteraction,
 } from '../src/client/frozenOpen.ts'
 import { lookupFsmView, refreshFsmView, resetFsmLookup } from '../src/client/api.ts'
+import { resetSummaryStore } from '../src/client/freezeSummary.ts'
+import { installSummary } from './summary-fixture.ts'
 
 const fetchMock = vi.fn()
 
@@ -136,6 +144,8 @@ beforeEach(() => {
   fetchMock.mockReset()
   vi.stubGlobal('fetch', fetchMock)
   resetFsmLookup()
+  // Unbound summary = the view-fallback path (and no leaked face between cases).
+  resetSummaryStore()
 })
 
 afterEach(() => {
@@ -146,17 +156,17 @@ afterEach(() => {
 })
 
 describe('seat registration (apply)', () => {
-  it('seats the composer takeover at -20 and the watcher under its occupant id', () => {
+  it('seats the composer takeover at -20 and NO overlay watcher (watcher 退役, §6.7.3 ⑩d)', () => {
     const registrations = applyWith()
     const composer = registrations.find((r) => r.name === 'conversation.composer')
     expect(composer).toBeDefined()
     expect(composer?.priority).toBe(FROZEN_PRIORITY)
     expect(composer?.priority).toBe(-20) // precedes subagent -10 / question 0 / approval 1
     expect(typeof composer?.select).toBe('function')
-    const watcher = registrations.find((r) => r.id === 'task-fsm-frozen-watcher')
-    expect(watcher?.name).toBe('conversation.input.overlay')
-    expect(typeof watcher?.inject).toBe('function')
-    expect(watcher?.inject?.('session-9')).toEqual({ sessionId: 'session-9' })
+    // The freshness watcher's seat is gone: no overlay registration, no
+    // WATCHER_ID occupant — the summary push carries every later transition.
+    expect(registrations.some((r) => r.name === 'conversation.input.overlay')).toBe(false)
+    expect(registrations.some((r) => r.id === 'task-fsm-frozen-watcher')).toBe(false)
   })
 
   it('registers without the uiSession service (quiet degradation, no throw)', () => {
@@ -247,6 +257,81 @@ describe('publish bridge (react path: view fetch → pending interaction)', () =
   })
 })
 
+// freeze-exit-fsm-1203 分期 3 · §6.7.3 ⑩d: the bridge's primary source is
+// the session-list summary row — a catalog push, ZERO fetches — with the
+// view path above kept as the fail-open fallback for a deployment without
+// the summary store.
+describe('publish bridge (summary push: session-list projection → pending interaction)', () => {
+  const FROZEN_ROW = { freezeControl: 'human-freeze', frozen: { mode: 'frozen', reason: '等前置：#hibernate-wake-1122 未终态' }, freezeEnabled: true }
+
+  it('publishes from a summary row without any fetch, releases when the row clears, re-keys a re-freeze', () => {
+    const ui = makeUiSession()
+    applyWith(ui)
+    expect(ui.state.publishCount).toBe(0)
+    const store = installSummary()
+
+    // A push lands the frozen row: publish WITHOUT a single request.
+    store.set('session-1', FROZEN_ROW)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(ui.state.publishCount).toBe(1)
+    const first = [...ui.state.live.values()][0]
+    expect(first?.kind).toBe(FROZEN_KIND)
+    expect(first?.sessionId).toBe('session-1')
+    expect(first?.mode).toBe('frozen')
+    expect(first?.reason).toBe('等前置：#hibernate-wake-1122 未终态')
+    expect(ui.state.precedence?.(first as FrozenReadonlyInteraction)).toBe(FROZEN_PRECEDENCE)
+
+    // A `frozen: null` push (thawed session-side) releases the takeover.
+    store.set('session-1', { ...FROZEN_ROW, frozen: null })
+    expect(ui.state.live.size).toBe(0)
+    expect(ui.state.released).toHaveLength(1)
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    // Re-freeze publishes under a NEW key (the pending-slot replacement contract).
+    store.set('session-1', FROZEN_ROW)
+    expect(ui.state.publishCount).toBe(2)
+    const second = [...ui.state.live.values()][0]
+    expect(second?.key).not.toBe(first?.key)
+  })
+
+  it('re-keys a frozen↔locked mode change and ignores a same-mode reason refresh', () => {
+    const ui = makeUiSession()
+    applyWith(ui)
+    const store = installSummary({ 'session-1': FROZEN_ROW })
+    expect(ui.state.publishCount).toBe(1)
+
+    store.set('session-1', { ...FROZEN_ROW, frozen: { mode: 'locked', reason: '长等待锁定' } })
+    expect(ui.state.publishCount).toBe(2)
+    expect([...ui.state.live.values()][0]?.mode).toBe('locked')
+
+    // Same mode, new reason: the reason rides the read (the panel reads it
+    // live) — no republish flicker, no new key.
+    store.set('session-1', { ...FROZEN_ROW, frozen: { mode: 'locked', reason: '长等待锁定 · 更新' } })
+    expect(ui.state.publishCount).toBe(2)
+    expect(ui.state.live.size).toBe(1)
+  })
+
+  it('catches up on summary rows that landed before wiring (warm store, zero fetch)', () => {
+    installSummary({ 'session-1': FROZEN_ROW }) // rows exist before apply runs
+    const ui = makeUiSession()
+    applyWith(ui)
+    expect(ui.state.publishCount).toBe(1)
+    expect([...ui.state.live.values()][0]?.mode).toBe('frozen')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('drops a vanished row through the release leg (no stranded takeover)', () => {
+    const ui = makeUiSession()
+    applyWith(ui)
+    const store = installSummary({ 'session-1': FROZEN_ROW })
+    expect(ui.state.live.size).toBe(1)
+
+    store.drop('session-1')
+    expect(ui.state.live.size).toBe(0)
+    expect(ui.state.released).toHaveLength(1)
+  })
+})
+
 describe('FsmFrozenComposer (打不进字: the readonly snapshot card)', () => {
   it('renders the freeze notice, reason, state snapshot and wake triggers', async () => {
     await warmView('frozen')
@@ -326,102 +411,73 @@ describe('freeze master switch on the card (分期3: 总闸)', () => {
     expect(screen.getByText('唤醒：前置终态到达 / 配额空（两触发自动解冻）')).toBeDefined()
     expect(screen.getByText(/三态下拉/)).toBeDefined()
   })
+
+  // freeze-exit-fsm-1203 分期 3 · §6.7.3 ⑩c: the same two answers read off
+  // the summary row instead — 语义不变, 数据源换 (the view keeps the fallback).
+  it('关态/原因 ride the summary row too (总闸换源: summary freezeEnabled + frozen reason)', async () => {
+    const base = sessionView('frozen')
+    // The view says the switch is OPEN and carries its own mirror reason —
+    // the summary row answers differently and must win.
+    fetchMock.mockResolvedValue(jsonOk({ ...base, view: { ...base.view, freezeEnabled: true } }))
+    await lookupFsmView('session-1')
+    installSummary({
+      'session-1': { freezeControl: 'human-freeze', frozen: { mode: 'frozen', reason: '内存让路：FreeMB 500 < 进场线 800M' }, freezeEnabled: false },
+    })
+    render(<FsmFrozenComposer matched={match} />)
+    // 关态 from the summary: 0 指引 on the card, even though the view said open.
+    expect(screen.queryByText('唤醒：前置终态到达 / 配额空（两触发自动解冻）')).toBeNull()
+    expect(screen.queryByText(/三态下拉/)).toBeNull()
+    // The reason line reads the summary row's frozen reason, not the view mirror.
+    expect(screen.getByText(/内存让路：FreeMB 500 < 进场线 800M/)).toBeDefined()
+    // The readonly card itself is not gated — the snapshot still renders.
+    expect(screen.getByRole('status').textContent).toContain('会话已冻结')
+  })
 })
 
-describe('FsmFrozenWatcher (invisible freshness poll)', () => {
-  it('renders nothing and fetches immediately, then on every tick', async () => {
-    vi.useFakeTimers()
-    fetchMock.mockResolvedValue(jsonOk(sessionView('frozen')))
-    const { container } = render(<FsmFrozenWatcher sessionId="session-1" />)
-    expect(container.innerHTML).toBe('')
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(FROZEN_POLL_MS)
-    })
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    await act(async () => {
-      vi.advanceTimersByTime(FROZEN_POLL_MS)
-    })
-    expect(fetchMock).toHaveBeenCalledTimes(3)
+// freeze-exit-fsm-1203 分期 3 · §6.7.3 ⑩d: the 5 s FsmFrozenWatcher poll and
+// its `conversation.input.overlay` seat retire with the summary swap — the
+// catalog push carries every later transition. This block pins the whole
+// retirement: module gone, apply starts zero timers, no overlay occupant.
+describe('FsmFrozenWatcher 退役 (5s 轮询同批退役)', () => {
+  it('the watcher module is gone from the package source (file deleted)', () => {
+    // jsdom's import.meta.url is not a file:// URL, so the path resolves off
+    // the package cwd (pnpm runs the script inside the package); the dir
+    // sanity check keeps a wrong cwd from passing vacuously.
+    const clientDir = resolve(process.cwd(), 'src/client')
+    expect(existsSync(clientDir)).toBe(true)
+    expect(readdirSync(clientDir).some((name) => name.startsWith('FsmFrozenWatcher'))).toBe(false)
   })
 
-  it('stays silent without a bound session (no fetch, no timer)', () => {
+  it('apply() starts no timer and registers no overlay seat (zero-poll)', () => {
     vi.useFakeTimers()
-    render(<FsmFrozenWatcher />)
-    expect(fetchMock).not.toHaveBeenCalled()
+    const registrations = applyWith()
     expect(vi.getTimerCount()).toBe(0)
+    expect(registrations.some((r) => r.name === 'conversation.input.overlay')).toBe(false)
+    // The composer takeover still registers — only the freshness leg left.
+    expect(registrations.some((r) => r.name === 'conversation.composer')).toBe(true)
+    // Advancing past three former cadence windows costs zero requests.
+    return act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    })
   })
 
-  it('clears its interval on unmount', async () => {
+  it('a frozen summary row publishes through the bridge with zero fetches (poll replaced by push)', () => {
     vi.useFakeTimers()
-    fetchMock.mockResolvedValue(jsonOk(sessionView('frozen')))
-    const { unmount } = render(<FsmFrozenWatcher sessionId="session-1" />)
-    unmount()
-    expect(vi.getTimerCount()).toBe(0)
-    await act(async () => {
-      vi.advanceTimersByTime(FROZEN_POLL_MS * 3)
+    const ui = makeUiSession()
+    applyWith(ui)
+    const store = installSummary({
+      'session-1': { freezeControl: 'human-freeze', frozen: { mode: 'frozen', reason: '内存让路' }, freezeEnabled: true },
     })
-    expect(fetchMock).toHaveBeenCalledTimes(1) // only the mount tick ran
-  })
-
-  // fsm-poll-404-1124 reversal fixture: the two-state pair. Exactly 404 stops
-  // this watcher's polling (the endless 404 row growth in the access log was
-  // pure waste for sessions with no FSM record); 5xx keeps the cadence
-  // (fail-open — a transient failure must never silence a live session).
-  it('operator sees polling stop on 404 (no FSM record): one fetch, interval cleared, zero growth', async () => {
-    vi.useFakeTimers()
-    fetchMock.mockResolvedValue({ ok: false, status: 404, json: async () => ({ ok: false, found: false }) } as Response)
-    // Given a session that never entered the FSM store (the host answers 404)
-    render(<FsmFrozenWatcher sessionId="session-1" />)
-    expect(fetchMock).toHaveBeenCalledTimes(1) // the mount tick
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0) // flush the verdict microtask
+    expect(ui.state.live.size).toBe(1)
+    // Two former cadence windows: no interval exists to fire, no request lands.
+    return act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+      store.set('session-1', { freezeControl: 'auto', frozen: null, freezeEnabled: true })
+      expect(ui.state.live.size).toBe(0) // the push alone released it
     })
-    // Then the interval is stopped, silently (no log, no state)
-    expect(vi.getTimerCount()).toBe(0)
-    // When three more cadence windows elapse without a remount
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(FROZEN_POLL_MS * 3)
-    })
-    // Then no request fires: the 404 rows stop growing (access-log equivalence)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-  })
-
-  it('operator sees polling continue on 5xx (fail-open: a transient error never silences the watcher)', async () => {
-    vi.useFakeTimers()
-    fetchMock.mockResolvedValue({ ok: false, status: 503, json: async () => ({ ok: false, error: 'unavailable' }) } as Response)
-    // Given a session whose FSM route answers 503 (transient server trouble)
-    render(<FsmFrozenWatcher sessionId="session-1" />)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    // When two cadence windows elapse, each tick fetches again
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(FROZEN_POLL_MS)
-    })
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(FROZEN_POLL_MS)
-    })
-    // Then polling continues and the interval stays armed
-    expect(fetchMock).toHaveBeenCalledTimes(3)
-    expect(vi.getTimerCount()).toBe(1) // the cadence stays armed
-  })
-
-  it('operator sees polling continue after a network failure (a timeout resolves through the same fail-open path)', async () => {
-    vi.useFakeTimers()
-    fetchMock.mockRejectedValueOnce(new Error('network down')).mockResolvedValue(jsonOk(sessionView('frozen')))
-    // Given a first poll that fails with a network error (a timeout resolves the same way)
-    render(<FsmFrozenWatcher sessionId="session-1" />)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    // When the next cadence window elapses, the watcher polls again
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(FROZEN_POLL_MS)
-    })
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(FROZEN_POLL_MS)
-    })
-    // Then the fail-open path keeps the cadence armed
-    expect(fetchMock).toHaveBeenCalledTimes(3)
-    expect(vi.getTimerCount()).toBe(1)
   })
 })

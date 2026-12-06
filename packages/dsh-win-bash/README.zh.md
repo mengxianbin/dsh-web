@@ -3,7 +3,7 @@
 [English](README.md) | 中文
 
 为 Windows x64 的 DSH 会话提供「钉死版本 + 摘要的私有 bash」。插件随包携带自己的
-Git for Windows MinGit 载荷，在 `win_bash` 工具背后为每个会话维持一个持久 bash 进程，
+Git for Windows MinGit 载荷，在 `bash` 工具背后为每个会话维持一个持久 bash 进程，
 且绝不回退到 `PATH` 上找到的 bash。
 
 ## 为什么需要它
@@ -18,8 +18,10 @@ shell 必须持久，因为 shell 是有状态的：一条命令 `cd` 过、expo
 
 ## 是什么
 
-- 只注册一个模型可见工具 `win_bash`。名字刻意不叫 `bash`：宿主本来就挂了自家的
-  bash 系工具，同名要么覆盖别人、要么被别人覆盖，两种都是静默的。
+- 只注册一个模型可见工具 `bash`。名字对齐模型的先验：旧注册名 `win_bash` 下，
+  模型先验发的 `bash` 一律撞 UNKNOWN_TOOL（正名前 72h 实测 117 例），2026-12-05
+  正名（toolname-normalize-1205）改为 `bash`；本部署在该名字下不挂宿主自带工具
+  （win32 上原生 tool-bash 路径已判死停用）。
 - 每个会话维持一个持久 `bash -s` 进程。当前目录、导出的变量、函数、别名和 shell
   历史在该会话的多次调用之间保留，且不与其它会话共享。
 - 每次调用都是前台命令：stdout 与 stderr 分离、各有字节上限、返回命令真实的退出码。
@@ -32,7 +34,7 @@ shell 必须持久，因为 shell 是有状态的：一条命令 `cd` 过、expo
   于是长构建或 watch 既不占住这次调用，也不会随会话 shell 一起死。见
   [后台命令](#后台命令)。
 - 工具注册之前先按 SHA256 清单校验随包载荷；摘要不匹配即拒绝挂载。
-- `win_bash` 注册期间，把宿主自带的 `pwsh` 工具从会话的模型可见面上替换掉，
+- `bash` 注册期间，把宿主自带的 `pwsh` 工具从会话的模型可见面上替换掉，
   使命令工作落到 bash，而不是落到模型本来就更熟的那个 shell。见
   [该用哪个 shell](#该用哪个-shell)。
 
@@ -43,26 +45,26 @@ schema 渲染本行的配置表单。
 
 本包安装的是一个优先阶梯，而且是一条 Windows 阶梯：
 
-1. **`win_bash`** 承担命令工作。它是钉死版本的 MSYS2 bash，状态跨调用保留，
+1. **`bash`** 承担命令工作。它是钉死版本的 MSYS2 bash，状态跨调用保留，
    模型写什么方言，跑的就是什么方言。
 2. **`pwsh`** 承担只有 PowerShell 才做的 Windows 原生工作——cmdlet、注册表、
    Windows 服务——并作为命令不是 bash 时的退路。它由宿主解析：装了 PowerShell 7
    的机器就是 `pwsh`，没装的则是平台自带的 Windows PowerShell。本包不携带任何
    PowerShell 载荷。
 
-`win_bash` 注册期间，本插件把 `pwsh` 从会话的工具面上撤下——这正是第一级能站住
+`bash` 注册期间，本插件把 `pwsh` 从会话的工具面上撤下——这正是第一级能站住
 的原因：同时看得见两个 shell 的模型会选自己本来就熟的那个，而工具 schema 里没有
-任何东西能推翻这个习惯。效果就是「会话里只列出一个 shell」，因此 `win_bash` 描述里
+任何东西能推翻这个习惯。效果就是「会话里只列出一个 shell」，因此 `bash` 描述里
 的记法是「隐藏它而不是禁止它」。
 
 - **只管可见性。** 模型刻意发起的 `pwsh` 调用照常执行：这里没有执行层守卫，也没有
   pre-execute 拒绝——直接把退路那一级拿掉，等于用能力损失换取一个偏好。
 - **按会话生效，绝不进程级。** 撤下是本插件所服务会话上的作用域工具限制；同一部署
   里的其它部分保留自己组合出来的面。
-- **只在 `win_bash` 真的挂载成功时。** 可用性门控拒绝、载荷校验失败、非 Windows
+- **只在 `bash` 真的挂载成功时。** 可用性门控拒绝、载荷校验失败、非 Windows
   宿主，或行里写了 `replacePwsh: false`，都会让 `pwsh` 原封不动。对最终没有替代
   shell 的部署再撤掉它唯一可用的 shell，会让会话两个都没有。
-- **仅 Windows。** POSIX 上宿主 shell 是 bash，win_bash 不挂载，这套逻辑不产生任何
+- **仅 Windows。** POSIX 上宿主 shell 是 bash，本插件不挂载，这套逻辑不产生任何
   限制、监听器或副作用。
 - **可逆。** 每条限制都会在对应会话销毁时、以及插件卸载时被解除，且逐个隔离回调。
 
@@ -85,7 +87,7 @@ info 日志说明原因。一个「挂载了但每次调用都报错」的工具
 发布预设的，两者先后顺序不固定。迟到的声明绝不会被当成拒绝。
 
 注册表不提供声明变更事件，因此判定在每次挂载时做一次。切换梁神插件行后，
-`win_bash` 会在插件管理器刷新 profile 后跟随生效——与家族其它部分同一套新鲜度
+`bash` 会在插件管理器刷新 profile 后跟随生效——与家族其它部分同一套新鲜度
 模型，而非即时生效。
 
 ## 安装
@@ -132,7 +134,7 @@ bundle patch 把本包的行在非 Windows 宿主上标为 disabled，因此 POS
 某条流被截断时，模型可见文本末尾会多出一行，例如：
 
 ```text
-[win_bash: stdout was truncated, only the last 131072 bytes are shown; the beginning was dropped; a middle window was dropped by the frame watch limit]
+[bash: stdout was truncated, only the last 131072 bytes are shown; the beginning was dropped; a middle window was dropped by the frame watch limit]
 ```
 
 ## 后台命令
@@ -180,7 +182,7 @@ pipe, Win32 error 5`）。同一 runner 下 `cmd.exe`、`node.exe`、`powershell
 拒绝才是诚实的答案，而不是保守的答案：一个每条命令都在 `main` 之前死掉的 shell，会被
 报告成「跑在某个边界内」，而那个边界从未真正拦住任何命令。
 
-**win_bash 是首选 shell，不是唯一 shell。** 它服务不了某个会话时，就退到该平台的原生
+**bash 是首选 shell，不是唯一 shell。** 它服务不了某个会话时，就退到该平台的原生
 shell 工具：受限会话里的 pwsh 会被保留在工具面上（见 `src/pwsh-replacement.ts`），
 每一条拒绝与失败信息也都会指明这个去处，避免模型反复重试一个不会恢复的 shell。
 

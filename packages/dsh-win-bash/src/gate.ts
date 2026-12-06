@@ -1,7 +1,7 @@
 /**
- * LiangShen availability gate for the win_bash tool.
+ * LiangShen availability gate for the bash tool.
  *
- * win_bash serves sessions that run the LiangShen (梁神) preset, so its
+ * bash serves sessions that run the LiangShen (梁神) preset, so its
  * availability follows that preset's DECLARATION: this gate asks the harness's
  * agent-preset registry whether a preset with id liangshen is declared, and the
  * entry registers no tool at all when it is not. The alternative — mounting a
@@ -53,7 +53,7 @@
  * declaration appears or the deadline passes. The wait is never paid in the
  * common case, and it never turns a late declaration into a refusal. It runs
  * entirely off the plugin's activation path (see the entry), so it delays no
- * boot work; it only decides when win_bash becomes available.
+ * boot work; it only decides when bash becomes available.
  *
  * The registry exposes NO declaration-change event. Its only declared preset
  * event is agent-preset/selected, which records one SESSION's committed preset
@@ -67,7 +67,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 
-/** Preset id whose declaration makes win_bash available. */
+/** Preset id whose declaration makes bash available. */
 export const LIANGSHEN_PRESET_ID = 'liangshen'
 
 /** Upper bound on the wait for the Host plugin tree to settle, in milliseconds. */
@@ -135,7 +135,7 @@ export type SettleStatus =
   /** The tree did not settle within the settle bound. */
   | 'timed-out'
 
-/** The gate's verdict: whether win_bash may register, and why. */
+/** The gate's verdict: whether bash may register, and why. */
 export interface GateOutcome {
   /** True only for {@link GateReason} declared. */
   readonly allowed: boolean

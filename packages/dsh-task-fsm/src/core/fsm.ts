@@ -127,6 +127,13 @@ export function applyTransition(
     next.session = { id: record.session.id, mode: 'active', reason: '' }
   }
 
+  // 断链释放（fsm-release-path-1205）：E13 判死 → session.id 清空（G2/闸① 活
+  // 口径 = 非终态 ∧ id 非空，不清 id 死绑定永远占着派发 409、E14 的 G2 永拒）。
+  // session 节点保留 {id:''} = dispatch attach 路认领的空洞形状（e1-burn-fix 同形）。
+  if (effects?.releaseSession === true && record.session !== undefined) {
+    next.session = { id: '', mode: 'active', reason: '' }
+  }
+
   // B/C 轴 cause (derived-queue input).
   if (effects?.cause !== undefined) next.cause = effects.cause
   if (effects?.clearCause === true) delete next.cause
@@ -134,6 +141,17 @@ export function applyTransition(
   // §2.6 attempts counters.
   for (const counter of effects?.counters ?? []) {
     next.attempts[counter] = (next.attempts[counter] ?? 0) + 1
+  }
+
+  // 熔断归人（fsm-e14-redispatch-1205 §4，ask `e14-blowout-writer-5` 裁 a）：
+  // redisp 计数在本次写账达到 maxRedisp → cause 翻 `redisp-blowout` 进红 ——
+  // queue.ts:52「重派到 N 次熔断时 cause 翻 redisp-blowout 才进红」的缺席写者
+  // 就此补上（全仓原无任何生产写者）。转移 from/to/guards 与 G5 极性零改：翻因
+  // 只发生在计数**落到帽上**的那次原子写里；到帽后再来的 E13/E14 仍先被 G5 拒
+  // （409 拒且不写），红行保持等人。
+  if ((effects?.counters ?? []).includes('redisp')) {
+    const hb = deps.heartbeat()
+    if ((next.attempts.redisp ?? 0) >= hb.maxRedisp) next.cause = 'redisp-blowout'
   }
 
   // §5 终态通知子注.

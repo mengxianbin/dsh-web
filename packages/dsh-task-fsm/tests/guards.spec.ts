@@ -112,14 +112,15 @@ describe('G4 验收闸', () => {
   })
 })
 
-describe('G5 心跳验活', () => {
-  it('passes a live heartbeat under the breaker cap', () => {
-    expect(g5Heartbeat(deps()).ok).toBe(true)
+describe('G5 心跳验活（fsm-release-path-1205 极性：断链证据在场才放行）', () => {
+  it('passes the death evidence under the breaker cap', () => {
+    expect(g5Heartbeat(deps({ heartbeat: () => ({ stalled: true, redisp: 0, maxRedisp: 3 }) })).ok).toBe(true)
   })
-  it('denies a stalled heartbeat and a blown redisp cap', () => {
-    expect(g5Heartbeat(deps({ heartbeat: () => ({ stalled: true, redisp: 0, maxRedisp: 3 }) })).ok).toBe(false)
-    expect(g5Heartbeat(deps({ heartbeat: () => ({ stalled: false, redisp: 3, maxRedisp: 3 }) })).ok).toBe(false)
-    expect(g5Heartbeat(deps({ heartbeat: () => ({ stalled: false, redisp: 4, maxRedisp: 3 }) })).ok).toBe(false)
+  it('denies a live/zero-evidence heartbeat (无断链证据不判死) and a blown redisp cap', () => {
+    expect(g5Heartbeat(deps({ heartbeat: () => ({ stalled: false, redisp: 0, maxRedisp: 3 }) })).ok).toBe(false)
+    expect(g5Heartbeat(deps()).ok).toBe(false) // 默认 deps stalled:false = 零证据同拒（fail-closed）
+    expect(g5Heartbeat(deps({ heartbeat: () => ({ stalled: true, redisp: 3, maxRedisp: 3 }) })).ok).toBe(false)
+    expect(g5Heartbeat(deps({ heartbeat: () => ({ stalled: true, redisp: 4, maxRedisp: 3 }) })).ok).toBe(false)
   })
 })
 

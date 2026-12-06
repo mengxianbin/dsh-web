@@ -21,17 +21,23 @@
  * Glyphs per §九④ 拍板: ☀ 人解 / ⚙ 托管 / 🔒 人冻 — 托管 now WEARS ⚙ (this
  * seat overturns the 2026-11-27 「托管不放图标」 quiet-absence rule); the
  * leading ❄/🔒 mark still answers 「此刻谁真冻着」 (two icons, two questions).
- * Quiet absence stays: no record, master switch off, blank row. The menu
- * portals to document.body so leaving the row never kills an open menu.
+ * Quiet absence stays: summary row unanswered (store unbound / no freeze
+ * keys), master switch off, blank row. **无记录不再缺席** (2026-12-05 用户
+ * 裁定「原地施工修」+「依赖记录 = 旧判据」): the record leg 404s exactly as
+ * B2 keeps it, but the summary row carries the three freeze keys for EVERY
+ * session, so the button renders from it and writes with the session-form
+ * key. The menu portals to document.body so leaving the row never kills an
+ * open menu.
  * @module @linxin666/dsh-task-fsm/client/FsmTriStateButton
  */
 
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  lookupFsmView, refreshFsmView, setFreezeControl, subscribeFsmViews, transitionFsmSession, wakeFsmSession,
+  freezeFsmSession, lookupFsmView, refreshFsmView, setFreezeControl, subscribeFsmViews, wakeFsmSession,
   type FsmSessionView,
 } from './api.ts'
+import { useFreezeSummary } from './freezeSummary.ts'
 import { t } from './locales.ts'
 import css from './fsm.module.css'
 
@@ -59,12 +65,35 @@ function descOf(control: Control): string {
   return t('fsm.tri.autoDesc')
 }
 
-function iconOf(control: Control): string {
-  // 去 VS16 文字形太阳 (tri-sun-dim-1203, 2026-12-04 回执 sun-dim-confirm:
-  // 「A 的亮度 + C 的 新太阳图标」) — C 案字面; ⚙️🔒 零碰.
+/** 人冻 SVG 细线锁 (方案C V6, 2026-12-04 拍板): stroke 2.6 对齐文字形笔画粗细,
+ * 单色走 currentColor — 锁无可靠文字形 (V1 VS15 / V2 字体前置本机均回退彩色
+ * emoji, V3 灰度丢色相), 故手绘矢量, 零字体回退风险. */
+function LockGlyph(): ReactNode {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="12"
+      height="12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="4.5" y="10.5" width="15" height="10" rx="2" />
+      <path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7" />
+    </svg>
+  )
+}
+
+function iconOf(control: Control): ReactNode {
+  // 方案C 三态单色字形 (2026-12-04 拍板 C + V6, 承接 tri-sun-dim-1203 的 A 亮度):
+  // 人解/托管用去 VS16 的文字形 (避彩色 emoji 回退), 人冻锁 = SVG 细线 (V6).
+  // 同色同滤由 .triStateIcon 统一施加 (fsm.module.css), 盒宽固定槽与字形步进解耦.
   if (control === 'human-thaw') return '☀'
-  if (control === 'human-freeze') return '🔒'
-  return '⚙️'
+  if (control === 'human-freeze') return <LockGlyph />
+  return '⚙'
 }
 
 /** Menu width used for viewport clamping (matches .triMenu min-width). */
@@ -86,6 +115,12 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   const glyphRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
 
+  // B2 读面换源 (freeze-exit-fsm-1203 分期 3): the three freeze keys ride the
+  // session-list summary row (`freezeControl` / `frozen` / `freezeEnabled`);
+  // `undefined` (store unbound / row not answered) falls back to the view
+  // read below — fail-open, ⛔ no client-invented defaults.
+  const summary = useFreezeSummary(sessionId)
+
   useEffect(() => {
     let live = true
     void lookupFsmView(sessionId).then((value) => {
@@ -97,9 +132,10 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
     }
   }, [sessionId])
 
-  // Freshness: every resolved fetch (my own switch's refresh, the frozen
-  // card's watcher poll) notifies subscribers — without this the button kept
-  // its mount-time state until the row remounted (实测 2026-11-30).
+  // Freshness: every resolved fetch (my own switch's refresh) notifies
+  // subscribers — without this the button kept its mount-time state until
+  // the row remounted (实测 2026-11-30). The summary keys refresh through
+  // their own subscription (useFreezeSummary) — a catalog push, no fetch.
   useEffect(() => subscribeFsmViews((id, value) => {
     if (id === sessionId) setView(value)
   }), [sessionId])
@@ -139,15 +175,29 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
     }
   }, [open])
 
-  if (view === undefined || view === null) return null
-  if (view.freezeEnabled === false) return null // 关态三面同关 (机检③ client face)
-  if (view.taskRef === '') return null
+  // 放行门 (2026-12-05 用户裁定「原地施工修」+「依赖记录 = 旧判据」——四道门
+  // 修订, 取代 freeze-reclaim-design-1127 §6.7.1「四道门零改」与 tri-state-
+  // button.spec「无记录 → 不渲染」旧判据):
+  //   ① 取数在途 (view === undefined) → 仍等首答 (防闪烁乱猜);
+  //   ② 无记录 (view === null) → **不再退场**: 档位三键骑 summary (B2), 只要
+  //      summary 有答就渲染; 仅 summary 也未答 (store 未绑/行无冻键 = 降级面)
+  //      才维持旧静默;
+  //   ③ 总闸关 (freezeEnabled=false) → 三面同关 (机检③ client face) 照旧;
+  //   ④ 写锚: 无记录/无 taskRef → 退用**会话形键** (sessionId)——freeze-
+  //      control / freeze / wake 三写面均按裁定 B 双形键解析会话形, 记录形
+  //      键只在记录在场时优先 (读数语义零改)。
+  if (view === undefined) return null
+  if (view === null && summary === undefined) return null
+  if ((summary?.freezeEnabled ?? view?.freezeEnabled) === false) return null
 
-  const taskRef = view.taskRef
-  const current: Control = view.freezeControl ?? 'auto'
-  const mode = view.session?.mode
-  const frozen = mode === 'frozen' || mode === 'locked'
-  const state = view.state
+  const taskRef = view !== null && view.taskRef !== '' ? view.taskRef : sessionId
+  const current: Control = summary?.freezeControl ?? view?.freezeControl ?? 'auto'
+  // B2 换源: the summary row's `frozen` answers first (whole-row: null =
+  // answered not-frozen), the record mirror keeps the fail-open fallback.
+  const frozen = summary !== undefined
+    ? summary.frozen !== null
+    : view?.session?.mode === 'frozen' || view?.session?.mode === 'locked'
+  const state = view?.state
 
   const fail = (detail: string | undefined): void => {
     setError(`${t('fsm.frozen.fail')}: ${detail ?? 'unknown error'}`)
@@ -192,10 +242,11 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
         const bit = await setFreezeControl(taskRef, 'human-freeze')
         if (!bit.ok) { fail(bit.error); return }
         if (!frozen) {
-          // Freeze 本体 through the existing transition face (E7: active only —
-          // the table 409s any other state, loud here); the host additionally
-          // refuses E7 while the master switch is off (403).
-          const froze = await transitionFsmSession(taskRef, 'E7', { reason: '人工冻结（人冻 · 行尾三态下拉）' })
+          // Freeze 本体 through its OWN route (POST /api/task-fsm/freeze,
+          // freeze-exit-fsm-1203 判据③: the transition E7 leg retired into it
+          // — same body shape `{taskRef, reason}`, same refusals); the host
+          // additionally refuses while the master switch is off (403).
+          const froze = await freezeFsmSession(taskRef, '人工冻结（人冻 · 行尾三态下拉）')
           if (!froze.ok) { fail(froze.error); return }
         }
       } else {

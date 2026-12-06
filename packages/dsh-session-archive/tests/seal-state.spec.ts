@@ -418,7 +418,13 @@ describe('computeSealInWorker (default off-loop path)', () => {
     const host = createFakeHost()
     writeTranscript(host, 'session-worker', [sessionRoot('session-worker', repo.dir), userMsg('收口'), assistantMsg(endorsedDone(repo))])
     const result = await computeSealInWorker('session-worker', dirOf(host, 'session-worker'))
-    expect(result).toEqual({ id: 'session-worker', verdict: 'DONE', detail: 'sentinel-ok', lastLine: expect.any(String) })
+    // Legacy fields are byte-identical (archive-seal-criteria-1205 只增不改) …
+    const { criteria, ...legacy } = result
+    expect(legacy).toEqual({ id: 'session-worker', verdict: 'DONE', detail: 'sentinel-ok', lastLine: expect.any(String) })
+    // … and the 判据 table rides the worker channel with the result (structured clone both ways).
+    expect(criteria).toHaveLength(5)
+    expect(criteria?.map(criterion => criterion.id)).toEqual(['readable', 'sentinel', 'endorsement', 'stale', 'era'])
+    expect(criteria?.every(criterion => criterion.state === 'pass')).toBe(true)
   }, 20_000)
 
   it('operator gets the transcript-not-found UNKNOWN when the worker receives no dir', async () => {

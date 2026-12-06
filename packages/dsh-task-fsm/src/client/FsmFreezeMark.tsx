@@ -4,11 +4,17 @@
  * mark itself answers "why is this frozen" (判据源 = `direction-close`
  * custom 原话「冻结会话，hover 需要显示 冻结原因」) — the hover card line
  * carries the same reason one surface down. Quiet absence without a record.
+ *
+ * B2 读面换源 (freeze-exit-fsm-1203 分期 3): the frozen state rides the
+ * session-list summary row (`frozen` key) — while it answers, this mark
+ * costs ZERO requests (行级零拉取); an unanswered row falls back to the
+ * record view read (fail-open, the pre-swap shape).
  * @module @linxin666/dsh-task-fsm/client/FsmFreezeMark
  */
 
 import { useEffect, useState } from 'react'
 import { lookupFsmView, type FsmSessionView } from './api.ts'
+import { frozenOfView, useFreezeSummary, type SummaryFrozen } from './freezeSummary.ts'
 import { t } from './locales.ts'
 import css from './fsm.module.css'
 
@@ -23,8 +29,13 @@ export interface FsmFreezeMarkProps {
  * @returns the mark span, or null (no FSM record / not frozen / unreachable).
  */
 export function FsmFreezeMark({ sessionId }: FsmFreezeMarkProps) {
+  const summary = useFreezeSummary(sessionId)
+  // While the summary answers, the record leg stays cold (B2 每行零拉取);
+  // a silent summary (store unbound / row absent) keeps the view fallback.
+  const answered = summary !== undefined
   const [view, setView] = useState<FsmSessionView | null | undefined>(undefined)
   useEffect(() => {
+    if (answered) return
     let live = true
     void lookupFsmView(sessionId).then((value) => {
       if (live) setView(value)
@@ -33,17 +44,19 @@ export function FsmFreezeMark({ sessionId }: FsmFreezeMarkProps) {
     return () => {
       live = false
     }
-  }, [sessionId])
-  if (view === undefined || view === null) return null
-  const mode = view.session?.mode
-  if (mode !== 'frozen' && mode !== 'locked') return null
-  const icon = mode === 'locked' ? '🔒' : '❄️'
-  const label = mode === 'locked' ? t('fsm.locked') : t('fsm.frozen')
-  const reason = view.session?.reason || '—'
+  }, [sessionId, answered])
+
+  const frozenState: SummaryFrozen | undefined = summary !== undefined
+    ? summary.frozen ?? undefined
+    : frozenOfView(view)
+  if (frozenState === undefined) return null
+  const icon = frozenState.mode === 'locked' ? '🔒' : '❄️'
+  const label = frozenState.mode === 'locked' ? t('fsm.locked') : t('fsm.frozen')
+  const reason = frozenState.reason || '—'
   return (
     <span
       className={css.mark}
-      data-fsm-mode={mode}
+      data-fsm-mode={frozenState.mode}
       role="img"
       aria-label={`${label}: ${reason}`}
       title={`${label} — ${reason}`}

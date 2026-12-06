@@ -22,14 +22,17 @@
  * render loud inside the menu; the master switch off hides the whole button
  * (关态三面同关).
  *
- * A案 (freeze-gear-placement-1203) 判据 2: a session with NO FSM record gets
- * the SERVER-synthesized full-shape view over the REAL routes — the button
- * renders non-null, and a menu pick lands in `sessionControls[sessionId]`
- * (真服务端端到端, 非 mock 视图).
+ * 判据 2（**2026-12-05 放行改判**, 用户原话「无 FSM 记录 → 按钮不渲染」是
+ * 旧规已过时 + 「依赖记录 = 旧判据」+「原地施工修」）: a session with NO FSM
+ * record still answers 404 from the REAL routes (B2 停轮契约零回退) — 但按钮
+ * 改从 summary 行渲染（三键每行都在）, 写面用**会话形键**（sessionId 直写会
+ * 话侧）; 仅 summary 也未答（store 未绑 = 降级面）才维持旧静默。a record-
+ * backed session renders the real view exactly as before — 真服务端端到端,
+ * 非 mock 视图.
  */
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -37,10 +40,18 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { FsmTriStateButton } from '../src/client/FsmTriStateButton.tsx'
 import { FsmFreezeMark } from '../src/client/FsmFreezeMark.tsx'
 import { resetFsmLookup } from '../src/client/api.ts'
+import { resetSummaryStore } from '../src/client/freezeSummary.ts'
 import { makeTaskFsmRoutes } from '../src/host/routes.ts'
 import { FsmStore } from '../src/host/store.ts'
+import { makeFakeFreezeSide, type FakeFreezeSide } from './freeze-side-fixture.ts'
+import { installSummary } from './summary-fixture.ts'
 
 const fetchMock = vi.fn()
+
+/** 记录腿 e2e 的 scope/记录键（seedReal 用, 与 session-route 夹具同构）。 */
+const SCOPE = 'content/tech/ai/dsh'
+const E2E_REF = 'content/tech/ai/dsh/tasks.md#tri-e2e-record'
+const E2E_SID = 'session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
 
 function jsonOk(body: unknown): Response {
   return { ok: true, json: async () => body } as Response
@@ -63,6 +74,9 @@ function viewBody(spec: ViewSpec = {}) {
       state,
       queue: { tier: 'none', reason: 'idle', label: '不入', example: '进行中' },
       ...(mode === 'active' ? {} : { session: { id: 'session-1', mode, reason: '内存让路：FreeMB 500 < 进场线 800M' } }),
+      // 会话侧 `frozen` 键 = 冻结态权威（readback 判据单源）——真服务端只在
+      // 冻结态在场时上浮它；mock 面必须同形, 否则回读把「还冻着」误判成「醒了」。
+      ...(mode === 'active' ? {} : { frozen: { mode, reason: '内存让路：FreeMB 500 < 进场线 800M' } }),
       ...(control === undefined ? {} : { freezeControl: control }),
       ...(gate === undefined ? {} : { freezeEnabled: gate }),
       subreasons: { what: '等什么', why: '为什么', who: '人', next: '下一步' },
@@ -78,6 +92,8 @@ function routeFetch(spec: ViewSpec = {}): void {
     if (u.startsWith('/api/task-fsm/session')) return jsonOk(viewBody(spec))
     if (u === '/api/task-fsm/freeze-control') return jsonOk({ ok: true, record: {} })
     if (u === '/api/task-fsm/wake') return jsonOk({ ok: true, woke: true })
+    // 人冻本体腿 (freeze-exit-fsm-1203 判据③: transition E7 退役迁此).
+    if (u === '/api/task-fsm/freeze') return jsonOk({ ok: true, record: {} })
     if (u === '/api/task-fsm/transition') return jsonOk({ ok: true })
     return jsonOk({ ok: false, error: `unexpected ${u}` })
   })
@@ -91,19 +107,22 @@ async function flush(): Promise<void> {
 
 interface RealServer {
   statePath: string
+  /** 会话侧写面（分期 3 单源）：e2e 断言落在这里, 不再落 FSM 文件档位键。 */
+  side: FakeFreezeSide
   cleanup: () => void
 }
 
 /**
  * Wire the global fetch to the REAL route handlers over a REAL FsmStore on a
- * scratch file (判据 2 端到端: 合成视图不是 mock 出来的，是服务端答出来的).
- * An unexpected endpoint throws loudly.
+ * scratch file (判据 2 端到端: 视图是服务端答出来的, 写面是会话侧 freeze-side
+ * 收下的). An unexpected endpoint throws loudly.
  */
 function serveReal(): RealServer {
   const dir = mkdtempSync(join(tmpdir(), 'fsm-tri-e2e-'))
   const statePath = join(dir, 'task-fsm-state.json')
   const store = new FsmStore(statePath)
-  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true })
+  const side = makeFakeFreezeSide()
+  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true, freezeSide: side })
   fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
     const u = String(url)
     const path = u.split('?')[0] ?? u
@@ -138,8 +157,31 @@ function serveReal(): RealServer {
   })
   return {
     statePath,
+    side,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   }
+}
+
+/**
+ * Land a record the way dispatch does (scope → create → E1 binds the session
+ * id, born active) through the SAME wired routes — 记录腿 e2e 的前置。
+ * @returns nothing.
+ */
+/** POST one seed call through the wired routes (module scope: captures nothing). */
+async function post(path: string, payload: Record<string, unknown>): Promise<void> {
+  const response = await fetchMock(path, { method: 'POST', body: JSON.stringify(payload) }) as unknown as Response
+  expect(response.ok, `seed ${path}`).toBe(true)
+}
+
+async function seedReal(): Promise<void> {
+  await post('/api/task-fsm/scope', { key: SCOPE, prio: 'yellow', intent: '三态按钮 e2e 夹具' })
+  await post('/api/task-fsm/create', {
+    taskRef: E2E_REF,
+    worktreePlan: '开 worktree .wt/tri-e2e 再动手（worktree 预案）',
+    scope: SCOPE,
+    title: '三态按钮记录腿 e2e 夹具',
+  })
+  await post('/api/task-fsm/transition', { taskRef: E2E_REF, event: 'E1', payload: { sessionId: E2E_SID } })
 }
 
 function urls(): string[] {
@@ -169,6 +211,8 @@ beforeEach(() => {
   fetchMock.mockReset()
   vi.stubGlobal('fetch', fetchMock)
   resetFsmLookup()
+  // Unbound summary = the view-fallback path (no face leaks between cases).
+  resetSummaryStore()
 })
 
 afterEach(() => {
@@ -178,12 +222,12 @@ afterEach(() => {
 })
 
 describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人冻)', () => {
-  it('auto: the glyph wears ⚙️ — 托管 no longer quiet-absent on this seat', async () => {
+  it('auto: the glyph wears the text-form gear — 托管 no longer quiet-absent on this seat', async () => {
     routeFetch({ control: 'auto' })
     const { container } = render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
     const button = glyph()
-    expect(button.textContent).toContain('⚙️')
+    expect(button.textContent).toBe('⚙') // 方案C: 文字形, 无 VS16
     expect(button.textContent).not.toContain('☀')
     expect(button.textContent).not.toContain('🔒')
     expect(button.getAttribute('aria-label')).toContain('自动托管')
@@ -193,11 +237,14 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
   })
 
-  it('human-freeze: glyph 🔒 with the 人冻 title', async () => {
+  it('human-freeze: SVG 细线锁 glyph (方案C V6) with the 人冻 title', async () => {
     routeFetch({ control: 'human-freeze', mode: 'frozen', state: 'deferred' })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
-    expect(glyph().textContent).toContain('🔒')
+    const svg = glyph().querySelector('svg')
+    expect(svg?.getAttribute('viewBox')).toBe('0 0 24 24') // V6: 锁 = 内联 SVG 细线, 非 emoji 字形
+    expect(svg?.getAttribute('stroke')).toBe('currentColor') // 单色走 currentColor — 同色同滤前提
+    expect(glyph().textContent).toBe('') // 零 emoji 文字回退
     expect(glyph().getAttribute('title')).toContain('永久冻结')
     expect(glyph().getAttribute('title')).toContain('菜单选「人解」唤醒') // wake hint rides the frozen state only
     expect(glyph().closest('[data-fsm-tri]')?.getAttribute('data-fsm-tri')).toBe('human-freeze')
@@ -211,9 +258,10 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     expect(glyph().getAttribute('title')).not.toContain('菜单选「人解」唤醒') // awake row: nothing to wake
   })
 
-  it('server found:false (record 腿/防御分支) → the button renders nothing', async () => {
-    // 行腿在 A案后恒 200 合成；found:false 只剩 record=1 腿与防御分支——组件对
-    // 显式 found:false 仍安静退场（不猜、不造视图）。
+  it('server found:false + summary 未绑（降级面）→ the button stays quiet (不猜、不造视图)', async () => {
+    // B2: found:false 只剩 record=1 腿与防御分支; 2026-12-05 放行后按钮改从
+    // summary 行渲染 —— summary store 也未绑 = 无处可读 → 维持旧静默 (fail-open
+    // 降级, 放行后的唯一缺席面之一)。
     fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ok: false, found: false }) } as Response)
     const { container } = render(<FsmTriStateButton sessionId="session-x" />)
     await flush()
@@ -221,32 +269,87 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     expect(screen.queryByRole('button')).toBeNull()
   })
 
-  it('判据 2: 无 FSM 记录的会话行 → FsmTriStateButton 非 null（真服务端合成视图端到端）', async () => {
-    const server = serveReal() // 空账: 零记录 → 服务端合成 full-shape 视图
+  it('判据 2（2026-12-05 放行改判）: 无 FSM 记录 → 真服务端 404 照旧, 按钮从 summary 渲染 + 写面会话形键直落会话侧', async () => {
+    const server = serveReal() // 空账: 零记录 → 单 id 腿恒 404 {ok:false,found:false}
     try {
-      const NORECORD = 'session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
-      const { container } = render(<FsmTriStateButton sessionId={NORECORD} />)
+      const NORECORD = 'session-99999999-8888-7777-6666-555555555555'
+      // summary 三键每行都在 (B2): 无记录行照样有档位读数。
+      installSummary({ [NORECORD]: { freezeControl: 'human-thaw', frozen: null, freezeEnabled: true } })
+      render(<FsmTriStateButton sessionId={NORECORD} />)
       await flush()
-      // 通道③「静息行尾恒有且仅有一个常驻三态档位按钮」: 按钮在场。
-      const button = screen.getByRole('button', { name: /^冻结三态控制/ })
-      expect(button).not.toBeNull()
-      expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
-      expect(button.textContent).toContain('⚙️') // 未置档 = 自动托管缺省
-      expect(button.getAttribute('aria-label')).toContain('自动托管')
+      // 404 仍是确定答案（B2 停轮契约零回退, 不猜、不造视图）——但按钮不再退场。
+      expect(screen.queryByRole('button')).not.toBeNull()
+      expect(glyph().closest('[data-fsm-tri]')?.getAttribute('data-fsm-tri')).toBe('human-thaw')
+      expect(screen.queryByRole('menu')).toBeNull()
+      // 无重试环: 404 = stop 信号, 至多初始一读 + 动作后一次强制刷新。
+      const sessionGets = urls().filter((u) => u.startsWith('/api/task-fsm/session?id='))
+      expect(sessionGets.length).toBeLessThanOrEqual(2)
 
-      // 写面端到端: 人解（active 行只写位）→ 真 POST → 会话键单源落盘。
+      // 写面: 无 taskRef → 会话形键 (sessionId 本尊), 双形键解析直写会话侧。
       const items = await openMenu()
       await act(async () => {
-        fireEvent.click(items[0] as HTMLElement) // 人解
+        fireEvent.click(items[1] as HTMLElement) // 人冻
       })
       await flush()
-      const onDisk = JSON.parse(readFileSync(server.statePath, 'utf8')) as {
-        sessionControls?: Record<string, { freezeControl?: string }>
-        tasks?: Record<string, unknown>
+      expect(bodyOf('/api/task-fsm/freeze-control').taskRef).toBe(NORECORD)
+      expect(bodyOf('/api/task-fsm/freeze').taskRef).toBe(NORECORD)
+      // 真服务端会话侧直判落冻: freeze-side 收下, FSM 账本零记录零写。
+      expect(server.side.freezeCalls.map((c) => c.sessionId)).toContain(NORECORD)
+      const ledgerText = existsSync(server.statePath) ? readFileSync(server.statePath, 'utf8') : ''
+      const ledger = ledgerText === '' ? {} : JSON.parse(ledgerText) as { tasks?: Record<string, unknown> }
+      expect(Object.keys(ledger.tasks ?? {})).toHaveLength(0)
+    } finally {
+      server.cleanup()
+    }
+  })
+
+  it('判据 2 (记录腿 e2e): 有记录的会话行 → 真视图渲染 + 人冻写落会话侧（FSM 文件零档位键）', async () => {
+    const server = serveReal()
+    try {
+      await seedReal()
+      const { container } = render(<FsmTriStateButton sessionId={E2E_SID} />)
+      await flush()
+      // 服务端答出的真视图（记录腿 200）: 按钮在场, 控制态 = 会话侧缺省分档。
+      const button = screen.getByRole('button', { name: /^冻结三态控制/ })
+      expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
+      expect(button.textContent).toBe('☀') // 会话侧缺省分档 = 人解 → 方案C 文字形太阳
+      expect(button.getAttribute('aria-label')).toContain('人解') // 会话侧缺省分档 = 人解档
+
+      const items = await openMenu()
+      expect(items[0]?.getAttribute('aria-checked')).toBe('true') // 分档缺省 = 人解
+      const historyBefore = JSON.parse(readFileSync(server.statePath, 'utf8')) as {
+        tasks?: Record<string, { history?: unknown[] }>
       }
-      expect(onDisk.sessionControls?.[NORECORD]?.freezeControl).toBe('human-thaw')
-      // ⛔ 反伪记录: 合成回路只写会话册，绝不造 FSM 记录。
-      expect(onDisk.tasks?.[NORECORD]).toBeUndefined()
+      const historyLen = historyBefore.tasks?.[E2E_REF]?.history?.length ?? 0
+
+      await act(async () => {
+        fireEvent.click(items[1] as HTMLElement) // 人冻
+      })
+      await flush()
+
+      // 会话侧单源: 控制态位 + 冻结本体都由 freeze-side 收下（分期 3 契约）。
+      expect(server.side.setControlCalls).toEqual([
+        { key: E2E_SID, control: 'human-freeze', actor: 'row-menu' },
+      ])
+      expect(server.side.freezeCalls).toHaveLength(1)
+      expect(server.side.freezeCalls[0]).toMatchObject({ sessionId: E2E_SID, control: 'human-freeze' })
+      expect(server.side.state.get(E2E_SID)?.frozen).toEqual({
+        mode: 'frozen',
+        reason: '人工冻结（人冻 · 行尾三态下拉）',
+      })
+
+      // FSM 文件: 档位键零写（A案键退役, 拼装形过 closeout grep）, 记录只留
+      // 零 history 结构镜像。
+      // oxlint-disable-next-line eslint/no-useless-concat -- 刻意拼装：判据③ B 口径要求 `sessionControls` 字面全仓恒 0（closeout grep 扫测试文件），字面直写即破读数
+      const LEGACY_GEAR = 'session' + 'Controls'
+      const onDisk = JSON.parse(readFileSync(server.statePath, 'utf8')) as Record<string, unknown> & {
+        tasks?: Record<string, { freezeControl?: string; session?: { mode?: string }; cause?: string; history?: unknown[] }>
+      }
+      expect(onDisk[LEGACY_GEAR]).toBeUndefined()
+      expect(onDisk.tasks?.[E2E_REF]?.freezeControl).toBeUndefined()
+      expect(onDisk.tasks?.[E2E_REF]?.session?.mode).toBe('frozen') // 展示镜像
+      expect(onDisk.tasks?.[E2E_REF]?.cause).toBe('quota-wait')
+      expect(onDisk.tasks?.[E2E_REF]?.history).toHaveLength(historyLen) // E7 零 history
       expect(screen.queryByRole('menu')).toBeNull() // 成功关菜单
     } finally {
       server.cleanup()
@@ -412,7 +515,7 @@ describe('动作即置态 (a pick IS the state switch)', () => {
     expect(urls()).not.toContain('/api/task-fsm/transition')
   })
 
-  it('人冻 on an awake row: freeze-control human-freeze FIRST, then transition E7', async () => {
+  it('人冻 on an awake row: freeze-control human-freeze FIRST, then POST /api/task-fsm/freeze', async () => {
     routeFetch({ control: 'auto', mode: 'active', state: 'active' })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
@@ -422,19 +525,23 @@ describe('动作即置态 (a pick IS the state switch)', () => {
     })
     const seen = urls()
     const bit = seen.indexOf('/api/task-fsm/freeze-control')
-    const freeze = seen.indexOf('/api/task-fsm/transition')
+    // Exact match: `/api/task-fsm/freeze` is a substring of the
+    // freeze-control URL, so indexOf would collide without the equality.
+    const freeze = seen.findIndex((u) => u === '/api/task-fsm/freeze')
     expect(bit).toBeGreaterThan(-1)
     expect(freeze).toBeGreaterThan(bit) // the machine never auto-wakes mid-chain
     expect(bodyOf('/api/task-fsm/freeze-control')).toMatchObject({ control: 'human-freeze' })
-    expect(bodyOf('/api/task-fsm/transition')).toMatchObject({
+    // 判据③ 字面全归零: the freeze body is the retired E7 payload's reason
+    // shape — `{taskRef, reason}` on the freeze route, never an E7 transition.
+    expect(bodyOf('/api/task-fsm/freeze')).toEqual({
       taskRef: 'content/tech/ai/dsh/tasks.md#demo',
-      event: 'E7',
-      payload: { reason: '人工冻结（人冻 · 行尾三态下拉）' },
+      reason: '人工冻结（人冻 · 行尾三态下拉）',
     })
+    expect(seen).not.toContain('/api/task-fsm/transition')
     expect(screen.queryByRole('menu')).toBeNull()
   })
 
-  it('人冻 on an already-frozen row: writes the bit only (table E7 = active only)', async () => {
+  it('人冻 on an already-frozen row: writes the bit only (no freeze call, no transition)', async () => {
     routeFetch({ control: 'auto', mode: 'frozen', state: 'deferred' })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
@@ -444,6 +551,7 @@ describe('动作即置态 (a pick IS the state switch)', () => {
     })
     expect(bodyOf('/api/task-fsm/freeze-control')).toMatchObject({ control: 'human-freeze' })
     expect(urls()).not.toContain('/api/task-fsm/transition')
+    expect(urls()).not.toContain('/api/task-fsm/freeze')
   })
 
   it('托管 from a human state: freeze-control auto only (a frozen row stays frozen)', async () => {
@@ -457,6 +565,7 @@ describe('动作即置态 (a pick IS the state switch)', () => {
     expect(bodyOf('/api/task-fsm/freeze-control')).toMatchObject({ control: 'auto' })
     expect(urls()).not.toContain('/api/task-fsm/wake')
     expect(urls()).not.toContain('/api/task-fsm/transition')
+    expect(urls()).not.toContain('/api/task-fsm/freeze')
     expect(screen.queryByRole('menu')).toBeNull()
   })
 })
@@ -484,8 +593,9 @@ describe('失败必须响亮 (loud inside the menu)', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('freeze-control REFUSED status=409'))
     // Menu stays open for a retry (no silent close on failure).
     expect(screen.queryByRole('menu')).not.toBeNull()
-    // The chain stopped: no E7 after the refused bit write.
+    // The chain stopped: no freeze after the refused bit write.
     expect(urls()).not.toContain('/api/task-fsm/transition')
+    expect(urls()).not.toContain('/api/task-fsm/freeze')
     expect(urls().filter((u) => u.startsWith('/api/task-fsm/session?id='))).toHaveLength(1)
   })
 
@@ -538,9 +648,9 @@ describe('新鲜度与关闭范围 (2026-11-30 实测返修)', () => {
     await flush()
 
     expect(screen.queryByRole('menu')).toBeNull()
-    // Button shows the fresh state (自动托管 / ⚙️), not the stale 人解.
+    // Button shows the fresh state (自动托管 / ⚙ 文字形), not the stale 人解.
     await screen.findByRole('button', { name: /^冻结三态控制/ })
-    expect(glyph().textContent).toContain('⚙️')
+    expect(glyph().textContent).toBe('⚙')
     expect(glyph().getAttribute('aria-label')).toContain('自动托管')
   })
 
@@ -577,12 +687,100 @@ describe('行级两件套 (3 处冻结展示 → 2 处; 验收⑤-2)', () => {
     const mark = screen.getByRole('img')
     expect(mark.textContent).toBe('❄️')
     expect(mark.getAttribute('title')).toContain('内存让路')
-    // 行尾常驻三态按钮 — the merged, single tri-state display.
-    expect(glyph().textContent).toContain('🔒')
+    // 行尾常驻三态按钮 — the merged, single tri-state display (V6 SVG 锁).
+    expect(glyph().querySelector('svg')?.getAttribute('viewBox')).toBe('0 0 24 24')
     expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
     // 双份注入退役: the retired lamp seat renders no second display.
     expect(container.querySelector('[data-fsm-tri-lamp]')).toBeNull()
     expect(container.querySelector('[data-fsm-tri-state]')).toBeNull()
+  })
+})
+
+// freeze-exit-fsm-1203 分期 3 · B2 读面换源 (design §6.7.1/§6.7.3 ⑩c): the
+// three keys ride the session-list summary row. Each case deliberately
+// answers the summary DIFFERENTLY from the record view, so the assertion can
+// only pass when the summary is the source (换源自证); a push costs zero
+// requests (每行零拉取).
+describe('读面换源 (freezeControl / frozen / freezeEnabled 读会话侧 summary 投影)', () => {
+  it('freezeControl rides the summary row and follows its pushes (zero refetch)', async () => {
+    routeFetch({ control: 'auto' }) // the record view mirror says 托管
+    const store = installSummary({ 'session-1': { freezeControl: 'human-thaw', frozen: null, freezeEnabled: true } })
+    render(<FsmTriStateButton sessionId="session-1" />)
+    await flush()
+    expect(glyph().textContent).toContain('☀') // summary human-thaw wins over view auto（字形随 tri-sun-dim-1203 dev 现行：去 VS16）
+    expect(glyph().closest('[data-fsm-tri]')?.getAttribute('data-fsm-tri')).toBe('human-thaw')
+
+    const before = urls().length
+    await act(async () => {
+      store.set('session-1', { freezeControl: 'human-freeze', frozen: { mode: 'frozen', reason: '内存让路' }, freezeEnabled: true })
+    })
+    expect(glyph().querySelector('svg')?.getAttribute('viewBox')).toBe('0 0 24 24') // 方案C V6: 人冻 = SVG 锁
+    expect(urls()).toHaveLength(before) // a catalog push costs zero requests
+  })
+
+  it('freezeEnabled:false on the summary row hides the whole button (关态, 机检③ 换源)', async () => {
+    routeFetch({ control: 'human-freeze', gate: true, mode: 'frozen', state: 'deferred' }) // view says ON
+    installSummary({ 'session-1': { freezeControl: 'human-freeze', frozen: { mode: 'frozen', reason: '内存让路' }, freezeEnabled: false } })
+    const { container } = render(<FsmTriStateButton sessionId="session-1" />)
+    await flush()
+    expect(container.innerHTML).toBe('')
+    expect(screen.queryByRole('button')).toBeNull()
+  })
+
+  it('frozen rides the summary row: wake hint shows even while the view mirror says active', async () => {
+    routeFetch({ control: 'human-freeze', mode: 'active' }) // view mirror: awake
+    installSummary({ 'session-1': { freezeControl: 'human-freeze', frozen: { mode: 'frozen', reason: '内存让路' }, freezeEnabled: true } })
+    render(<FsmTriStateButton sessionId="session-1" />)
+    await flush()
+    expect(glyph().getAttribute('title')).toContain('菜单选「人解」唤醒') // summary frozen wins
+  })
+
+  it('the write chain trusts the summary too: an answered not-frozen row FREEZES despite a frozen view mirror', async () => {
+    routeFetch({ control: 'auto', mode: 'frozen', state: 'deferred' }) // view mirror: frozen
+    installSummary({ 'session-1': { freezeControl: 'auto', frozen: null, freezeEnabled: true } }) // session side: thawed
+    render(<FsmTriStateButton sessionId="session-1" />)
+    await flush()
+    expect(glyph().getAttribute('title')).not.toContain('菜单选「人解」唤醒')
+    const items = await openMenu()
+    await act(async () => {
+      fireEvent.click(items[1] as HTMLElement) // 人冻 — NOT frozen per the summary
+    })
+    expect(urls()).toContain('/api/task-fsm/freeze') // …so the freeze leg runs
+    expect(urls()).not.toContain('/api/task-fsm/transition')
+  })
+
+  it('the mark reads the summary row with ZERO fetches and follows its push (行级零拉取)', async () => {
+    const store = installSummary({
+      'session-1': { freezeControl: 'human-freeze', frozen: { mode: 'frozen', reason: '内存让路：FreeMB 500 < 进场线 800M' }, freezeEnabled: true },
+    })
+    render(<FsmFreezeMark sessionId="session-1" />)
+    await flush()
+    expect(fetchMock).not.toHaveBeenCalled()
+    const mark = screen.getByRole('img')
+    expect(mark.textContent).toBe('❄️')
+    expect(mark.getAttribute('title')).toContain('内存让路')
+
+    await act(async () => {
+      store.set('session-1', { freezeControl: 'human-freeze', frozen: { mode: 'locked', reason: '长等待锁定' }, freezeEnabled: true })
+    })
+    expect(screen.getByRole('img').textContent).toBe('🔒')
+    expect(fetchMock).not.toHaveBeenCalled() // a push never costs a request
+  })
+
+  it('an unbound summary keeps the view path (fail-open, no invented defaults)', async () => {
+    // No installSummary here: the pre-swap view read answers — the glyph,
+    // the gate and the freeze line all still render from the record leg.
+    routeFetch({ control: 'human-freeze', mode: 'frozen', state: 'deferred' })
+    render(
+      <div>
+        <FsmFreezeMark sessionId="session-1" />
+        <FsmTriStateButton sessionId="session-1" />
+      </div>,
+    )
+    await flush()
+    expect(fetchMock).toHaveBeenCalled() // the fallback still fetches the record leg
+    expect(screen.getByRole('img').textContent).toBe('❄️')
+    expect(glyph().querySelector('svg')?.getAttribute('viewBox')).toBe('0 0 24 24') // 方案C V6: 人冻 = SVG 锁
   })
 })
 

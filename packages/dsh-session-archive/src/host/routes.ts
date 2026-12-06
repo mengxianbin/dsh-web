@@ -8,8 +8,8 @@
 
 import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
-import type { BatchRequestBody } from '../core/types.ts'
-import { BusyError, PlanMismatchError, type ArchiveService } from './janitor.ts'
+import type { BatchRequestBody, HandoffMode } from '../core/types.ts'
+import { BusyError, PlanMismatchError, type ArchiveService, type SealCheckOptions } from './janitor.ts'
 import { CharsetError, readBoundedJson, writeJson } from './http.ts'
 import { isLoopbackRequest } from './loopback.ts'
 import { canonicalSessionId } from './session-files.ts'
@@ -222,6 +222,11 @@ export function makeSealCheckRoute(service: ArchiveService): WebRoute {
       if (!fenced(req, res)) return
       let ids: string[]
       let recheck = false
+      // 批2 handoff switches: undefined = "caller did not ask" → the key stays
+      // off the call so the plain lamp pull keeps its exact legacy shape
+      // (seal-gate.spec 载荷零动); the service applies its own defaults.
+      let handoff: boolean | undefined
+      let handoffMode: HandoffMode | undefined
       if (req.method === 'POST') {
         let body: Record<string, unknown>
         try {
@@ -232,10 +237,19 @@ export function makeSealCheckRoute(service: ArchiveService): WebRoute {
         }
         ids = idList(body.ids)
         recheck = body.recheck === true
+        // 批2 handoff switches (additive; lenient parsing): an explicit boolean
+        // wins, anything else reads as "not asked" (default = no reader spawn,
+        // report-only). ⛔ 不改四元组公式、不改 verdict/detail 语义。
+        handoff = typeof body.handoff === 'boolean' ? body.handoff : undefined
+        handoffMode = body.handoffMode === 'block' || body.handoffMode === 'report' ? body.handoffMode : undefined
       } else if (req.method === 'GET') {
         const url = new URL(req.url ?? '/', 'http://localhost')
         ids = idList((url.searchParams.get('ids') ?? '').split(','))
         recheck = url.searchParams.get('recheck') === '1' || url.searchParams.get('recheck') === 'true'
+        const asked = url.searchParams.get('handoff')
+        handoff = asked === '1' || asked === 'true' ? true : asked === '0' || asked === 'false' ? false : undefined
+        const mode = url.searchParams.get('handoffMode')
+        handoffMode = mode === 'block' || mode === 'report' ? mode : undefined
       } else {
         writeJson(res, 405, { ok: false, error: 'method not allowed' })
         return
@@ -245,8 +259,22 @@ export function makeSealCheckRoute(service: ArchiveService): WebRoute {
         return
       }
       try {
-        const results = await service.sealCheck(ids, { recheck })
-        writeJson(res, 200, { results }, { 'cache-control': 'no-store' })
+        // Conditional spread keeps the legacy call shape byte-identical when the
+        // switches are absent (seal-gate.spec 载荷零动) while still carrying an
+        // explicit ask through to the service.
+        const options: SealCheckOptions = {
+          recheck,
+          ...(handoff !== undefined ? { handoff } : {}),
+          ...(handoffMode !== undefined ? { handoffMode } : {}),
+        }
+        const results = await service.sealCheck(ids, options)
+        // 批3: `taskRef` is the in-house 归位 anchor (the merged readings fold
+        // the four-tuple into that line inside janitor) — NOT a wire field.
+        // The served shape stays 批2-identical + `handoff` (the face contract
+        // the UI parses); strip before serialize so seal-gate's whole-row
+        // contract test keeps passing untouched.
+        const wire = results.map(({ taskRef: _anchor, ...row }) => row)
+        writeJson(res, 200, { results: wire }, { 'cache-control': 'no-store' })
       } catch (error) {
         writeJson(res, 500, { ok: false, error: errorDetail(error) })
       }

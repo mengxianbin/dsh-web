@@ -58,6 +58,135 @@ export type SealUnsealedDetail =
   | 'sentinel-stale'
   | 'work-trace-no-sentinel'
 
+/**
+ * One archive-blocking criterion, judged this run (archive-seal-criteria-1205).
+ *
+ * The rule tool owns every word on the wire: `name` / `expected` / `actual`
+ * are Chinese text produced by the judgement itself and `actual` is the
+ * reading taken **at judgement time** (实读末行、事件数、followUpCount、mtime)
+ * — the dialog renders these four slots verbatim and interprets nothing, so a
+ * criteria wording change ships in this package alone with zero UI change.
+ */
+export interface SealCriterion {
+  readonly id: 'readable' | 'sentinel' | 'endorsement' | 'stale' | 'era'
+  /** Dimension name (中文, tool-side single source). */
+  readonly name: string
+  /** 预期 — what the dimension requires (中文, tool-side single source). */
+  readonly expected: string
+  /** 现状 — the reading taken when this verdict was judged (computed, never canned). */
+  readonly actual: string
+  readonly state: 'pass' | 'fail' | 'na'
+}
+
+/**
+ * One criterion of the handoff readings face (批2 数据面 + 批3 结构归位;
+ * spec = m-note `content/tech/ai/dsh/handoff-standard-twolevel-1205.md` §五,
+ * reader = `scripts/dsh/handoff-check.py`; 归位表 = m-note
+ * `content/tech/ai/dsh/archive-handoff-gate-brief-1205.md` §⑦ 结构裁定,
+ * 2026-12-06 T2 用户拍定「按两层总纲归位」).
+ *
+ * The first five fields are **name-identical** to {@link SealCriterion} — the
+ * reader and this gate share one shape, so the dialog renders both through the
+ * same slots (契约对照 = the spec's §五 table, reproduced in this file's
+ * {@link HandoffReading} docs). `state` widens the seal vocabulary by
+ * `unreadable` — the fail-closed value, which folds to verdict `UNKNOWN` and
+ * never passes.
+ *
+ * 批3 结构归位增量（§⑦ 归位表）:
+ * - `question` — the 总纲 slot this row answers: `s1`–`s4` = session-level
+ *   constant items, `q1`–`q6` = the six questions per line. Every row on the
+ *   wire carries exactly one; the merged face is **4 session + 6×N line rows,
+ *   zero duplicates** (多算自查: `e8`/`pushed`/`contract`/`debt` never appear
+ *   as their own rows — they ride Q1/Q2/Q4 as data sources, counted once).
+ * - `sources` — machine-checkable source anchors (`bindings` / `fsm` /
+ *   `save-status` / `debt-scan` / `handoff-check` / `grep-presence` …).
+ * - `layer` — `session` vs `line` (line rows carry `lineRef`), and `lineRef`
+ *   (the taskRef a line-level row judges).
+ */
+export interface HandoffCriterion {
+  readonly id: string
+  /** 维度名（中文，读取器单源；fail-closed 合成行 = 门侧口径）。 */
+  readonly name: string
+  /** 预期（中文，读取器单源；fail-closed 合成行 = 门侧口径）。 */
+  readonly expected: string
+  /** 现状（判定当刻现算读数；线级归位行含四元组并入读数）。 */
+  readonly actual: string
+  readonly state: 'pass' | 'fail' | 'na' | 'unreadable'
+  /** The 总纲 slot (§⑦ 归位表): `s1`–`s4` 会话级常数项, `q1`–`q6` 线级六问。 */
+  readonly question: HandoffQuestion
+  /** Machine-checkable source anchors this reading came from (§⑦ 归位表 数据源列). */
+  readonly sources: readonly string[]
+  /** `session` = 会话级常数项; `line` = 线级六问（该行才有 `lineRef`）。 */
+  readonly layer?: 'session' | 'line'
+  /** 线级才有：本条判的 taskRef（复合键 = `layer` + `lineRef` + `question`）。 */
+  readonly lineRef?: string
+}
+
+/** The 总纲 question slots (§⑦ 归位表): 会话级 S1–S4 常数项 + 线级六问 Q1–Q6. */
+export type HandoffQuestion =
+  | 's1'
+  | 's2'
+  | 's3'
+  | 's4'
+  | 'q1'
+  | 'q2'
+  | 'q3'
+  | 'q4'
+  | 'q5'
+  | 'q6'
+
+/**
+ * The handoff verdict switch on `POST /seal-check` (批2,留位两态):
+ * `report` (default) = 交接读数只报不拦 — the row keeps its four-tuple
+ * `verdict` whatever the handoff says.
+ *
+ * ⚠️ **`block` is a placeholder in this batch**: it is parsed, echoed back on
+ * the row and typed, but behaves EXACTLY like `report`. What a handoff red
+ * would block is the pending T2 ruling (判据本体归用户, ask 已出) — until it
+ * lands, the 可归档公式 is deliberately untouched and `block` must not be
+ * read as "this can already refuse an archive". 拍定后另开一腿实现 block.
+ *
+ * 落点更新 (archive-handoff-gate-1206): the 拍定 landed as the archive
+ * gate's `handoffEnforce` switch (default **OFF**) — enforcement lives on
+ * the gate's admission decision, not on this request echo, so `block` keeps
+ * echoing report on the seal-check face while the gate decides separately.
+ */
+export type HandoffMode = 'report' | 'block'
+
+/**
+ * The handoff readings appended to one `POST /seal-check` row (批2 数据面 +
+ * 批3 结构归位). The reader's JSON travels through `sessionId`; `criteria` is
+ * the **merged 归位 face** (§⑦, 2026-12-06 T2 拍定) — 会话级 4 问 (s1–s4) +
+ * 每线 6 问 (q1–q6) × N, zero duplicates, every row carrying `question` +
+ * `sources`; `verdict` is the **两层二值 AND**: 会话级全 AND ∧ (每线六问
+ * AND) ∧ 各线 AND — 二值、不做分级 (分级否决判据源 = 2026-12-03).
+ *
+ * 归位 mapping: the four-tuple readings stay computed (`SealCheckResult.
+ * readings`) but act **only as data sources** — `contract`→Q1, `e8 ∧ pushed`
+ * (二值 AND, 只计一次)→Q2, `debt ∧ handoff-Q4`→Q4; `4t-*` no longer feeds
+ * this face directly, and `4t-non-task` 的空转绿在本面作废 (N=0 只走会话级,
+ * 仍能红). `mode` echoes the switch; `error` carries the fail-closed reason
+ * when the reader itself could not be trusted (absent on a normal answer).
+ *
+ * Fail-closed by construction: a spawn failure, a timeout, a non-JSON or a
+ * shape-invalid answer becomes `verdict: 'UNKNOWN'` with the 4 session rows
+ * all `unreadable` — ⛔ never a green, never an omitted field.
+ *
+ * ⚠️ 批3 (A) 定案 (2026-12-06): this face is **report-only**; the four-tuple
+ * `SealCheckResult.verdict` + `4t-*` detail + the archive 拒收面 are NOT
+ * touched by the restructure (公式本体 = T2, (B) 接线列入待拍清单).
+ */
+export interface HandoffReading {
+  readonly sessionId: string
+  /** 两层二值 AND (§⑦ 聚合式): RED = 任一 fail, UNKNOWN = 无 fail 有 unreadable, GREEN = 全 pass|na 且会话级 ≥1 pass. */
+  readonly verdict: 'GREEN' | 'RED' | 'UNKNOWN'
+  /** 归位 face: 4 + 6×N rows, each carrying `question`/`sources`; zero duplicates. */
+  readonly criteria: readonly HandoffCriterion[]
+  readonly mode: HandoffMode
+  /** Why this reading is synthetic (reader failed / timed out / bad shape); absent on a real answer. */
+  readonly error?: string
+}
+
 /** One row served by `POST /seal-check` (contract C1). */
 export interface SealCheckResult {
   readonly id: string
@@ -71,6 +200,62 @@ export interface SealCheckResult {
    * be decoded far enough to have a last line; truncated for the wire.
    */
   readonly lastLine?: string
+  /**
+   * The five judging dimensions of this verdict (archive-seal-criteria-1205),
+   * in fixed order readable → sentinel → endorsement → stale → era. Present
+   * on every verdict this package derives — green tiers and `UNKNOWN` too —
+   * with no tally: the caller counts `state` for 几维/几通过. Existing fields
+   * (`verdict / detail / followUpCount / lastLine`) keep their semantics
+   * untouched; rows produced by a caller that derives its own grouping may
+   * omit the field, so consumers treat it as optional.
+   */
+  readonly criteria?: readonly SealCriterion[]
+  /**
+   * The session-local handoff readings for this row (批2 数据面,
+   * archive-seal-criteria-1205): present only on `POST /seal-check` rows that
+   * asked for them (`handoff: true` — the row-light pulls never ask, so they
+   * pay no reader spawn; see {@link HandoffMode} for the report/block switch).
+   * Additive: the four-tuple fields above keep their exact semantics, and the
+   * the archive gate never reads this field (it computes its own reading
+   * through the same seam when `handoffEnforce` resolves ON —
+   * archive-handoff-gate-1206; the default OFF keeps the 可归档公式 on the
+   * four-tuple exactly as before).
+   */
+  readonly handoff?: HandoffReading
+  /**
+   * Report-only mirror of {@link HandoffReading.verdict} on the row itself
+   * (archive-handoff-gate-1206, 只报不拦): present exactly when `handoff`
+   * is, so a consumer reads the flat verdict without digging into the
+   * reading. Pure copy — the four-tuple `verdict`/`detail` above keep their
+   * semantics untouched.
+   */
+  readonly handoffVerdict?: HandoffReading['verdict']
+  /**
+   * The session-layer slice of {@link handoff} (formula 乙分层,
+   * callId `call_00dda47be4f24dd1ad78fba1`, archive-handoff-gate-1206):
+   * the S1–S4 verdict folded from the face's `layer: 'session'` rows only —
+   * the layer the enforcement leg hard-decides on when `handoffEnforce`
+   * resolves ON. Report-only, present exactly when `handoff` is.
+   */
+  readonly handoffSessionVerdict?: HandoffReading['verdict']
+  /**
+   * Enforcement preview (report-only, formula 乙分层, callId
+   * `call_00dda47be4f24dd1ad78fba1`): `true` exactly when the **session**
+   * verdict is RED or UNKNOWN — i.e. the enforcement leg WOULD refuse this
+   * row if `handoffEnforce` were ON. 线级 red does NOT set it (线级只报不拦,
+   * see {@link lineRedCount}). A pure function of
+   * {@link handoffSessionVerdict}; ⛔ the gate never reads it, so under the
+   * default OFF a `wouldBlock: true` row still archives on the four-tuple
+   * path (只报不拦, and a test pins that).
+   */
+  readonly wouldBlock?: boolean
+  /**
+   * How many line-layer (q1–q6) rows read `fail` (formula 乙, callId
+   * `call_00dda47be4f24dd1ad78fba1`): 线级红只报不拦 — the report-only
+   * carrier for line red, never an admission input. Present exactly when
+   * `handoff` is; `0` when no line row failed.
+   */
+  readonly lineRedCount?: number
 }
 
 /**

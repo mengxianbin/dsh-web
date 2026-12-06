@@ -71,7 +71,7 @@ describe('the truncation notice', () => {
     const text = await renderedToolText(result)
     // Then the text says the output was cut, how much is shown, and that the
     // beginning is the part that is missing.
-    expect(text).toContain('[win_bash: stdout was truncated')
+    expect(text).toContain('[bash: stdout was truncated')
     expect(text).toContain('only the last 18 bytes are shown')
     expect(text).toContain('the beginning was dropped')
   })
@@ -92,7 +92,7 @@ describe('the truncation notice', () => {
     // When the tool renders it,
     const text = await renderedToolText(result)
     // Then the notice names the stream that was actually cut.
-    expect(text).toContain('[win_bash: stderr was truncated')
+    expect(text).toContain('[bash: stderr was truncated')
     expect(text).not.toContain('stdout was truncated')
   })
 

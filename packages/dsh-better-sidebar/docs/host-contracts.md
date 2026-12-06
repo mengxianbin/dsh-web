@@ -4,7 +4,7 @@
 > **编号保持不变**：代码、测试与文档里写的「AGENTS.md §3.4 第 N 条」就是本文第 N 条。
 > 历史版本已不在支持线内（当前基线 DSH 0.2.1-rc.1，见 [AGENTS.md](../AGENTS.md) §3）；逐条适配过程见 [docs/plans/](plans/) 与 [CHANGELOG.md](../CHANGELOG.md)。
 
-当前适配约束：HTTP/WS 均由 `ctx.connection.admit(req)` 裁决 Host/Origin 与浏览器认证，只有返回带 `peer` 的裁决才放行（带 `rejection` 拒绝；`requestRejection` 包装已随宿主鉴权重构 `71753fdf91`（DSH 0.2.3-alpha.1 起）删除），不读取已删除的 `webRuntime`。alpha.5 同时移除了 `@deepseek-ai/dsh-invariants`、`ctx.invariants` 和上游 `/invariant` 子路径；本插件不再发布 invariant companion。
+当前适配约束：HTTP/WS 均由 `ctx.connection.admit(req)` 裁决 Host/Origin 与浏览器认证，只有返回带 `peer` 的裁决才放行（带 `rejection` 拒绝；`requestRejection` 包装已随宿主鉴权重构 `71753fdf91`（DSH 0.2.3-alpha.1 起）删除），不读取已删除的 `webRuntime`。**调用方插件必须在 `inject` 声明 `'connection.authentication'`**——`admit` 内部读宿主凭据注册表，cordis 守卫按调用方帧校验，缺该项时每条栅栏请求抛 `cannot get property "connection.authentication" without inject` 并 400（2026-11-30 部署窗实测；宿主先例 = `authentication-token` 的 `inject = ['connection', 'connection.authentication', …]`）。alpha.5 同时移除了 `@deepseek-ai/dsh-invariants`、`ctx.invariants` 和上游 `/invariant` 子路径；本插件不再发布 invariant companion。
 
 本次 RC 适配只更新版本与依赖声明，不改变上述行为。alpha.5 → rc.1 上游完整树差异共 355 项、全部为 `package.json`，源码零变化；本次验证见 [RC 适配记录](plans/2026-10-17-dsh-0.2.1-rc.1-adaptation.md)，不复用历史 alpha 测试数字。
 

@@ -26,6 +26,8 @@ import type {
   AutoPreviewView,
   AutoStateView,
   BatchResponse,
+  HandoffMode,
+  HandoffReading,
   InventoryView,
   ManagedStateRow,
   OpResult,
@@ -50,6 +52,7 @@ import { mayArchive, readIdentityTable, resolveActorClass, type IdentityClass } 
 import { readFreezeControls, readManaged, resolveManaged, writeManaged, type FreezeControlMap, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { computeFourTuple, createVerdictSources, fourTupleRefOf, unresolvedReadings, type ArchiveVerdict, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
+import { HANDOFF_DEFAULT, HANDOFF_ENFORCE_DEFAULT, assembleHandoff, lineRedCountOf, readHandoff, runHandoffReader, sessionVerdictOf, type HandoffRunner } from './handoff.ts'
 import { DirIndexCache } from './dir-index-cache.ts'
 import { AsyncTtlMemo } from './ttl-memo.ts'
 import { InventoryResponseCache, type InventoryResponseServe } from './inventory-response-cache.ts'
@@ -96,6 +99,35 @@ export interface ArchiveServiceOptions {
    * production defaults to the loopback + m-note subprocess sources.
    */
   verdictSources?: VerdictSources
+  /**
+   * The session-local handoff reader spawn seam (批2, archive-seal-criteria-
+   * 1205): specs inject fakes (a RED answer, a hang, garbage) so the
+   * fail-closed paths are covered without python; production defaults to the
+   * bounded spawn of `scripts/dsh/handoff-check.py` in the workspace root.
+   */
+  handoffReader?: HandoffRunner
+}
+
+/**
+ * Options for {@link ArchiveService.sealCheck}: the wire's legacy `recheck`
+ * flag plus the 批2 handoff switches (both additive — the four-tuple fields
+ * and the 可归档公式 are untouched).
+ */
+export interface SealCheckOptions extends AnalyzeSealOptions {
+  /**
+   * Ask for the session-local handoff readings on every row. Default **off**
+   * ({@link HANDOFF_DEFAULT}): the row-light's polling pulls never ask, so a
+   * panel open / running flip pays no reader spawn and the 5s seal-check
+   * budget is unchanged; the archive dialog asks at click time.
+   */
+  readonly handoff?: boolean
+  /**
+   * `report` (default) = 交接读数只报不拦, the row keeps its four-tuple
+   * verdict; `block` = 交接红并入拦截 — **本批为占位，行为与 report 完全
+   * 等价**（只落类型 + 参数 + 回显；待 T2 拍定「什么算拦」后另开一腿实现，
+   * ⛔ 本批不改可归档公式）。
+   */
+  readonly handoffMode?: HandoffMode
 }
 
 /**
@@ -112,6 +144,46 @@ export interface ArchiveGate {
    * the reason here is always real words (裁定③: force 一视同仁 + 真实理由).
    */
   force?: { readonly reason: string }
+  /**
+   * Enforcement switch for the handoff readings (执行面,
+   * archive-handoff-gate-1206). Absent = {@link HANDOFF_ENFORCE_DEFAULT}
+   * (**OFF** = 只报不拦: the seal-required decision walks the four-tuple
+   * path byte-identically, zero reader spawn). ON = **formula 乙分层**
+   * (T2 裁定, callId `call_00dda47be4f24dd1ad78fba1`「3. Q1 乙」): the
+   * admission decision reads the **session-layer** verdict — 会话级 GREEN
+   * admits, 会话级 RED and UNKNOWN (fail-closed) refuse with
+   * `seal-required`; 线级 red is report-only (`lineRedCount`) and never
+   * blocks — computed through the SAME {@link HandoffRunner} seam and spawn
+   * the readings face uses (⛔ no new spawn point; it runs only on a row that
+   * is about to pass the four-tuple gate). `force` still overrides
+   * everything (the human channel), and the four-tuple
+   * `verdict`/`detail`/行灯/台账/stopTurn paths stay read-only consumers
+   * (foldFourTuple 语义零改).
+   */
+  readonly handoffEnforce?: boolean
+}
+
+/** The actionable receipt for a handoff-red refusal (执行面, archive-handoff-gate-1206); UNKNOWN carries no remedy (查不清不是动作能修的), same doctrine as the four-tuple receipt. */
+const HANDOFF_REMEDY = '交接会话级读数红（S1–S4 五清/ctx/交接块/转录任一 fail）：按弹窗 criteria 逐维补齐交接后重试；确需强归走 force+reason。'
+
+/**
+ * The `seal-required` receipt for a refusal the handoff verdict decided
+ * (执行面, archive-handoff-gate-1206): the four-tuple grouping stays the
+ * receipt for every refusal the four-tuple itself explains (its
+ * `TUPLE_REMEDIES` remedy rides along untouched); a row the
+ * four-tuple would have ADMITTED gets this receipt instead — the refusing
+ * face mapped onto the C2 vocabulary (RED → `UNSEALED`, UNKNOWN →
+ * `UNKNOWN`, fail-closed) with machine details no `TUPLE_REMEDIES` key
+ * matches (⚠️ deliberate: that table stays four-tuple-only data, 零改).
+ * Formula 乙 (callId `call_00dda47be4f24dd1ad78fba1`): the argument is the
+ * **session-layer** verdict — 线级红只报不拦 never reaches this receipt.
+ * @param sessionVerdict - the session-layer verdict that refused.
+ * @returns the receipt the caller surfaces on `skipped / seal-required`.
+ */
+function handoffRefOf(sessionVerdict: HandoffReading['verdict']): SealRef {
+  return sessionVerdict === 'RED'
+    ? { verdict: 'UNSEALED', detail: 'handoff-red', remedy: HANDOFF_REMEDY }
+    : { verdict: 'UNKNOWN', detail: 'handoff-unknown' }
 }
 
 /** One row of the `POST /archive-override` response: the entry as written (contract C4). */
@@ -370,11 +442,14 @@ export class ArchiveService {
   private readonly sealCompute: SealStateOptions['compute']
   /** The four-tuple dimension sources behind both lamp legs and the gate (lamp-wiring-1126). */
   private readonly verdictSources: VerdictSources
+  /** The 批2 handoff reader spawn seam (specs inject fakes; production spawns python). */
+  private readonly handoffReader: HandoffRunner
 
   constructor(ctx: Context, options: ArchiveServiceOptions = {}) {
     this.ctx = ctx
     this.dshHome = options.dshHome ?? resolveDshHome()
     this.sealCompute = options.sealCompute
+    this.handoffReader = options.handoffReader ?? runHandoffReader
     this.verdictSources = options.verdictSources ?? createVerdictSources({
       origin: () => this.origin(),
       workspacePath: (workspaceId) => this.workspacePath(workspaceId),
@@ -510,6 +585,7 @@ export class ArchiveService {
    * (pre-write, outside its try/catch) and must never reach the caller.
    */
   private notifyArchiveChanged(): void {
+    // oxlint-disable-next-line unicorn/no-useless-spread -- 抄表迭代：listener() 内可能增删订阅，防遍历中变更（形态清账，语义保真）
     for (const listener of [...this.archiveEventSubscribers]) {
       try {
         listener()
@@ -1142,11 +1218,16 @@ export class ArchiveService {
    * FSM fetch, one debt scan per root, one save-status run per distinct
    * task), and the ids resolve in parallel: every leg is IO-bound.
    */
-  async sealCheck(ids: readonly string[], options?: AnalyzeSealOptions): Promise<ArchiveVerdict[]> {
-    void options // wire compatibility only; the four-tuple has no memo stamp to re-probe.
+  async sealCheck(ids: readonly string[], options?: SealCheckOptions): Promise<ArchiveVerdict[]> {
+    // 批2 handoff switches: `recheck` stays a wire-compatibility no-op for the
+    // four-tuple (no memo stamp to re-probe); the handoff leg is opt-in and
+    // additive — it never touches a four-tuple field or the 可归档公式.
+    void options?.recheck
+    const asked = options?.handoff ?? HANDOFF_DEFAULT
+    const mode: HandoffMode = options?.handoffMode === 'block' ? 'block' : 'report'
     const states = await this.targetStates(ids)
     const memo: VerdictMemo = new Map()
-    return Promise.all(ids.map((id): Promise<ArchiveVerdict> => {
+    const rows = await Promise.all(ids.map((id): Promise<ArchiveVerdict> => {
       const state = states.get(id)
       if (state === undefined || !state.found) {
         // No existence answer = nothing to compute against: the same
@@ -1155,6 +1236,60 @@ export class ArchiveService {
       }
       return this.sessionVerdict(id, memo)
     }))
+    if (!asked) return rows
+    // The handoff leg runs per row, in parallel with the others: each row is
+    // bounded by the reader's own timeout and answers fail-closed on its own,
+    // so one broken session can neither stall the batch nor green-wash it.
+    // It attaches to EVERY row — including `session-not-found` (批2 测试③:
+    // a missing id still gets a reading, never an absent field). 批3 归位:
+    // the reading is assembled from the reader answer + this row's four-tuple
+    // (§⑦ — 四元组降为 Q1/Q2/Q4 数据源, verdict = 两层二值 AND; row.verdict 不动).
+    // 执行面只报面 (archive-handoff-gate-1206): the flat report fields ride
+    // the reading — `handoffVerdict` = 两层 AND mirror, `handoffSessionVerdict`
+    // + `wouldBlock` = 会话级 slice (formula 乙分层, callId
+    // `call_00dda47be4f24dd1ad78fba1` — wouldBlock = session RED/UNKNOWN),
+    // `lineRedCount` = 线级红计数（只报不拦）. All pure functions of the
+    // reading, ⛔ never read back by the gate (default OFF = 只报不拦), so a
+    // `wouldBlock: true` row still archives on today's four-tuple path.
+    // oxlint-disable-next-line oxc/no-map-spread -- 行级字段增补（不可变拷贝），批2 既有形态（形态清账，语义零改）
+    return Promise.all(rows.map(async (row): Promise<ArchiveVerdict> => {
+      const handoff = await this.readHandoffFor(row, mode)
+      const sessionVerdict = sessionVerdictOf(handoff)
+      const reported: ArchiveVerdict = {
+        ...row,
+        handoff,
+        handoffVerdict: handoff.verdict,
+        handoffSessionVerdict: sessionVerdict,
+        wouldBlock: sessionVerdict !== 'GREEN',
+        lineRedCount: lineRedCountOf(handoff),
+      }
+      return reported
+    }))
+  }
+
+  /**
+   * One row's handoff reading: resolve the session's workspace root (the
+   * reader's cwd = `workspace.path`, the m-note checkout), then run the
+   * reader through the seam and merge its answer with the row's four-tuple
+   * by the 归位表 (批3 §⑦) — `readHandoff` itself never throws and folds every
+   * broken leg to a fail-closed raw answer; {@link assembleHandoff} then
+   * renders the merged face (4 + 6×N rows, `question`/`sources`, 两层 AND).
+   * @param row - the seal-check row (its `readings`/`taskRef` anchor the merge).
+   * @param mode - the report/block switch the row was asked under.
+   * @returns the reading to attach.
+   */
+  private async readHandoffFor(row: ArchiveVerdict, mode: HandoffMode): Promise<HandoffReading> {
+    let root: string | undefined
+    try {
+      const workspaceId = this.verdictSources.workspaceOf(row.id)
+      root = workspaceId === undefined || workspaceId === null
+        ? undefined
+        : this.verdictSources.workspaceRoot(workspaceId)
+    } catch {
+      root = undefined
+    }
+    const raw = await readHandoff(row.id, root, mode, this.handoffReader)
+    return assembleHandoff(raw, { fourTuple: row.readings, taskRef: row.taskRef })
   }
 
   /** Loopback origin of this host; `undefined` before listen = every loopback source unreadable (fail-closed). */
@@ -1218,6 +1353,10 @@ export class ArchiveService {
    * automatic cycle). The four-tuple verdict stays `sessionVerdict`'s
    * (门 = 现算): this helper only FOLDS it, so a standard change upstream
    * lands on every leg at once — ⛔ no imported judge, no copied criterion.
+   * Enforcement leg (archive-handoff-gate-1206): with `handoffEnforce` ON
+   * the green-tier admission additionally reads the **session-layer**
+   * handoff verdict (formula 乙分层 — 线级只报不拦, see the branch below);
+   * OFF (default) walks the four-tuple path untouched.
    * @param id - canonical session id.
    * @param gate - the {@link ArchiveGate} the caller passed (may carry `force`).
    * @param memo - per-request source dedup (never crosses a request).
@@ -1244,6 +1383,21 @@ export class ArchiveService {
       return { refused: false, forced: true, reason: gate.force.reason, seal: sealMarker(seal), stopTurn: false }
     }
     if (isGreenSeal(seal.verdict)) {
+      // Enforcement leg (执行面, archive-handoff-gate-1206): the switch
+      // resolves ON → the ADMISSION decision reads the **session-layer**
+      // verdict (formula 乙分层, callId `call_00dda47be4f24dd1ad78fba1`):
+      // 会话级 GREEN admits, 会话级 RED refuses, 会话级 UNKNOWN fail-closed
+      // refuses; 线级 red is report-only (`lineRedCount`) and never blocks.
+      // The spawn runs only HERE (a row about to be admitted) through the
+      // readings face's own seam/runner — ⛔ no new spawn point; OFF
+      // (default) skips this block entirely, so the four-tuple path is
+      // untouched. The four-tuple verdict stays the read-only source below
+      // for stopTurn, the ledger marker and the行灯 — foldFourTuple 语义零改.
+      if ((gate.handoffEnforce ?? HANDOFF_ENFORCE_DEFAULT) === true) {
+        const handoff = await this.readHandoffFor(seal, 'block')
+        const sessionVerdict = sessionVerdictOf(handoff)
+        if (sessionVerdict !== 'GREEN') return { refused: true, seal: handoffRefOf(sessionVerdict) }
+      }
       // Green tier: archives exactly as before — no seal field.
       return { refused: false, forced: false, stopTurn: seal.verdict === 'DONE' || seal.verdict === 'N_A' }
     }
@@ -1490,6 +1644,7 @@ export class ArchiveService {
           // The registry records the harness's native id spelling; rows and
           // ledger keys stay canonical. `stopTurn` reaches the wrapper's 加固A
           // activity check (turn family alone) before any stop is ordered.
+          // oxlint-disable-next-line eslint/no-await-in-loop -- 逐 id 顺序归档（busy 登记 → 归档 → 台账写入按 id 串行是设计；批内不连坐由上层判据保证）
           await archiveSession(this.ctx, state.nativeId ?? id, { stopTurn })
           this.ledger.entries[id] = {
             archivedAt: now,
@@ -1845,6 +2000,7 @@ export class ArchiveService {
     return {
       archiveCandidates,
       deleteCandidates: plan.targets
+        // oxlint-disable-next-line oxc/no-map-spread -- 条件字段增补（不可变拷贝），预览行构造既有形态（形态清账，语义保真）
         .map((id) => {
           const row = built.rows.find((entry) => entry.id === id)
           return { id, archivedAt: row?.archivedAt ?? 0, ...(row?.sizeBytes !== undefined ? { sizeBytes: row.sizeBytes } : {}) }
@@ -1960,6 +2116,7 @@ export class ArchiveService {
       }
       this.busy.add(id)
       try {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- 逐 id 顺序归档（与 archive() 同款：busy → 归档 → 台账按 id 串行是设计）
         await archiveSession(this.ctx, nativeIds[id] ?? id, { stopTurn })
         this.ledger.entries[id] = {
           archivedAt: now,
