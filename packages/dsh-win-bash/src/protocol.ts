@@ -13,8 +13,8 @@
  *     . /dev/stdin <<'<M>END'
  *     <the model's command, verbatim, any number of lines>
  *     <M>END
- *     __dsh_win_bash_status=$?
- *     printf '\n%s%d\n' '<M>END' "$__dsh_win_bash_status"
+ *     __dsh_bash_status=$?
+ *     printf '\n%s%d\n' '<M>END' "$__dsh_bash_status"
  *
  * Why a heredoc and not a plain brace-group: the shell parses a brace group
  * one command at a time, so a syntactic error inside it aborts the REST of the
@@ -72,8 +72,8 @@ export function buildFrame(command: string, marker: FrameMarker): string {
     ". /dev/stdin <<'" + marker.end + "'",
     command,
     marker.end,
-    '__dsh_win_bash_status=$?',
-    "printf '\\n%s%d\\n' '" + marker.end + '\' "$__dsh_win_bash_status"',
+    '__dsh_bash_status=$?',
+    "printf '\\n%s%d\\n' '" + marker.end + '\' "$__dsh_bash_status"',
     '',
   ].join('\n')
 }

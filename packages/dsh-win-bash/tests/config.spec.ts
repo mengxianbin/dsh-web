@@ -47,7 +47,7 @@ describe('configuration resolution', () => {
     // Given a profile row that supplies no config,
     // When the config is resolved,
     const config = resolveConfig(undefined)
-    // Then the gate ships ON: win_bash follows the preset by default, and the
+    // Then the gate ships ON: bash follows the preset by default, and the
     // escape hatch is a deliberate opt-out rather than the shipped state.
     expect(config.syncWithLiangShen).toBe(DEFAULT_SYNC_WITH_LIANGSHEN)
     expect(config.syncWithLiangShen).toBe(true)

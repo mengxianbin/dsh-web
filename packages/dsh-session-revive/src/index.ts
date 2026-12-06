@@ -40,8 +40,7 @@ import { MechanismHealth, readHostReviveHalted, removeReviveHealth } from './hea
 import { mountOnce } from './mount-once.ts'
 import { RevivalPolicy, type PolicyRecord } from './policy.ts'
 import { makeListRows, runBootSweep, type SweepListApi } from './sweep.ts'
-import { dispatchNudge, type ChildHeaderFacts } from './delivery.ts'
-import { queueHostSubagentPrompt } from '@deepseek-ai/dsh-subagent/internal'
+import { deliverChildPrompt, dispatchNudge, type ChildHeaderFacts } from './delivery.ts'
 import { StallTracker, makeHeartbeatReader, ruledStallDeaths, type StallRecord } from './stall.ts'
 import { makeStatusRoute } from './host/routes.ts'
 import { attributeProbeFailure, probeRoute, type ProbeResult } from './v2-probe.ts'
@@ -594,18 +593,8 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
               abort.signal,
             )
           },
-          deliver: async (parent, childId, body) => {
-            const runtime = ctx.get('subagents') as Parameters<typeof queueHostSubagentPrompt>[0] | undefined
-            if (runtime === undefined) throw new Error('subagents runtime unavailable')
-            await queueHostSubagentPrompt(
-              runtime,
-              parent as Parameters<typeof queueHostSubagentPrompt>[1],
-              childId as Parameters<typeof queueHostSubagentPrompt>[2],
-              [{ type: 'text', text: body }] as Parameters<typeof queueHostSubagentPrompt>[3],
-              { kind: 'user', rpcId: `session-revive-${randomUUID()}` } as Parameters<typeof queueHostSubagentPrompt>[4],
-              abort.signal,
-            )
-          },
+          deliver: (parent, childId, body) =>
+            deliverChildPrompt(ctx.get('subagents'), parent, childId, body, abort.signal),
           sent: () => {
             log({ kind: 'log', at: Date.now(), event: 'nudge-sent', sessionId, ...(code === undefined ? {} : { detail: { cause: code } }) })
           },

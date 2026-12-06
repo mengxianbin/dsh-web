@@ -1,5 +1,5 @@
 /**
- * Host pwsh replacement: while this plugin's win_bash tool actually SERVES a
+ * Host pwsh replacement: while this plugin's bash tool actually SERVES a
  * session, the host's own PowerShell tool comes off that session's
  * model-facing surface.
  *
@@ -7,16 +7,16 @@
  * schema says which one to reach for first: a model defaults to the shell it
  * knows, which on Windows is pwsh, so bash-syntax commands keep arriving at a
  * PowerShell that answers them with a syntax error. Hiding pwsh is what makes
- * the preference structural instead of advisory — the ladder is win_bash
+ * the preference structural instead of advisory — the ladder is bash
  * first, and pwsh stays the fallback for the Windows-native work only it can
  * do.
  *
- * WITHDRAWN ONLY WHERE WIN_BASH CAN SERVE. The precondition is "win_bash can
- * serve this session", never "win_bash is mounted". win_bash runs only in a
+ * WITHDRAWN ONLY WHERE THE SHELL CAN SERVE. The precondition is "bash can
+ * serve this session", never "bash is mounted". bash runs only in a
  * danger-full-access session (see ./tool.ts and the measured MSYS limitation in
  * the package README): under any restricted mode it refuses every call before a
  * process is started. Taking pwsh away there would leave the session with NO
- * shell at all — win_bash refuses, and the shell that would have run the
+ * shell at all — bash refuses, and the shell that would have run the
  * command is gone - which is precisely the capability loss this module exists
  * to prevent. So a session keeps its pwsh unless its OWN policy reads
  * danger-full-access.
@@ -24,14 +24,14 @@
  * AN UNREADABLE POLICY IS NOT A YES. When the deployment composes no sandbox
  * policy service, when the service throws, when it answers with a mode outside
  * the closed vocabulary, or when the agent exposes no session to ask about,
- * this module does NOT withdraw: win_bash refuses to run in exactly those
+ * this module does NOT withdraw: bash refuses to run in exactly those
  * deployments, so the session would lose its only usable shell on the strength
  * of a guess that cannot be verified. The failure direction is deliberate and
  * one-way — a session that keeps a shell it did not need is a preference not
  * yet applied; a session that loses the only shell it had cannot run anything.
  *
  * THE MODE CAN CHANGE MID-SESSION. A permission-preset switch appends one
- * `sandbox/mode` event to that session's log, so "can win_bash serve this
+ * `sandbox/mode` event to that session's log, so "can bash serve this
  * session" is not a boot-time fact. The module re-evaluates on the same
  * `internal/dispatch` seam terminal-bash uses for the identical purpose:
  * entering a restricted mode releases the restriction immediately, and
@@ -40,7 +40,7 @@
  * this plugin's scope, and it re-evaluates synchronously — no poll, no timer,
  * nothing on a boot path.
  *
- * WINDOWS ONLY. The ladder this module encodes is a Windows fact: win_bash is
+ * WINDOWS ONLY. The ladder this module encodes is a Windows fact: bash is
  * the pinned MSYS2 shell a Windows session gets, and the host shell beside it
  * is PowerShell. POSIX sessions keep exactly the behavior they had — the
  * host's shell there is bash, which is not on the deny list in any case, and
@@ -49,14 +49,14 @@
  * VISIBILITY ONLY, DELIBERATELY. This module withdraws the tool from the wire
  * and from the generated SDK; it installs no execution guard and no
  * pre-execute denial. A model that has a reason to call pwsh anyway — a
- * Windows-native cmdlet, or a fallback after win_bash failed - must still
+ * Windows-native cmdlet, or a fallback after bash failed - must still
  * reach it, which is the ladder's lower rung. A hard refusal here would trade
  * a preference for a capability loss.
  *
  * SCOPED, NEVER GLOBAL. The restriction is installed through each agent's own
  * scoped tools view (`agent.ctx.tools.restrict`), so it covers exactly the
- * sessions win_bash serves and nothing else in the process. A deployment that
- * mounts no win_bash (a refused gate, a missing payload, a non-Windows host,
+ * sessions bash serves and nothing else in the process. A deployment that
+ * mounts no bash (a refused gate, a missing payload, a non-Windows host,
  * or `replacePwsh: false`) never calls this module at all.
  *
  * TIMING. The host's pwsh is registered by the host's own composition, whose
@@ -75,10 +75,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
 
-/** The host tool this module withdraws while win_bash serves a session. */
+/** The host tool this module withdraws while bash serves a session. */
 export const HOST_PWSH_TOOL = 'pwsh'
 
-/** The one session mode win_bash can actually serve; every other mode refuses. */
+/** The one session mode bash can actually serve; every other mode refuses. */
 export const SERVING_MODE: SandboxMode = 'danger-full-access'
 
 /** Every mode the policy service may answer with. */
@@ -100,7 +100,7 @@ export interface SessionPolicyReader {
    * Resolve one session's effective execution policy.
    * @param request - the session whose own `sandbox/mode` log outranks the
    * deployment default; omitting it answers for the deployment.
-   * @returns the policy whose mode decides whether win_bash can serve it.
+   * @returns the policy whose mode decides whether bash can serve it.
    */
   resolve(request?: { session?: unknown, mode?: SandboxMode }): { mode: SandboxMode }
 }
@@ -109,7 +109,7 @@ export interface SessionPolicyReader {
 interface AgentScopeLike {
   /** The agent's own scoped context, when it exposes one. */
   readonly ctx?: { readonly tools?: ScopedRestrictor }
-  /** The session this agent owns; its mode decides whether win_bash serves it. */
+  /** The session this agent owns; its mode decides whether bash serves it. */
   readonly session?: unknown
 }
 
@@ -145,7 +145,7 @@ export interface PwshReplacementOptions {
    */
   readonly warn?: (message: string) => void
   /**
-   * The authority that decides whether win_bash can serve a session; defaults
+   * The authority that decides whether bash can serve a session; defaults
    * to the deployment's `sandboxPolicy` service. Injectable so a host can hand
    * over an equivalent authority, and so a test can pin the decision without
    * composing a service.
@@ -191,7 +191,7 @@ function policyReader(ctx: Context, injected: SessionPolicyReader | undefined): 
 }
 
 /**
- * Whether win_bash can serve one session, from that session's own policy.
+ * Whether bash can serve one session, from that session's own policy.
  *
  * The SESSION goes into the request on purpose: the service ranks a session's
  * own `sandbox/mode` log above the deployment default, so a read without it
@@ -201,14 +201,14 @@ function policyReader(ctx: Context, injected: SessionPolicyReader | undefined): 
  * treats exactly like 'refuses' — see the module head for why the failure
  * direction is one-way.
  *
- * THE MODE IS NOT THE ONLY THING WIN_BASH REFUSES ON. `tool.ts` also refuses a
+ * THE MODE IS NOT THE ONLY THING THE SHELL REFUSES ON. `tool.ts` also refuses a
  * session with no working directory, and `SessionHeader.cwd` is OPTIONAL in the
  * SDK, so such a session reads as full access here while it cannot run a single
  * command there. That is the same "no shell" state reached without any mode
  * switch, so it is decided here too rather than left to the mode alone.
  * @param read - the policy authority, when one exists.
  * @param session - the session to ask about.
- * @returns what win_bash would do for this session.
+ * @returns what bash would do for this session.
  */
 function servingVerdict(read: SessionPolicyReader | undefined, session: unknown): ServingVerdict {
   if (read === undefined || session === undefined) return 'unknown'
@@ -247,8 +247,8 @@ function visibleNames(ctx: Context, agent: unknown): readonly string[] | undefin
  * Withdraw {@link HOST_PWSH_TOOL} from every session this plugin can serve,
  * and remember how to give it back.
  *
- * Called from the mount path ONLY after win_bash itself registered, so a
- * deployment that ends up without win_bash keeps the host's shell untouched.
+ * Called from the mount path ONLY after bash itself registered, so a
+ * deployment that ends up without bash keeps the host's shell untouched.
  * @param ctx - context carrying tools and the agent registry.
  * @param options - the names to withdraw, the warning sink, and the policy authority.
  */
@@ -299,7 +299,7 @@ export function installPwshReplacement(ctx: Context, options: PwshReplacementOpt
    * Lift one scope's restriction, isolating the callback: this restores a
    * shell the session should have back, so a throwing disposer must not stop
    * the ones after it. The scope stays watched, because the session it belongs
-   * to may still switch back to a mode win_bash can serve.
+   * to may still switch back to a mode bash can serve.
    * @param scope - the agent scope to release.
    */
   const release = (scope: AgentScopeLike): void => {
@@ -327,7 +327,7 @@ export function installPwshReplacement(ctx: Context, options: PwshReplacementOpt
 
   /**
    * Bring one scope to the state its session's policy asks for: withdraw pwsh
-   * when win_bash can serve that session, release it otherwise.
+   * when bash can serve that session, release it otherwise.
    *
    * The visible surface is read before restricting because `restrict()` refuses a
    * name the registry does not know as a global tool — and "not registered yet"
@@ -345,10 +345,10 @@ export function installPwshReplacement(ctx: Context, options: PwshReplacementOpt
       // pwsh stays visible, which an operator may otherwise read as this
       // replacement being broken.
       warnOnce('dsh-win-bash: the sandbox policy of a session could not be resolved, so the host pwsh tool stays'
-        + ' visible beside win_bash there (win_bash refuses every call in a session whose mode is unknown).')
+        + ' visible beside bash there (bash refuses every call in a session whose mode is unknown).')
     }
     if (verdict !== 'serves') {
-      // win_bash refuses this session, so its pwsh is the only shell it has.
+      // bash refuses this session, so its pwsh is the only shell it has.
       release(scope)
       return
     }
@@ -357,7 +357,7 @@ export function installPwshReplacement(ctx: Context, options: PwshReplacementOpt
     if (names.length === 0) return
     const restrict = scope.ctx?.tools?.restrict
     if (typeof restrict !== 'function') {
-      warnOnce('dsh-win-bash: this deployment exposes no scoped tools view, so the host pwsh tool stays visible beside win_bash.')
+      warnOnce('dsh-win-bash: this deployment exposes no scoped tools view, so the host pwsh tool stays visible beside bash.')
       return
     }
     // Reserve the slot BEFORE restricting: the registry emits `tools/change` for
@@ -370,12 +370,12 @@ export function installPwshReplacement(ctx: Context, options: PwshReplacementOpt
     } catch (error) {
       record.dispose = undefined
       warnOnce('dsh-win-bash: the host pwsh tool could not be withdrawn from this session ('
-        + messageOf(error) + '); pwsh stays visible beside win_bash.')
+        + messageOf(error) + '); pwsh stays visible beside bash.')
       return
     }
     if (typeof dispose !== 'function') {
       record.dispose = undefined
-      warnOnce('dsh-win-bash: the tool registry did not confirm the pwsh restriction, so pwsh stays visible beside win_bash.')
+      warnOnce('dsh-win-bash: the tool registry did not confirm the pwsh restriction, so pwsh stays visible beside bash.')
       return
     }
     record.dispose = dispose as () => void

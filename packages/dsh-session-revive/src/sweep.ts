@@ -398,6 +398,9 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
     let revived = 0
     let parked = 0
     let confirmedClosed = 0
+    // Rows skipped because a live Owner is attached AND actually driving a
+    // turn (raw tail open). An attach alone never lands here — see the guard
+    // below (revive-attach-sweep-1206).
     let attached = 0
     if (readEvents !== undefined) {
       for (const row of candidates) {
@@ -437,9 +440,17 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
             continue
           }
         }
-        // The row may have been attached between list and read (a human
-        // opening it resumes the turn away); never double-drive a live owner.
-        if (deps.isAttached(row.sessionId)) {
+        // The row may have been attached between list and read — but an
+        // attach alone only resumes the Agent, it does NOT open a turn
+        // (browser auto re-attach at boot pulls the Agent up idle: measured
+        // 2026-12-06 13:09 — session-d22d85fc attached 13:09:24, its next
+        // `turn/start` only at 13:33:44). So the skip needs BOTH: a live
+        // Owner attached AND the raw tail proving a turn is really open.
+        // Attached-idle (no open turn) keeps riding the decide chain below —
+        // it is not someone's live work, and parking it there was the
+        // revive-attach-sweep-1206 red-light hang. Never double-drive a
+        // session whose turn is actually running.
+        if (scan.open && deps.isAttached(row.sessionId)) {
           attached += 1
           continue
         }

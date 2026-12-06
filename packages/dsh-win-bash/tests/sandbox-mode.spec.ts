@@ -1,5 +1,5 @@
 /**
- * Sandbox-mode contract: win_bash runs ONLY in a danger-full-access session.
+ * Sandbox-mode contract: bash runs ONLY in a danger-full-access session.
  *
  * WHY THIS IS A DECLARATION AND NOT A CONFINEMENT. A restricted session would
  * have to spawn the pinned payload through the sandbox provider's confine step,
@@ -176,7 +176,7 @@ describe('the sandbox mode declaration', () => {
     const message = await foregroundOutcome(tool, shells)
     // Then the same declaration refuses it, and the refusal points at the
     // native shell that IS confined rather than leaving the caller without a
-    // route. win_bash is the PREFERRED shell, not the only one: every refusal
+    // route. bash is the PREFERRED shell, not the only one: every refusal
     // has to say where the command can run instead.
     expect(message).toContain('SANDBOX_UNSUPPORTED')
     expect(message).toContain('pwsh')

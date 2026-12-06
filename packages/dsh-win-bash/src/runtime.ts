@@ -214,7 +214,7 @@ export function resolveRuntime(
     return {
       code: 'unsupported-platform',
       message:
-        'win_bash requires Windows: the vendored payload is a Git for Windows MinGit build for '
+        'the bash tool requires Windows: the vendored payload is a Git for Windows MinGit build for '
         + RUNTIME_PLATFORM
         + ' and there is no PATH fallback.',
     }
@@ -222,7 +222,7 @@ export function resolveRuntime(
   if (host.arch !== RUNTIME_ARCH) {
     return {
       code: 'unsupported-arch',
-      message: 'win_bash currently ships only the ' + RUNTIME_ARCH + ' payload; this host is ' + host.arch + '.',
+      message: 'the bash tool currently ships only the ' + RUNTIME_ARCH + ' payload; this host is ' + host.arch + '.',
     }
   }
   const bash = bashPath(packageRoot)
@@ -258,7 +258,7 @@ export function resolveRuntime(
         + first.expected.slice(0, 12)
         + ', found '
         + first.actual.slice(0, 12)
-        + '). Reinstall the package; win_bash will not run an unverified payload.',
+        + '). Reinstall the package; the bash tool will not run an unverified payload.',
     }
   }
   return { bash, bin: binDir(packageRoot) }

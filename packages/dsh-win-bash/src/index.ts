@@ -1,7 +1,7 @@
 /**
  * Host-half entry for the dsh-win-bash plugin.
  *
- * The plugin owns exactly one model-facing capability — the win_bash tool over
+ * The plugin owns exactly one model-facing capability — the bash tool over
  * a per-session persistent bash process — and nothing else. It registers no
  * settings section, no HTTP route and no browser half: the Host renders the
  * configuration form for this row from the exported Config schema.
@@ -13,7 +13,7 @@
  * and on a Windows host that is not x64, because no PATH bash is ever used as
  * a substitute.
  *
- * Availability gate: win_bash serves sessions that run the LiangShen (梁神)
+ * Availability gate: bash serves sessions that run the LiangShen (梁神)
  * preset, so its registration follows that preset's DECLARATION in the
  * harness's agent-preset registry — declared means registered, undeclared
  * means the tool is never registered and one info line says why. The gate's
@@ -21,11 +21,11 @@
  * registers. See ./gate.ts for the API the gate reads and the timing
  * constraints it satisfies.
  *
- * Host shell replacement: once win_bash is registered, the host's own pwsh
- * tool is withdrawn from each session win_bash can actually SERVE - the
+ * Host shell replacement: once bash is registered, the host's own pwsh
+ * tool is withdrawn from each session bash can actually SERVE - the
  * sessions whose own sandbox mode is danger-full-access - so their command work
  * goes to bash rather than to the shell a model already knows. A session in any
- * other mode keeps its pwsh, because win_bash refuses to run there and pwsh is
+ * other mode keeps its pwsh, because bash refuses to run there and pwsh is
  * then the only shell it has. Windows only, visibility only, per agent scope,
  * and re-evaluated when a session switches mode; see ./pwsh-replacement.ts for
  * why it is neither global nor an execution denial.
@@ -132,24 +132,24 @@ export function gateRefusalMessage(outcome: GateOutcome): string {
     ? '; the host plugin tree did not settle in time, so the roster was read during boot'
     : ''
   if (outcome.reason === 'registry-absent') {
-    return 'win_bash was not registered (syncWithLiangShen is on and this deployment publishes no agent-preset registry,'
+    return 'bash was not registered (syncWithLiangShen is on and this deployment publishes no agent-preset registry,'
       + ' so a preset with id ' + LIANGSHEN_PRESET_ID + ' cannot be declared)' + settleNote
   }
   if (outcome.reason === 'registry-unreadable') {
-    return 'win_bash was not registered (syncWithLiangShen is on and the agent-preset registry roster could not be read)'
+    return 'bash was not registered (syncWithLiangShen is on and the agent-preset registry roster could not be read)'
       + settleNote
   }
-  return 'win_bash was not registered (syncWithLiangShen is on and no preset with id '
+  return 'bash was not registered (syncWithLiangShen is on and no preset with id '
     + LIANGSHEN_PRESET_ID + ' is declared; enable the dsh-liangshen plugin row, or set syncWithLiangShen to false to'
     + ' register this shell without the preset)' + settleNote
 }
 
 /**
- * Register the win_bash tool and its per-session shell registry on the calling
+ * Register the bash tool and its per-session shell registry on the calling
  * fiber. Called only once per fiber: the caller decides whether to call at all.
  *
  * The host pwsh replacement is installed from HERE and not from the gate or
- * apply, because its precondition is exactly "win_bash is now on the wire": a
+ * apply, because its precondition is exactly "bash is now on the wire": a
  * deployment whose gate refused, whose payload failed verification, or that
  * runs on a POSIX host never reaches this function and therefore never touches
  * the host's shell.
@@ -169,7 +169,7 @@ export function registerWinBash(ctx: Context, config: WinBashConfig, runtime: Ru
       // would otherwise keep hosting with nobody able to talk to them.
       await shells.disposeAll('the dsh-win-bash plugin was unloaded')
     }
-  }, 'dsh-win-bash: win_bash tool and its persistent shells')
+  }, 'dsh-win-bash: bash tool and its persistent shells')
 
   // One session's shell dies with that session. The agent object is the key,
   // so a session whose agent is torn down (row removal, reload) releases its
@@ -239,7 +239,7 @@ export async function mountWithGate(
     try {
       registerWinBash(ctx, config, runtime)
     } catch (error) {
-      ctx.logger?.error?.('dsh-win-bash: win_bash could not be registered: '
+      ctx.logger?.error?.('dsh-win-bash: bash could not be registered: '
         + (error instanceof Error ? error.message : String(error)))
     }
   }
@@ -257,7 +257,7 @@ export async function mountWithGate(
     // escaping as an unhandled rejection, which the host's fail-loud guard
     // turns into a whole-process kill.
     if (closed) return
-    ctx.logger?.warn?.('dsh-win-bash: win_bash was not registered (the LiangShen availability gate failed: '
+    ctx.logger?.warn?.('dsh-win-bash: bash was not registered (the LiangShen availability gate failed: '
       + (error instanceof Error ? error.message : String(error)) + ')')
     return
   }
@@ -266,7 +266,7 @@ export async function mountWithGate(
     ctx.logger?.info?.('dsh-win-bash: ' + gateRefusalMessage(outcome))
     return
   }
-  mount('dsh-win-bash: win_bash registered (the ' + LIANGSHEN_PRESET_ID + ' preset is declared)')
+  mount('dsh-win-bash: bash registered (the ' + LIANGSHEN_PRESET_ID + ' preset is declared)')
 }
 
 /**
@@ -280,7 +280,7 @@ export function apply(ctx: Context, config?: WinBashConfigInput): void {
   if ('code' in runtime) {
     // Refusing the mount is the point: there is no fallback shell, and a
     // mounted tool that always errors is worse than an honest absence.
-    ctx.logger?.warn?.('dsh-win-bash: win_bash was not mounted (' + runtime.code + '): ' + runtime.message)
+    ctx.logger?.warn?.('dsh-win-bash: bash was not mounted (' + runtime.code + '): ' + runtime.message)
     return
   }
   let resolved: WinBashConfig

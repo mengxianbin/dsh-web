@@ -87,7 +87,7 @@ function fakeRuntime(ledgerPath: string): { runtime: SubprocessRuntime, settle: 
     },
     resolveExecutable: async (command: string) => command,
     terminalEnvironment: async () => ({ platform: 'windows' as const }),
-    spawnTerminal: () => { throw new Error('win_bash never allocates a terminal') },
+    spawnTerminal: () => { throw new Error('bash never allocates a terminal') },
   } as unknown as SubprocessRuntime
   return { runtime, settle: () => { settleOutcome?.({ exitCode: 0, signal: null }) } }
 }
