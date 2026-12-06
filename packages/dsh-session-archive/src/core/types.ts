@@ -145,6 +145,11 @@ export type HandoffQuestion =
  * would block is the pending T2 ruling (判据本体归用户, ask 已出) — until it
  * lands, the 可归档公式 is deliberately untouched and `block` must not be
  * read as "this can already refuse an archive". 拍定后另开一腿实现 block.
+ *
+ * 落点更新 (archive-handoff-gate-1206): the 拍定 landed as the archive
+ * gate's `handoffEnforce` switch (default **OFF**) — enforcement lives on
+ * the gate's admission decision, not on this request echo, so `block` keeps
+ * echoing report on the seal-check face while the gate decides separately.
  */
 export type HandoffMode = 'report' | 'block'
 
@@ -211,9 +216,29 @@ export interface SealCheckResult {
    * asked for them (`handoff: true` — the row-light pulls never ask, so they
    * pay no reader spawn; see {@link HandoffMode} for the report/block switch).
    * Additive: the four-tuple fields above keep their exact semantics, and the
-   * archive gate never reads this field (⛔ 不改可归档公式).
+   * the archive gate never reads this field (it computes its own reading
+   * through the same seam when `handoffEnforce` resolves ON —
+   * archive-handoff-gate-1206; the default OFF keeps the 可归档公式 on the
+   * four-tuple exactly as before).
    */
   readonly handoff?: HandoffReading
+  /**
+   * Report-only mirror of {@link HandoffReading.verdict} on the row itself
+   * (archive-handoff-gate-1206, 只报不拦): present exactly when `handoff`
+   * is, so a consumer reads the flat verdict without digging into the
+   * reading. Pure copy — the four-tuple `verdict`/`detail` above keep their
+   * semantics untouched.
+   */
+  readonly handoffVerdict?: HandoffReading['verdict']
+  /**
+   * Enforcement preview (report-only, archive-handoff-gate-1206): `true`
+   * exactly when the handoff verdict is RED or UNKNOWN — i.e. the
+   * enforcement leg WOULD refuse this row if `handoffEnforce` were ON.
+   * A pure function of {@link handoffVerdict}; ⛔ the gate never reads it,
+   * so under the default OFF a `wouldBlock: true` row still archives on the
+   * four-tuple path (只报不拦, and a test pins that).
+   */
+  readonly wouldBlock?: boolean
 }
 
 /**

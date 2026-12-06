@@ -52,7 +52,7 @@ import { mayArchive, readIdentityTable, resolveActorClass, type IdentityClass } 
 import { readFreezeControls, readManaged, resolveManaged, writeManaged, type FreezeControlMap, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { computeFourTuple, createVerdictSources, fourTupleRefOf, unresolvedReadings, type ArchiveVerdict, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
-import { HANDOFF_DEFAULT, assembleHandoff, readHandoff, runHandoffReader, type HandoffRunner } from './handoff.ts'
+import { HANDOFF_DEFAULT, HANDOFF_ENFORCE_DEFAULT, assembleHandoff, readHandoff, runHandoffReader, type HandoffRunner } from './handoff.ts'
 import { DirIndexCache } from './dir-index-cache.ts'
 import { AsyncTtlMemo } from './ttl-memo.ts'
 import { InventoryResponseCache, type InventoryResponseServe } from './inventory-response-cache.ts'
@@ -144,6 +144,41 @@ export interface ArchiveGate {
    * the reason here is always real words (裁定③: force 一视同仁 + 真实理由).
    */
   force?: { readonly reason: string }
+  /**
+   * Enforcement switch for the handoff readings (执行面,
+   * archive-handoff-gate-1206). Absent = {@link HANDOFF_ENFORCE_DEFAULT}
+   * (**OFF** = 只报不拦: the seal-required decision walks the four-tuple
+   * path byte-identically, zero reader spawn). ON = the admission decision
+   * reads the row's handoff verdict — GREEN admits, RED and UNKNOWN
+   * (fail-closed) refuse with `seal-required` — computed through the SAME
+   * {@link HandoffRunner} seam and spawn the readings face uses (⛔ no new
+   * spawn point; it runs only on a row that is about to pass the four-tuple
+   * gate). `force` still overrides everything (the human channel), and the
+   * four-tuple `verdict`/`detail`/行灯/台账/stopTurn paths stay read-only
+   * consumers (foldFourTuple 语义零改).
+   */
+  readonly handoffEnforce?: boolean
+}
+
+/** The actionable receipt for a handoff-red refusal (执行面, archive-handoff-gate-1206); UNKNOWN carries no remedy (查不清不是动作能修的), same doctrine as the four-tuple receipt. */
+const HANDOFF_REMEDY = '交接读数红（两层总纲任一问 fail）：按弹窗 criteria 逐维补齐交接后重试；确需强归走 force+reason。'
+
+/**
+ * The `seal-required` receipt for a refusal the handoff verdict decided
+ * (执行面, archive-handoff-gate-1206): the four-tuple grouping stays the
+ * receipt for every refusal the four-tuple itself explains (its
+ * `TUPLE_REMEDIES` remedy rides along untouched); a row the
+ * four-tuple would have ADMITTED gets this receipt instead — the refusing
+ * face mapped onto the C2 vocabulary (RED → `UNSEALED`, UNKNOWN →
+ * `UNKNOWN`, fail-closed) with machine details no `TUPLE_REMEDIES` key
+ * matches (⚠️ deliberate: that table stays four-tuple-only data, 零改).
+ * @param handoff - the assembled reading whose verdict refused.
+ * @returns the receipt the caller surfaces on `skipped / seal-required`.
+ */
+function handoffRefOf(handoff: HandoffReading): SealRef {
+  return handoff.verdict === 'RED'
+    ? { verdict: 'UNSEALED', detail: 'handoff-red', remedy: HANDOFF_REMEDY }
+    : { verdict: 'UNKNOWN', detail: 'handoff-unknown' }
 }
 
 /** One row of the `POST /archive-override` response: the entry as written (contract C4). */
@@ -545,6 +580,7 @@ export class ArchiveService {
    * (pre-write, outside its try/catch) and must never reach the caller.
    */
   private notifyArchiveChanged(): void {
+    // oxlint-disable-next-line unicorn/no-useless-spread -- 抄表迭代：listener() 内可能增删订阅，防遍历中变更（形态清账，语义保真）
     for (const listener of [...this.archiveEventSubscribers]) {
       try {
         listener()
@@ -1203,10 +1239,21 @@ export class ArchiveService {
     // a missing id still gets a reading, never an absent field). 批3 归位:
     // the reading is assembled from the reader answer + this row's four-tuple
     // (§⑦ — 四元组降为 Q1/Q2/Q4 数据源, verdict = 两层二值 AND; row.verdict 不动).
-    return Promise.all(rows.map(async (row): Promise<ArchiveVerdict> => ({
-      ...row,
-      handoff: await this.readHandoffFor(row, mode),
-    })))
+    // 执行面只报面 (archive-handoff-gate-1206): the flat `handoffVerdict` +
+    // `wouldBlock` report fields ride the reading — pure functions of its
+    // verdict, ⛔ never read back by the gate (default OFF = 只报不拦), so a
+    // `wouldBlock: true` row still archives on today's four-tuple path.
+    // oxlint-disable-next-line oxc/no-map-spread -- 行级字段增补（不可变拷贝），批2 既有形态（形态清账，语义零改）
+    return Promise.all(rows.map(async (row): Promise<ArchiveVerdict> => {
+      const handoff = await this.readHandoffFor(row, mode)
+      const reported: ArchiveVerdict = {
+        ...row,
+        handoff,
+        handoffVerdict: handoff.verdict,
+        wouldBlock: handoff.verdict !== 'GREEN',
+      }
+      return reported
+    }))
   }
 
   /**
@@ -1295,6 +1342,9 @@ export class ArchiveService {
    * automatic cycle). The four-tuple verdict stays `sessionVerdict`'s
    * (门 = 现算): this helper only FOLDS it, so a standard change upstream
    * lands on every leg at once — ⛔ no imported judge, no copied criterion.
+   * Enforcement leg (archive-handoff-gate-1206): with `handoffEnforce` ON
+   * the green-tier admission additionally reads the handoff verdict (see
+   * the branch below); OFF (default) walks the four-tuple path untouched.
    * @param id - canonical session id.
    * @param gate - the {@link ArchiveGate} the caller passed (may carry `force`).
    * @param memo - per-request source dedup (never crosses a request).
@@ -1321,6 +1371,18 @@ export class ArchiveService {
       return { refused: false, forced: true, reason: gate.force.reason, seal: sealMarker(seal), stopTurn: false }
     }
     if (isGreenSeal(seal.verdict)) {
+      // Enforcement leg (执行面, archive-handoff-gate-1206): the switch
+      // resolves ON → the ADMISSION decision reads the handoff verdict —
+      // GREEN admits, RED refuses, UNKNOWN fail-closed refuses. The spawn
+      // runs only HERE (a row about to be admitted) through the readings
+      // face's own seam/runner — ⛔ no new spawn point; OFF (default) skips
+      // this block entirely, so the four-tuple path is untouched. The
+      // four-tuple verdict stays the read-only source below for stopTurn,
+      // the ledger marker and the行灯 — foldFourTuple 语义零改.
+      if ((gate.handoffEnforce ?? HANDOFF_ENFORCE_DEFAULT) === true) {
+        const handoff = await this.readHandoffFor(seal, 'block')
+        if (handoff.verdict !== 'GREEN') return { refused: true, seal: handoffRefOf(handoff) }
+      }
       // Green tier: archives exactly as before — no seal field.
       return { refused: false, forced: false, stopTurn: seal.verdict === 'DONE' || seal.verdict === 'N_A' }
     }
@@ -1567,6 +1629,7 @@ export class ArchiveService {
           // The registry records the harness's native id spelling; rows and
           // ledger keys stay canonical. `stopTurn` reaches the wrapper's 加固A
           // activity check (turn family alone) before any stop is ordered.
+          // oxlint-disable-next-line eslint/no-await-in-loop -- 逐 id 顺序归档（busy 登记 → 归档 → 台账写入按 id 串行是设计；批内不连坐由上层判据保证）
           await archiveSession(this.ctx, state.nativeId ?? id, { stopTurn })
           this.ledger.entries[id] = {
             archivedAt: now,
@@ -1922,6 +1985,7 @@ export class ArchiveService {
     return {
       archiveCandidates,
       deleteCandidates: plan.targets
+        // oxlint-disable-next-line oxc/no-map-spread -- 条件字段增补（不可变拷贝），预览行构造既有形态（形态清账，语义保真）
         .map((id) => {
           const row = built.rows.find((entry) => entry.id === id)
           return { id, archivedAt: row?.archivedAt ?? 0, ...(row?.sizeBytes !== undefined ? { sizeBytes: row.sizeBytes } : {}) }
@@ -2037,6 +2101,7 @@ export class ArchiveService {
       }
       this.busy.add(id)
       try {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- 逐 id 顺序归档（与 archive() 同款：busy → 归档 → 台账按 id 串行是设计）
         await archiveSession(this.ctx, nativeIds[id] ?? id, { stopTurn })
         this.ledger.entries[id] = {
           archivedAt: now,

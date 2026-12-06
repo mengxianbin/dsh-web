@@ -74,6 +74,20 @@ export const HANDOFF_TIMEOUT_MS = 4_000
 export const HANDOFF_DEFAULT = false
 
 /**
+ * Default of the archive gate's `handoffEnforce` switch (执行面,
+ * archive-handoff-gate-1206): **OFF** — seal-required keeps deciding on the
+ * four-tuple and the handoff readings only report (`handoffVerdict` /
+ * `wouldBlock` ride the seal-check response). Flipping this to `true` is the
+ * reserved 翻闸 action (T2 归用户, 本单不执行、不改默认): the gate's admission
+ * decision then reads the handoff verdict — GREEN admits, RED and UNKNOWN
+ * (fail-closed) refuse with `seal-required`. Cost shape is bounded either
+ * way: the reader spawn happens only when the switch resolves ON *and* the
+ * row is about to pass the four-tuple gate (the readings face's own seam —
+ * ⛔ no new spawn point, and OFF spawns nothing new at all).
+ */
+export const HANDOFF_ENFORCE_DEFAULT = false
+
+/**
  * The spawn seam: one session id + its workspace root → the reader's raw
  * stdout. Specs inject fakes (a RED answer, a hang, a garbage stream) so the
  * fail-closed paths are covered without python on the test path.
@@ -330,9 +344,9 @@ export interface AssembleOptions {
  * @returns GREEN | RED | UNKNOWN.
  */
 function aggregateFace(criteria: readonly HandoffCriterion[]): HandoffReading['verdict'] {
-  const states = criteria.map((row) => row.state)
-  if (states.includes('fail')) return 'RED'
-  if (states.includes('unreadable')) return 'UNKNOWN'
+  const states = new Set(criteria.map((row) => row.state))
+  if (states.has('fail')) return 'RED'
+  if (states.has('unreadable')) return 'UNKNOWN'
   if (criteria.some((row) => row.layer === 'session' && row.state === 'pass')) return 'GREEN'
   return 'UNKNOWN'
 }
