@@ -1,10 +1,17 @@
 /**
- * The model-facing win_bash tool.
+ * The model-facing bash tool.
  *
- * Named win_bash and not bash on purpose: the host already mounts its own
- * bash-family tools (bash, pwsh), and a name collision would either be a
- * duplicate-registration failure or, worse, silently replace the host's tool.
- * This tool is additional capability, not a replacement.
+ * Named `bash` on purpose since the 2026-12-05 rename (toolname-normalize-1205,
+ * 甲案): models reach for `bash` first, and against the former registration
+ * (this plugin's old tool name, retired by the rename) every such call
+ * answered UNKNOWN_TOOL (117 cases measured in 72h, each costing a
+ * self-correction round), so the registered name now matches the model's
+ * prior. This deployment mounts no host tool under that
+ * name — the native tool-bash path is disabled on win32 (乙案 judged dead
+ * 2026-12-05: its win32 executor is a pwsh sandbox) — and the host's pwsh is
+ * withdrawn from a session while this tool serves it (see
+ * ./pwsh-replacement.ts), so a served session carries exactly this shell plus
+ * the pwsh fallback ladder the description spells out.
  *
  * Permission: the sandbox-policy service is read for the CALLING SESSION, since
  * a session's own mode log outranks the deployment default. A session in a
@@ -22,8 +29,8 @@ import { BACKGROUND_STDERR_BYTES, BACKGROUND_STDOUT_BYTES, startBackgroundJob } 
 import type { WinBashConfig } from './config.ts'
 import { shellArgv, shellEnvironment, shellTempDir, type ShellRegistry } from './shell.ts'
 
-/** The registered tool name. Deliberately not bash. */
-export const WIN_BASH_TOOL = 'win_bash'
+/** The registered tool name: `bash` since the 2026-12-05 rename (toolname-normalize-1205). */
+export const WIN_BASH_TOOL = 'bash'
 
 /** Every sandbox mode a session may run under. */
 const SANDBOX_MODES: readonly SandboxMode[] = ['read-only', 'workspace-write', 'danger-full-access']
@@ -60,12 +67,12 @@ interface PolicyResolver {
 function assertUnconfined(policy: SandboxExecutionPolicy): void {
   if (policy.mode === SUPPORTED_MODE) return
   throw new Error(
-    'SANDBOX_UNSUPPORTED: win_bash runs only under ' + SUPPORTED_MODE + ', and this session is in ' + policy.mode
+    'SANDBOX_UNSUPPORTED: bash runs only under ' + SUPPORTED_MODE + ', and this session is in ' + policy.mode
     + ' mode. The pinned MSYS2 bash cannot start under a restricted token (it dies before main with'
     + ' NtCreateDirectoryObject 0xC0000022), so no bash command can run inside that boundary.'
     + ' Run the command with the host pwsh tool instead: it is the native shell for this platform, it IS confined, and it'
-    + ' stays on this session surface whenever win_bash cannot serve the session. win_bash is the preferred shell, not the'
-    + ' only one. Switching this session to ' + SUPPORTED_MODE + ' brings win_bash back.',
+    + ' stays on this session surface whenever bash cannot serve the session. bash is the preferred shell, not the'
+    + ' only one. Switching this session to ' + SUPPORTED_MODE + ' brings bash back.',
   )
 }
 
@@ -106,7 +113,7 @@ export function normalizeWorkdir(path: string): string {
 export function clampTimeout(requested: number | undefined, configured: number): number {
   if (requested === undefined) return configured
   if (!Number.isSafeInteger(requested) || requested <= 0) {
-    throw new Error('win_bash: timeoutMs must be a positive whole number of milliseconds.')
+    throw new Error('bash: timeoutMs must be a positive whole number of milliseconds.')
   }
   return Math.min(requested, configured)
 }
@@ -218,7 +225,7 @@ export function truncationNotice(
 ): string | undefined {
   if (!flags.truncated && !flags.lostHead && !flags.overflow) return undefined
   const parts = [
-    '[win_bash: ' + stream + ' was truncated, only the last ' + byteLength(visible).toString() + ' bytes are shown',
+    '[bash: ' + stream + ' was truncated, only the last ' + byteLength(visible).toString() + ' bytes are shown',
   ]
   if (flags.lostHead || flags.truncated) parts.push('; the beginning was dropped')
   if (flags.overflow) parts.push('; a middle window was dropped by the frame watch limit')
@@ -300,13 +307,13 @@ function resolvePolicy(ctx: Context, agent: unknown): SandboxExecutionPolicy | u
   const session = (agent as { session?: unknown } | undefined)?.session
   const policy = service.resolve(session === undefined ? {} : { session })
   if (!SANDBOX_MODES.includes(policy.mode) || typeof policy.workspaceRoot !== 'string') {
-    throw new Error('win_bash: the sandbox policy service returned an invalid policy; no command was started.')
+    throw new Error('bash: the sandbox policy service returned an invalid policy; no command was started.')
   }
   return policy
 }
 
 /**
- * Build the win_bash tool bound to one payload and one shell registry.
+ * Build the bash tool bound to one payload and one shell registry.
  * @param ctx - host context carrying the optional sandbox and job services.
  * @param config - the resolved plugin configuration.
  * @param runtime - absolute shell and payload paths.
@@ -332,7 +339,7 @@ export function buildWinBashTool(
         type: 'string',
         required: true,
         description:
-          "The bash command to run in this session's persistent shell. Any number of lines; the working directory and exported variables from earlier win_bash calls are still in effect.",
+          "The bash command to run in this session's persistent shell. Any number of lines; the working directory and exported variables from earlier bash calls are still in effect.",
       },
       workdir: {
         type: 'string',
@@ -387,18 +394,18 @@ export function buildWinBashTool(
     async execute(args, exec) {
       const agent = exec.agent
       if (agent === undefined) {
-        throw new Error('win_bash needs an owning agent session: the persistent shell belongs to the session that calls it.')
+        throw new Error('bash needs an owning agent session: the persistent shell belongs to the session that calls it.')
       }
       const cwd = sessionCwd(agent)
       if (cwd === undefined) {
-        throw new Error('win_bash needs a calling session with a working directory.')
+        throw new Error('bash needs a calling session with a working directory.')
       }
       const policy = resolvePolicy(ctx, agent)
       if (policy === undefined) {
         throw new Error(
-          'win_bash: the deployment serves no sandbox policy service, so this command has no authoritative permission mode'
+          'bash: the deployment serves no sandbox policy service, so this command has no authoritative permission mode'
           + ' and will not run. Use the host pwsh tool instead: it is the native shell for this platform and remains available'
-          + ' whenever win_bash cannot serve a call.',
+          + ' whenever bash cannot serve a call.',
         )
       }
       // Before anything is spawned or registered: a restricted session is told
@@ -417,17 +424,17 @@ export function buildWinBashTool(
       if (args.run_in_background === true) {
         if (!config.enableRunInBackground) {
           throw new Error(
-            'win_bash: run_in_background is disabled for this deployment (enableRunInBackground: false),'
+            'bash: run_in_background is disabled for this deployment (enableRunInBackground: false),'
             + ' so this call was not started.',
           )
         }
         const registry = readJobRegistry(ctx)
         if (registry === undefined) {
           throw new Error(
-            'BACKGROUND_UNAVAILABLE: this deployment composes no background job registry (ctx.jobs), so win_bash cannot'
+            'BACKGROUND_UNAVAILABLE: this deployment composes no background job registry (ctx.jobs), so bash cannot'
             + ' register a background command. This call was not run in the foreground instead. Run it without'
             + ' run_in_background, or start it in the background with the host pwsh tool, which is the native shell for'
-            + ' this platform and stays available whenever win_bash cannot serve a call.',
+            + ' this platform and stays available whenever bash cannot serve a call.',
           )
         }
         const jobId = startBackgroundJob({
@@ -470,12 +477,12 @@ export function buildWinBashTool(
           title: args.command,
           kind: 'execute' as const,
           rawInput: args.command,
-          content: [{ type: 'text' as const, text: 'background command (win_bash)' }],
+          content: [{ type: 'text' as const, text: 'background command (bash)' }],
         }
       : {
           card: 'terminal' as const,
           title: args.command,
-          description: 'persistent bash (win_bash)',
+          description: 'persistent bash (bash)',
         },
   })
 }

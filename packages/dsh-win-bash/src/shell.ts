@@ -322,13 +322,13 @@ export interface ShellResult {
 /**
  * The fallback every failure here points at.
  *
- * win_bash is the PREFERRED shell on Windows, not the only one: whenever it
+ * bash is the PREFERRED shell on Windows, not the only one: whenever it
  * cannot serve a call the native shell tool takes over, and a failure that did
  * not say so would leave the model retrying a shell that is not coming back
  * instead of switching to the one that works.
  */
 export const NATIVE_FALLBACK_HINT = ' Use the host pwsh tool instead: it is the native shell for this platform'
-  + ' and remains available whenever win_bash cannot serve a call.'
+  + ' and remains available whenever bash cannot serve a call.'
 
 /** Failure raised when the shell cannot serve a call. */
 export class ShellUnavailableError extends Error {
@@ -611,7 +611,7 @@ export class ShellRegistry {
         await this.dispose(owner, 'the tool call was aborted')
         throw new ShellUnavailableError(
           'aborted',
-          'The win_bash call was aborted and its persistent shell was stopped. The next call starts a fresh shell, '
+          'The bash call was aborted and its persistent shell was stopped. The next call starts a fresh shell, '
           + 'so shell state changed before this call was aborted is gone.',
         )
       }
@@ -638,11 +638,11 @@ export class ShellRegistry {
           throw new ShellUnavailableError(
             'shell-exited',
             'The persistent bash shell exited without reporting a status, so this command did not complete. '
-            + 'The next win_bash call starts a fresh shell in the session workspace with a new current directory and environment.',
+            + 'The next bash call starts a fresh shell in the session workspace with a new current directory and environment.',
           )
         }
         const visibleErr = stderr.visible(budget.stderrBytes)
-        const note = '[the command ended the persistent bash process; the next win_bash call starts a fresh shell]'
+        const note = '[the command ended the persistent bash process; the next bash call starts a fresh shell]'
         return {
           stdout: partial.text,
           stderr: visibleErr.text === '' ? note : visibleErr.text + '\n' + note,
@@ -660,7 +660,7 @@ export class ShellRegistry {
         await this.dispose(owner, 'the command exceeded its time budget')
         const visibleErr = stderr.visible(budget.stderrBytes)
         const note = '[timed out after ' + budget.timeoutMs.toString()
-          + 'ms; the persistent shell was stopped, so the next win_bash call starts a fresh shell]'
+          + 'ms; the persistent shell was stopped, so the next bash call starts a fresh shell]'
         const partial = tailBytes(recoverPartial(frame.text, marker), budget.stdoutBytes)
         if (partial.truncated) stdout.markCut()
         resume()
@@ -745,11 +745,11 @@ export class ShellRegistry {
       if (shell.exited) {
         throw new ShellUnavailableError(
           'shell-exited',
-          'The vendored bash exited during startup, so win_bash cannot run commands in this session.' + NATIVE_FALLBACK_HINT,
+          'The vendored bash exited during startup, so bash cannot run commands in this session.' + NATIVE_FALLBACK_HINT,
         )
       }
       if (signal?.aborted === true) {
-        throw new ShellUnavailableError('aborted', 'The win_bash call was aborted while the persistent shell was starting.')
+        throw new ShellUnavailableError('aborted', 'The bash call was aborted while the persistent shell was starting.')
       }
       stdout.drain(shell.handle, 256 * 1024)
       const outcome = parseFrame(stdout.text(), marker, true)

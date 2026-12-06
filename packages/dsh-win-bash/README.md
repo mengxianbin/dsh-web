@@ -4,7 +4,7 @@ English | [中文](README.zh.md)
 
 A pinned, private bash for Windows x64 DSH sessions. The plugin ships its own
 Git for Windows MinGit payload, keeps one persistent bash process per session
-behind the `win_bash` tool, and never falls back to a bash found on `PATH`.
+behind the `bash` tool, and never falls back to a bash found on `PATH`.
 
 ## Why
 
@@ -21,9 +21,11 @@ session is what makes that true.
 
 ## What it does
 
-- Registers ONE model-facing tool, `win_bash`. The name is deliberately not
-  `bash`: the host already mounts its own bash-family tools, and sharing a
-  name would replace or be replaced, silently either way.
+- Registers ONE model-facing tool, `bash`. The name matches what a model
+  already reaches for: against the old `win_bash` registration every prior
+  `bash` call answered UNKNOWN_TOOL (117 cases in 72h measured before the
+  2026-12-05 rename), and this deployment mounts no host tool under that name
+  — the native tool-bash path is disabled on win32.
 - Keeps one persistent `bash -s` process per calling session. The working
   directory, exported variables, functions, aliases and shell history survive
   across calls for that session and belong to no other session.
@@ -44,7 +46,7 @@ session is what makes that true.
 - Verifies the vendored payload against its SHA256 manifest before the tool is
   registered at all; a mismatch refuses the mount.
 - Replaces the host's own `pwsh` tool on the session's model-facing surface
-  while `win_bash` is registered, so command work goes to bash instead of to
+  while `bash` is registered, so command work goes to bash instead of to
   the shell a model already knows. See [Which shell to use](#which-shell-to-use).
 
 It adds no settings section, no HTTP route and no browser half: the Host
@@ -54,7 +56,7 @@ renders this row's configuration form from the plugin's own Config schema.
 
 The preference this plugin installs is a ladder, and it is a Windows ladder:
 
-1. **`win_bash`** for command work. It is the pinned MSYS2 bash, its state
+1. **`bash`** for command work. It is the pinned MSYS2 bash, its state
    survives across calls, and the dialect a model writes for it is the dialect
    that runs.
 2. **`pwsh`** for the Windows-native work only PowerShell does - cmdlets, the
@@ -63,11 +65,11 @@ The preference this plugin installs is a ladder, and it is a Windows ladder:
    and one without gets the Windows PowerShell the platform ships. This package
    carries no PowerShell payload of its own.
 
-While `win_bash` is registered, this plugin withdraws `pwsh` from the
+While `bash` is registered, this plugin withdraws `pwsh` from the
 session's tool surface, which is what makes the first rung stick: a model that
 can see both shells picks the one it already knows, and nothing in a tool
 schema outvotes that habit. The effect is exactly that - a session with one
-listed shell - so the mnemonic the `win_bash` description carries is
+listed shell - so the mnemonic the `bash` description carries is
 "hides it rather than forbidding it".
 
 - **Visibility only.** A `pwsh` call a model makes deliberately still runs.
@@ -76,12 +78,12 @@ listed shell - so the mnemonic the `win_bash` description carries is
 - **Per session, never process-wide.** The withdrawal is a scoped tool
   restriction on the sessions this plugin serves. Anything else in the same
   deployment keeps the surface it composed.
-- **Only while `win_bash` is actually mounted.** A refused availability gate,
+- **Only while `bash` is actually mounted.** A refused availability gate,
   a payload that fails verification, a non-Windows host, or a row with
   `replacePwsh: false` leaves `pwsh` exactly where it was. Withdrawing the
   only usable shell of a deployment that ends up with no replacement shell
   would leave the session with neither.
-- **Windows only.** On POSIX the host shell is bash, win_bash does not mount,
+- **Windows only.** On POSIX the host shell is bash, this plugin does not mount,
   and this logic produces no restriction, no listener and no effect at all.
 - **Reversible.** Every restriction is lifted when its session is disposed and
   when the plugin unloads, one isolated callback at a time.
@@ -112,7 +114,7 @@ preset off its own activation return and the two can therefore land in either
 order. A late declaration is never turned into a refusal.
 
 The registry declares no roster-change event, so the verdict is decided once per
-mount. Toggling the LiangShen row takes effect for `win_bash` after the plugin
+mount. Toggling the LiangShen row takes effect for `bash` after the plugin
 manager refreshes the profile — the same freshness model the rest of the family
 uses, not an immediate one.
 
@@ -161,7 +163,7 @@ truncation facts for both streams (`stdoutTruncated`, `stderrTruncated`,
 When a stream was cut, the model-facing text ends with a line such as:
 
 ```text
-[win_bash: stdout was truncated, only the last 131072 bytes are shown; the beginning was dropped; a middle window was dropped by the frame watch limit]
+[bash: stdout was truncated, only the last 131072 bytes are shown; the beginning was dropped; a middle window was dropped by the frame watch limit]
 ```
 
 ## Background commands

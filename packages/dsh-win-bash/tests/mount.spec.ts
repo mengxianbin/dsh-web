@@ -1,5 +1,5 @@
 /**
- * Mount gating: which hosts get the win_bash tool, what the LiangShen
+ * Mount gating: which hosts get the bash tool, what the LiangShen
  * availability gate decides, and what a host that gets nothing sees instead.
  * This is the package's platform AND availability contract, so it is asserted
  * against the shipped entry's own apply and mountWithGate, never a copy.
@@ -137,7 +137,7 @@ describe('the plugin entry surface', () => {
   })
 })
 
-describe('the win_bash platform contract', () => {
+describe('the bash platform contract', () => {
   it(
     isWindowsX64
       ? 'operator on a Windows x64 host resolves the vendored shell and nothing else'
@@ -168,13 +168,15 @@ describe('the win_bash platform contract', () => {
     expect(recorded.logs.join('\n')).toContain('was not mounted')
   })
 
-  it('operator on any host never gets a tool named bash or pwsh from this package', async () => {
+  it('operator on any host never gets a pwsh tool from this package', async () => {
     // Given the shipped entry,
     // When it mounts,
     const recorded = await applyOn(undefined)
-    // Then it claims no name the host's own bash-family tools already use:
-    // a colliding id would replace or be replaced, silently either way.
-    expect(recorded.tools.some(tool => tool.name === 'bash')).toBe(false)
+    // Then it never claims `pwsh`: pwsh is withdrawn from the surface, never
+    // replaced, so a colliding id could never silently swap it. The shell it
+    // does register is `bash` — since the 2026-12-05 rename
+    // (toolname-normalize-1205) that name is taken on purpose, and this
+    // deployment mounts no host tool under it.
     expect(recorded.tools.some(tool => tool.name === 'pwsh')).toBe(false)
   })
 
@@ -196,14 +198,14 @@ describe('the win_bash platform contract', () => {
 describe('the LiangShen availability gate', () => {
   const gateIt = isWindowsX64 ? it : it.skip
 
-  gateIt('operator whose deployment declares the liangshen preset gets the win_bash tool from one roster read', async () => {
+  gateIt('operator whose deployment declares the liangshen preset gets the bash tool from one roster read', async () => {
     // Given a deployment whose agent-preset registry declares liangshen,
     const registry = presetRegistry(['liangshen'])
     // When the entry mounts,
     const recorded = await mountOn(undefined, { agentPresets: registry.reader })
     // Then the tool registers, and a declaration already visible cost exactly
     // one read: the grace period is not paid.
-    expect(recorded.tools.map(tool => tool.name)).toEqual(['win_bash'])
+    expect(recorded.tools.map(tool => tool.name)).toEqual(['bash'])
     expect(registry.reads).toHaveLength(1)
   })
 
@@ -229,7 +231,7 @@ describe('the LiangShen availability gate', () => {
     const recorded = await mountOn(undefined, { agentPresets: registry.reader })
     // Then the gate keeps re-reading and registers the tool once the
     // declaration appears, instead of refusing a deployment that has it.
-    expect(recorded.tools.map(tool => tool.name)).toEqual(['win_bash'])
+    expect(recorded.tools.map(tool => tool.name)).toEqual(['bash'])
     expect(registry.reads.length).toBeGreaterThan(2)
   })
 
@@ -264,7 +266,7 @@ describe('the LiangShen availability gate', () => {
     // Then the gate is skipped entirely: no roster read, no reason line, and
     // the tool still registers.
     expect(registry.reads).toEqual([])
-    expect(recorded.tools.map(tool => tool.name)).toEqual(['win_bash'])
+    expect(recorded.tools.map(tool => tool.name)).toEqual(['bash'])
     expect(recorded.logs.join('\n')).not.toContain('was not registered')
   })
 
@@ -315,6 +317,6 @@ describe('the LiangShen availability gate', () => {
     const recorded = await mountOn(undefined, { loader: never, agentPresets: registry.reader })
     // Then the bounded settle wait expires instead of hanging the boot, and
     // the roster is still read, so the verdict arrives either way.
-    expect(recorded.tools.map(tool => tool.name)).toEqual(['win_bash'])
+    expect(recorded.tools.map(tool => tool.name)).toEqual(['bash'])
   })
 })

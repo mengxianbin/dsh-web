@@ -143,6 +143,17 @@ export function applyTransition(
     next.attempts[counter] = (next.attempts[counter] ?? 0) + 1
   }
 
+  // 熔断归人（fsm-e14-redispatch-1205 §4，ask `e14-blowout-writer-5` 裁 a）：
+  // redisp 计数在本次写账达到 maxRedisp → cause 翻 `redisp-blowout` 进红 ——
+  // queue.ts:52「重派到 N 次熔断时 cause 翻 redisp-blowout 才进红」的缺席写者
+  // 就此补上（全仓原无任何生产写者）。转移 from/to/guards 与 G5 极性零改：翻因
+  // 只发生在计数**落到帽上**的那次原子写里；到帽后再来的 E13/E14 仍先被 G5 拒
+  // （409 拒且不写），红行保持等人。
+  if ((effects?.counters ?? []).includes('redisp')) {
+    const hb = deps.heartbeat()
+    if ((next.attempts.redisp ?? 0) >= hb.maxRedisp) next.cause = 'redisp-blowout'
+  }
+
   // §5 终态通知子注.
   if (effects?.pendingAck !== undefined) next.pendingAck = effects.pendingAck
 

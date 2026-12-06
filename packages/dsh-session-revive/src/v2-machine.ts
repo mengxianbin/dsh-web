@@ -546,6 +546,16 @@ export class ReviveV2Machine {
   }
 
   /**
+   * Read-only latch for the redispatch leg (fsm-e14-redispatch-1205 闸3):
+   * an archive-relay intent is open or running for this session — the relay
+   * is this death's successor, so the leg must hold and never fork a second
+   * one. Never creates an entry (a miss is simply not relaying).
+   */
+  isRelaying(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.relaying === true
+  }
+
+  /**
    * One probe round result for a provider route: flips every session parked on
    * that route, releases the ones whose deadline already passed when the path
    * came back green, and raises the section-five false-red alarm when a red run

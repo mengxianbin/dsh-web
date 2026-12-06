@@ -22,15 +22,17 @@
  * render loud inside the menu; the master switch off hides the whole button
  * (关态三面同关).
  *
- * 判据 2 (freeze-exit-fsm-1203 分期 3, B2 收口): a session with NO FSM record
- * answers 404 from the REAL routes and the button stays absent — 合成视图已
- * 退役, 组件不猜、不造视图; a record-backed session renders the real view and
- * a menu pick lands SESSION-side (freeze-side 投影键, FSM 文件零写) —
- * 真服务端端到端, 非 mock 视图.
+ * 判据 2（**2026-12-05 放行改判**, 用户原话「无 FSM 记录 → 按钮不渲染」是
+ * 旧规已过时 + 「依赖记录 = 旧判据」+「原地施工修」）: a session with NO FSM
+ * record still answers 404 from the REAL routes (B2 停轮契约零回退) — 但按钮
+ * 改从 summary 行渲染（三键每行都在）, 写面用**会话形键**（sessionId 直写会
+ * 话侧）; 仅 summary 也未答（store 未绑 = 降级面）才维持旧静默。a record-
+ * backed session renders the real view exactly as before — 真服务端端到端,
+ * 非 mock 视图.
  */
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -256,9 +258,10 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     expect(glyph().getAttribute('title')).not.toContain('菜单选「人解」唤醒') // awake row: nothing to wake
   })
 
-  it('server found:false (record 腿/防御分支) → the button renders nothing', async () => {
-    // 行腿在 A案后恒 200 合成；found:false 只剩 record=1 腿与防御分支——组件对
-    // 显式 found:false 仍安静退场（不猜、不造视图）。
+  it('server found:false + summary 未绑（降级面）→ the button stays quiet (不猜、不造视图)', async () => {
+    // B2: found:false 只剩 record=1 腿与防御分支; 2026-12-05 放行后按钮改从
+    // summary 行渲染 —— summary store 也未绑 = 无处可读 → 维持旧静默 (fail-open
+    // 降级, 放行后的唯一缺席面之一)。
     fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ok: false, found: false }) } as Response)
     const { container } = render(<FsmTriStateButton sessionId="session-x" />)
     await flush()
@@ -266,18 +269,35 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
     expect(screen.queryByRole('button')).toBeNull()
   })
 
-  it('判据 2 (B2): 无 FSM 记录的会话行 → 真服务端 404 → 按钮不渲染（合成视图已退役）', async () => {
+  it('判据 2（2026-12-05 放行改判）: 无 FSM 记录 → 真服务端 404 照旧, 按钮从 summary 渲染 + 写面会话形键直落会话侧', async () => {
     const server = serveReal() // 空账: 零记录 → 单 id 腿恒 404 {ok:false,found:false}
     try {
       const NORECORD = 'session-99999999-8888-7777-6666-555555555555'
-      const { container } = render(<FsmTriStateButton sessionId={NORECORD} />)
+      // summary 三键每行都在 (B2): 无记录行照样有档位读数。
+      installSummary({ [NORECORD]: { freezeControl: 'human-thaw', frozen: null, freezeEnabled: true } })
+      render(<FsmTriStateButton sessionId={NORECORD} />)
       await flush()
-      // 404 是确定答案（不是故障）: 组件安静退场, 不猜、不造视图。
-      expect(container.innerHTML).toBe('')
-      expect(screen.queryByRole('button')).toBeNull()
+      // 404 仍是确定答案（B2 停轮契约零回退, 不猜、不造视图）——但按钮不再退场。
+      expect(screen.queryByRole('button')).not.toBeNull()
+      expect(glyph().closest('[data-fsm-tri]')?.getAttribute('data-fsm-tri')).toBe('human-thaw')
       expect(screen.queryByRole('menu')).toBeNull()
-      // 恰好一次读（404 = stop 信号, 不进重试环）, 零写面。
-      expect(urls()).toEqual([`/api/task-fsm/session?id=${NORECORD}`])
+      // 无重试环: 404 = stop 信号, 至多初始一读 + 动作后一次强制刷新。
+      const sessionGets = urls().filter((u) => u.startsWith('/api/task-fsm/session?id='))
+      expect(sessionGets.length).toBeLessThanOrEqual(2)
+
+      // 写面: 无 taskRef → 会话形键 (sessionId 本尊), 双形键解析直写会话侧。
+      const items = await openMenu()
+      await act(async () => {
+        fireEvent.click(items[1] as HTMLElement) // 人冻
+      })
+      await flush()
+      expect(bodyOf('/api/task-fsm/freeze-control').taskRef).toBe(NORECORD)
+      expect(bodyOf('/api/task-fsm/freeze').taskRef).toBe(NORECORD)
+      // 真服务端会话侧直判落冻: freeze-side 收下, FSM 账本零记录零写。
+      expect(server.side.freezeCalls.map((c) => c.sessionId)).toContain(NORECORD)
+      const ledgerText = existsSync(server.statePath) ? readFileSync(server.statePath, 'utf8') : ''
+      const ledger = ledgerText === '' ? {} : JSON.parse(ledgerText) as { tasks?: Record<string, unknown> }
+      expect(Object.keys(ledger.tasks ?? {})).toHaveLength(0)
     } finally {
       server.cleanup()
     }

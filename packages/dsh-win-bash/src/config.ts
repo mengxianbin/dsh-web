@@ -1,5 +1,5 @@
 /**
- * Plugin configuration: the win_bash tool's budgets and description.
+ * Plugin configuration: the bash tool's budgets and description.
  *
  * Every field is optional in the profile patch and defaulted here, so a row
  * with no config block still mounts a working tool. The schema is also the
@@ -34,7 +34,7 @@ export const STDERR_MIN_BYTES = 1024
 export const STDERR_MAX_BYTES = 512 * 1024
 
 /**
- * Whether win_bash follows the LiangShen agent preset's declaration by
+ * Whether bash follows the LiangShen agent preset's declaration by
  * default. When true (the shipped setting) the tool registers only for a
  * deployment that declares the `liangshen` preset; false skips the gate and
  * always registers, which is the escape hatch for a session that wants this
@@ -55,17 +55,20 @@ export const DEFAULT_SYNC_WITH_LIANGSHEN = true
  */
 export const DEFAULT_DESCRIPTION = [
   "Run a command in this session's persistent pinned bash shell, the shell to use for command work on Windows: prefer it over pwsh.",
-  "pwsh stays the only other shell here: use it for Windows-native work (cmdlets, the registry, services) and as the fallback when a command is not bash; where this plugin replaces it, it is withdrawn from this session's tool surface while win_bash serves it, which hides it rather than forbidding it.",
-  'The working directory, exported variables, functions and shell history persist across win_bash calls in this session;',
+  "pwsh stays the only other shell here: use it for Windows-native work (cmdlets, the registry, services) and as the fallback when a command is not bash; where this plugin replaces it, it is withdrawn from this session's tool surface while bash serves it, which hides it rather than forbidding it.",
+  'The working directory, exported variables, functions and shell history persist across bash calls in this session;',
+  'The sandbox TEMP dir is session-scoped and dies with the session: anything that must survive goes on a stable absolute path.',
   'each call is a foreground command with bounded stdout and stderr and a real exit code.',
+  'A foreground call is clamped to 300s wall-clock whatever timeoutMs you pass; longer work must run with run_in_background, and an oversized timeoutMs is capped at 300000ms.',
   'Long output is kept as its TAIL and the result says it was truncated, naming the file holding the complete stream when one exists.',
   'Set run_in_background to start the command in its own process and return a job id at once: collect that job with job_output and stop it with job_kill.',
   'Use this instead of PowerShell when the command is bash or Unix syntax (pipes, $VAR, globs, single quotes, here-documents).',
-  'It runs only in a danger-full-access session: in a restricted session it refuses the call rather than confining the shell, because the pinned MSYS2 bash cannot start under a restricted token. Use the host bash/pwsh tools there.',
+  'Fence: some calls are denied before they run: bare heavy commands (tsc, vitest, vite, pnpm install), powershell.exe under 5.1 (use pwsh 7), and writes into the main workspace.',
+  'It runs only in a danger-full-access session: in a restricted session it refuses the call rather than confining the shell, because the pinned MSYS2 bash cannot start under a restricted token. Use the host pwsh tool there.',
 ].join(' ')
 
 /**
- * Whether win_bash may run a command as a background job, by default.
+ * Whether bash may run a command as a background job, by default.
  *
  * The shipped setting is true, matching the host's own bash tool. The flag is
  * one half of a pair: the background surface is only advertised when this is
@@ -79,7 +82,7 @@ export const DEFAULT_ENABLE_RUN_IN_BACKGROUND = true
  * Whether the host's pwsh tool is withdrawn from a session this plugin serves,
  * by default.
  *
- * The shipped setting is true: with win_bash registered the session's command
+ * The shipped setting is true: with bash registered the session's command
  * work belongs to bash, and leaving pwsh on the wire beside it is what makes a
  * model pick the shell it already knows. The withdrawal is visibility only (a
  * deliberate pwsh call still runs), so false is the escape hatch for an
@@ -99,7 +102,7 @@ export interface WinBashConfigInput {
   description?: string
   /** Whether the tool's availability follows the LiangShen preset declaration. */
   syncWithLiangShen?: boolean
-  /** Whether the host's pwsh tool is hidden while win_bash is registered. */
+  /** Whether the host's pwsh tool is hidden while bash is registered. */
   replacePwsh?: boolean
   /** Whether run_in_background is available (also requires a job registry). */
   enableRunInBackground?: boolean
@@ -117,13 +120,13 @@ export interface WinBashConfig {
   description: string
   /** Whether the tool's availability follows the LiangShen preset declaration. */
   syncWithLiangShen: boolean
-  /** Whether the host's pwsh tool is hidden while win_bash is registered. */
+  /** Whether the host's pwsh tool is hidden while bash is registered. */
   replacePwsh: boolean
   /** Whether run_in_background is available (also requires a job registry). */
   enableRunInBackground: boolean
 }
 
-/** Runtime configuration schema for the win_bash tool. */
+/** Runtime configuration schema for the bash tool. */
 export const Config: z<WinBashConfigInput, WinBashConfig> = z.object({
   timeoutMs: z.number().min(TIMEOUT_MIN_MS).max(TIMEOUT_MAX_MS).default(DEFAULT_TIMEOUT_MS),
   maxStdoutBytes: z.number().min(STDOUT_MIN_BYTES).max(STDOUT_MAX_BYTES).default(DEFAULT_MAX_STDOUT_BYTES),
@@ -170,7 +173,7 @@ export function resolveConfig(input: WinBashConfigInput | undefined): WinBashCon
   const violations = validateConfig(resolved)
   if (violations.length > 0) {
     throw new Error(
-      'win_bash config rejected: '
+      'bash config rejected: '
       + violations.map(v => v.field + ': ' + v.message).join('; '),
     )
   }
