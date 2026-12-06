@@ -26,6 +26,8 @@ import type {
   AutoPreviewView,
   AutoStateView,
   BatchResponse,
+  HandoffMode,
+  HandoffReading,
   InventoryView,
   ManagedStateRow,
   OpResult,
@@ -50,6 +52,7 @@ import { mayArchive, readIdentityTable, resolveActorClass, type IdentityClass } 
 import { readFreezeControls, readManaged, resolveManaged, writeManaged, type FreezeControlMap, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { computeFourTuple, createVerdictSources, fourTupleRefOf, unresolvedReadings, type ArchiveVerdict, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
+import { HANDOFF_DEFAULT, readHandoff, runHandoffReader, type HandoffRunner } from './handoff.ts'
 import { DirIndexCache } from './dir-index-cache.ts'
 import { AsyncTtlMemo } from './ttl-memo.ts'
 import { InventoryResponseCache, type InventoryResponseServe } from './inventory-response-cache.ts'
@@ -96,6 +99,35 @@ export interface ArchiveServiceOptions {
    * production defaults to the loopback + m-note subprocess sources.
    */
   verdictSources?: VerdictSources
+  /**
+   * The session-local handoff reader spawn seam (批2, archive-seal-criteria-
+   * 1205): specs inject fakes (a RED answer, a hang, garbage) so the
+   * fail-closed paths are covered without python; production defaults to the
+   * bounded spawn of `scripts/dsh/handoff-check.py` in the workspace root.
+   */
+  handoffReader?: HandoffRunner
+}
+
+/**
+ * Options for {@link ArchiveService.sealCheck}: the wire's legacy `recheck`
+ * flag plus the 批2 handoff switches (both additive — the four-tuple fields
+ * and the 可归档公式 are untouched).
+ */
+export interface SealCheckOptions extends AnalyzeSealOptions {
+  /**
+   * Ask for the session-local handoff readings on every row. Default **off**
+   * ({@link HANDOFF_DEFAULT}): the row-light's polling pulls never ask, so a
+   * panel open / running flip pays no reader spawn and the 5s seal-check
+   * budget is unchanged; the archive dialog asks at click time.
+   */
+  readonly handoff?: boolean
+  /**
+   * `report` (default) = 交接读数只报不拦, the row keeps its four-tuple
+   * verdict; `block` = 交接红并入拦截 — **本批为占位，行为与 report 完全
+   * 等价**（只落类型 + 参数 + 回显；待 T2 拍定「什么算拦」后另开一腿实现，
+   * ⛔ 本批不改可归档公式）。
+   */
+  readonly handoffMode?: HandoffMode
 }
 
 /**
@@ -370,11 +402,14 @@ export class ArchiveService {
   private readonly sealCompute: SealStateOptions['compute']
   /** The four-tuple dimension sources behind both lamp legs and the gate (lamp-wiring-1126). */
   private readonly verdictSources: VerdictSources
+  /** The 批2 handoff reader spawn seam (specs inject fakes; production spawns python). */
+  private readonly handoffReader: HandoffRunner
 
   constructor(ctx: Context, options: ArchiveServiceOptions = {}) {
     this.ctx = ctx
     this.dshHome = options.dshHome ?? resolveDshHome()
     this.sealCompute = options.sealCompute
+    this.handoffReader = options.handoffReader ?? runHandoffReader
     this.verdictSources = options.verdictSources ?? createVerdictSources({
       origin: () => this.origin(),
       workspacePath: (workspaceId) => this.workspacePath(workspaceId),
@@ -1142,11 +1177,16 @@ export class ArchiveService {
    * FSM fetch, one debt scan per root, one save-status run per distinct
    * task), and the ids resolve in parallel: every leg is IO-bound.
    */
-  async sealCheck(ids: readonly string[], options?: AnalyzeSealOptions): Promise<ArchiveVerdict[]> {
-    void options // wire compatibility only; the four-tuple has no memo stamp to re-probe.
+  async sealCheck(ids: readonly string[], options?: SealCheckOptions): Promise<ArchiveVerdict[]> {
+    // 批2 handoff switches: `recheck` stays a wire-compatibility no-op for the
+    // four-tuple (no memo stamp to re-probe); the handoff leg is opt-in and
+    // additive — it never touches a four-tuple field or the 可归档公式.
+    void options?.recheck
+    const asked = options?.handoff ?? HANDOFF_DEFAULT
+    const mode: HandoffMode = options?.handoffMode === 'block' ? 'block' : 'report'
     const states = await this.targetStates(ids)
     const memo: VerdictMemo = new Map()
-    return Promise.all(ids.map((id): Promise<ArchiveVerdict> => {
+    const rows = await Promise.all(ids.map((id): Promise<ArchiveVerdict> => {
       const state = states.get(id)
       if (state === undefined || !state.found) {
         // No existence answer = nothing to compute against: the same
@@ -1155,6 +1195,38 @@ export class ArchiveService {
       }
       return this.sessionVerdict(id, memo)
     }))
+    if (!asked) return rows
+    // The handoff leg runs per row, in parallel with the others: each row is
+    // bounded by the reader's own timeout and answers fail-closed on its own,
+    // so one broken session can neither stall the batch nor green-wash it.
+    // It attaches to EVERY row — including `session-not-found` (批2 测试③:
+    // a missing id still gets a reading, never an absent field).
+    return Promise.all(rows.map(async (row): Promise<ArchiveVerdict> => ({
+      ...row,
+      handoff: await this.readHandoffFor(row.id, mode),
+    })))
+  }
+
+  /**
+   * One row's handoff reading: resolve the session's workspace root (the
+   * reader's cwd = `workspace.path`, the m-note checkout), then run the
+   * reader through the seam — `readHandoff` itself never throws and folds
+   * every broken leg to `UNKNOWN` + one `unreadable` row.
+   * @param id - the row's session id (the gate's spelling).
+   * @param mode - the report/block switch the row was asked under.
+   * @returns the reading to attach.
+   */
+  private async readHandoffFor(id: string, mode: HandoffMode): Promise<HandoffReading> {
+    let root: string | undefined
+    try {
+      const workspaceId = this.verdictSources.workspaceOf(id)
+      root = workspaceId === undefined || workspaceId === null
+        ? undefined
+        : this.verdictSources.workspaceRoot(workspaceId)
+    } catch {
+      root = undefined
+    }
+    return readHandoff(id, root, mode, this.handoffReader)
   }
 
   /** Loopback origin of this host; `undefined` before listen = every loopback source unreadable (fail-closed). */

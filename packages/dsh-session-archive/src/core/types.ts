@@ -78,6 +78,68 @@ export interface SealCriterion {
   readonly state: 'pass' | 'fail' | 'na'
 }
 
+/**
+ * One criterion of the session-local handoff readings (批2 数据面; spec =
+ * m-note `content/tech/ai/dsh/handoff-standard-twolevel-1205.md` §五, whose
+ * reader is `scripts/dsh/handoff-check.py`).
+ *
+ * The first five fields are **name-identical** to {@link SealCriterion} — the
+ * reader and this gate share one shape, so the dialog renders both through the
+ * same slots (契约对照 = the spec's §五 table, reproduced in this file's
+ * {@link HandoffReading} docs). Two fields are the reader's own increments:
+ * `layer` (session-level constant vs line-level six-question) and `lineRef`
+ * (the taskRef a line-level row judges; absent on session rows). `state`
+ * widens the seal vocabulary by `unreadable` — the reader's fail-closed
+ * value, which folds to verdict `UNKNOWN` and never passes.
+ */
+export interface HandoffCriterion {
+  readonly id: string
+  /** 维度名（中文，读取器单源）。 */
+  readonly name: string
+  /** 预期（中文，读取器单源）。 */
+  readonly expected: string
+  /** 现状（判定当刻现算读数，读取器单源）。 */
+  readonly actual: string
+  readonly state: 'pass' | 'fail' | 'na' | 'unreadable'
+  /** `session` = 会话级常数项; `line` = 线级六问（该行才有 `lineRef`）。 */
+  readonly layer?: 'session' | 'line'
+  /** 线级才有：本条判的 taskRef（复合键 = `layer` + `lineRef` + `id`）。 */
+  readonly lineRef?: string
+}
+
+/**
+ * The handoff verdict switch on `POST /seal-check` (批2,留位两态):
+ * `report` (default) = 交接读数只报不拦 — the row keeps its four-tuple
+ * `verdict` whatever the handoff says.
+ *
+ * ⚠️ **`block` is a placeholder in this batch**: it is parsed, echoed back on
+ * the row and typed, but behaves EXACTLY like `report`. What a handoff red
+ * would block is the pending T2 ruling (判据本体归用户, ask 已出) — until it
+ * lands, the 可归档公式 is deliberately untouched and `block` must not be
+ * read as "this can already refuse an archive". 拍定后另开一腿实现 block.
+ */
+export type HandoffMode = 'report' | 'block'
+
+/**
+ * The handoff readings appended to one `POST /seal-check` row (批2). The
+ * reader's JSON travels verbatim in `sessionId` / `verdict` / `criteria`;
+ * `mode` echoes the switch that produced it and `error` carries the
+ * fail-closed reason when the reader itself could not be trusted (absent on a
+ * normal answer).
+ *
+ * Fail-closed by construction: a spawn failure, a timeout, a non-JSON or a
+ * shape-invalid answer becomes `verdict: 'UNKNOWN'` with one `unreadable`
+ * row — ⛔ never a green, never an omitted field.
+ */
+export interface HandoffReading {
+  readonly sessionId: string
+  readonly verdict: 'GREEN' | 'RED' | 'UNKNOWN'
+  readonly criteria: readonly HandoffCriterion[]
+  readonly mode: HandoffMode
+  /** Why this reading is synthetic (reader failed / timed out / bad shape); absent on a real answer. */
+  readonly error?: string
+}
+
 /** One row served by `POST /seal-check` (contract C1). */
 export interface SealCheckResult {
   readonly id: string
@@ -101,6 +163,15 @@ export interface SealCheckResult {
    * omit the field, so consumers treat it as optional.
    */
   readonly criteria?: readonly SealCriterion[]
+  /**
+   * The session-local handoff readings for this row (批2 数据面,
+   * archive-seal-criteria-1205): present only on `POST /seal-check` rows that
+   * asked for them (`handoff: true` — the row-light pulls never ask, so they
+   * pay no reader spawn; see {@link HandoffMode} for the report/block switch).
+   * Additive: the four-tuple fields above keep their exact semantics, and the
+   * archive gate never reads this field (⛔ 不改可归档公式).
+   */
+  readonly handoff?: HandoffReading
 }
 
 /**
