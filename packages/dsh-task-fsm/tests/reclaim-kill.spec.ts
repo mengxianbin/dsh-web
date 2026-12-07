@@ -34,7 +34,7 @@ const MB = 1024 * 1024
 const NOW = Date.parse('2026-12-02T12:00:30.000Z')
 const ENTER = 800 * MB
 
-/** FILETIME-shaped value per pid (kill-audit `creation_ft` 同型; JS double keeps them distinct). */
+/** FILETIME-shaped value per pid (kill-audit `creation_ft` 同型; 超 double 尾数, ulp=32 — 夹具差量取 ≥4096). */
 const FT = (pid: number): number => 134_000_000_000_000_000 + pid * 1_000
 
 interface LiveEntry {
@@ -383,8 +383,9 @@ describe('身份闸 kill-pool-identity-1204（creation 同源复读 + cmdline �
       if (live === undefined) return null
       if (pid !== 101) return { ...live, source: 'fixture' }
       reads += 1
-      // 同一 pid 两次读返回不同 creation_ft = 读窗口内 pid 换了主
-      return { ...live, creationFt: reads % 2 === 1 ? live.creationFt + 7 : live.creationFt, source: 'fixture' }
+      // 同一 pid 两次读返回不同 creation_ft = 读窗口内 pid 换了主。
+      // 增量取 4096：FILETIME(~1.34e17) 超出 double 尾数（ulp=32），+7 会被舍入吸收。
+      return { ...live, creationFt: reads % 2 === 1 ? live.creationFt + 4096 : live.creationFt, source: 'fixture' }
     }
     const killPid = vi.fn(() => true)
     const result = reclaimKillTick(makeTick(f, { killPid, readIdentity }))
