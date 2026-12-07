@@ -5,8 +5,13 @@
  *
  * Isolation discipline (已排除#15 同课): every seat — metrics, history
  * (`env.LOCALAPPDATA`), signal — is pinned to a per-test tmp dir, and
- * `killPid` / `isAlive` are always injected: zero real taskkill, zero real
- * process probes, zero writes outside tmp.
+ * `killPid` / `isAlive` / `readIdentity` are always injected: zero real
+ * taskkill, zero real process probes, zero writes outside tmp.
+ *
+ * Identity fixtures (kill-pool-identity-1204): `f.live` is the seam's answer —
+ * the 自账 write registers pid → {creationFt, cmdline}, so a normal candidate
+ * reads back identical identity twice (killed), and a test can swap that entry
+ * to forge a recycled pid (creation / cmdline disagree → 剔池留痕不杀).
  */
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -14,11 +19,14 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import {
   collectKillPool,
+  cmdlineSnapshotMatches,
   reclaimKillTick,
+  verifyCandidateIdentity,
   EMPTY_KILL_STATE,
   KILL_BUDGET,
   type KillTickInput,
   type KillTickResult,
+  type PidIdentity,
 } from '../src/host/reclaim-kill.ts'
 import type { ReclaimAuditEntry } from '../src/host/reclaim-audit.ts'
 
@@ -26,12 +34,22 @@ const MB = 1024 * 1024
 const NOW = Date.parse('2026-12-02T12:00:30.000Z')
 const ENTER = 800 * MB
 
+/** FILETIME-shaped value per pid (kill-audit `creation_ft` 同型; 超 double 尾数, ulp=32 — 夹具差量取 ≥4096). */
+const FT = (pid: number): number => 134_000_000_000_000_000 + pid * 1_000
+
+interface LiveEntry {
+  creationFt: number
+  cmdline: string
+}
+
 interface Fixture {
   dshHome: string
   env: NodeJS.ProcessEnv
   signal: string
   history: string
   audit: string
+  /** What the identity source answers for a pid (forged = pid-reuse fixture). */
+  live: Map<number, LiveEntry>
 }
 
 function makeFixture(): Fixture {
@@ -46,6 +64,7 @@ function makeFixture(): Fixture {
     signal: join(gateDir, 'tier1-hold'),
     history: join(gateDir, 'history.log'),
     audit: join(dshHome, 'mem-reclaim-audit.jsonl'),
+    live: new Map(),
   }
 }
 
@@ -56,11 +75,24 @@ const acquire = (pid: number, cmd: string, agoMs: number): string =>
   `${new Date(NOW - agoMs).toISOString()} acquire pid=${pid} cmd=${cmd}`
 const release = (pid: number): string => `${new Date(NOW).toISOString()} release pid=${pid} heldMs=60000`
 
+/** 自账写入同时登记「该进程的身份」——正常情况两读必然一致。 */
+function rememberLive(f: Fixture, pid: number, cmd: string): void {
+  if (!f.live.has(pid)) f.live.set(pid, { creationFt: FT(pid), cmdline: cmd })
+}
+
 function writeMetrics(f: Fixture, rows: readonly Record<string, unknown>[]): void {
   writeFileSync(join(f.dshHome, 'gate-run-metrics.jsonl'), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`, 'utf8')
+  for (const row of rows) {
+    if (typeof row.pid === 'number' && typeof row.cmd === 'string') rememberLive(f, row.pid, row.cmd)
+  }
 }
 function appendHistory(f: Fixture, lines: readonly string[]): void {
   appendFileSync(f.history, `${lines.join('\n')}\n`, 'utf8')
+  for (const line of lines) {
+    const head = /^\S+ (\S+) pid=(\d+)/.exec(line)
+    const cmdAt = line.lastIndexOf(' cmd=')
+    if (head !== null && head[1] === 'acquire' && cmdAt >= 0) rememberLive(f, Number(head[2]), line.slice(cmdAt + 5))
+  }
 }
 function armSignal(f: Fixture): void {
   writeFileSync(f.signal, `${JSON.stringify({ on: true, zone: 'below-enter' })}\n`, 'utf8')
@@ -68,6 +100,14 @@ function armSignal(f: Fixture): void {
 function readAudit(f: Fixture): ReclaimAuditEntry[] {
   if (!existsSync(f.audit)) return []
   return readFileSync(f.audit, 'utf8').split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as ReclaimAuditEntry)
+}
+
+/** Identity seam: one source, one read shape — answered from `f.live`. */
+function makeReadIdentity(f: Fixture): (pid: number) => PidIdentity | null {
+  return (pid: number): PidIdentity | null => {
+    const live = f.live.get(pid)
+    return live === undefined ? null : { ...live, source: 'fixture' }
+  }
 }
 
 function makeTick(f: Fixture, over: Partial<KillTickInput> = {}): KillTickInput {
@@ -83,6 +123,7 @@ function makeTick(f: Fixture, over: Partial<KillTickInput> = {}): KillTickInput 
     state: EMPTY_KILL_STATE,
     isAlive: () => true,
     killPid: () => true,
+    readIdentity: makeReadIdentity(f),
     ...over,
   }
 }
@@ -314,5 +355,121 @@ describe('reclaimKillTick (档2)', () => {
     const result = reclaimKillTick(makeTick(f, { killPid, isAlive: (pid) => pid === 104 }))
     expect(result.killed).toBe(104)
     expect(killPid).toHaveBeenCalledWith(104)
+  })
+})
+
+describe('身份闸 kill-pool-identity-1204（creation 同源复读 + cmdline 快照核对）', () => {
+  it('正常存活：两读同源一致、cmdline 快照命中 → 照杀（每候选恰读 2 次、零留痕）', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
+    armSignal(f)
+    const killPid = vi.fn(() => true)
+    const readIdentity = vi.fn(makeReadIdentity(f))
+    const result = reclaimKillTick(makeTick(f, { killPid, readIdentity }))
+    expect(result).toMatchObject({ killed: 101, state: { streak: 1, escalated: false } })
+    expect(killPid).toHaveBeenCalledWith(101)
+    expect(readIdentity).toHaveBeenCalledTimes(2) // creation 同源复读 = 一候选两读
+    expect(readIdentity.mock.calls.map((call) => call[0])).toEqual([101, 101])
+    expect(readAudit(f).filter((entry) => entry.action === 'skip-mismatch')).toHaveLength(0)
+  })
+
+  it('pid 复用夹具（creation 两读不等）→ 剔出池 + skip-mismatch 留痕，不杀（误杀回归）', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'pnpm run build', 800, 60_000), metric(104, 'pnpm run typecheck', 300, 10_000)])
+    armSignal(f)
+    let reads = 0
+    const readIdentity = (pid: number): PidIdentity | null => {
+      const live = f.live.get(pid)
+      if (live === undefined) return null
+      if (pid !== 101) return { ...live, source: 'fixture' }
+      reads += 1
+      // 同一 pid 两次读返回不同 creation_ft = 读窗口内 pid 换了主。
+      // 增量取 4096：FILETIME(~1.34e17) 超出 double 尾数（ulp=32），+7 会被舍入吸收。
+      return { ...live, creationFt: reads % 2 === 1 ? live.creationFt + 4096 : live.creationFt, source: 'fixture' }
+    }
+    const killPid = vi.fn(() => true)
+    const result = reclaimKillTick(makeTick(f, { killPid, readIdentity }))
+    expect(result.killed).toBe(104) // 101 被剔，顺位落到 104
+    expect(killPid).not.toHaveBeenCalledWith(101)
+    const skips = readAudit(f).filter((entry) => entry.action === 'skip-mismatch')
+    expect(skips).toHaveLength(1)
+    expect(skips[0]).toMatchObject({ targets: ['101'], reason: 'mem-reclaim:hard-floor', tier: 'tier2-kill' })
+    expect(String(skips[0].detail)).toContain('creation 复读不等')
+  })
+
+  it('pid 复用夹具（自账记的是构建、现进程已是别人，34624 形）→ cmdline 快照不符不杀', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'tsc -b tsconfig.client.json', 900, 60_000), metric(104, 'pnpm run build', 400, 60_000)])
+    // pid 复用后的现实：cmdline 已是无关进程，creation 却在两次读里一致
+    f.live.set(101, { creationFt: FT(101) + 7, cmdline: 'C:\\Windows\\System32\\OpenConsole.exe' })
+    armSignal(f)
+    const killPid = vi.fn(() => true)
+    const result = reclaimKillTick(makeTick(f, { killPid }))
+    expect(result.killed).toBe(104)
+    expect(killPid).not.toHaveBeenCalledWith(101)
+    const skips = readAudit(f).filter((entry) => entry.action === 'skip-mismatch')
+    expect(skips).toHaveLength(1)
+    expect(String(skips[0].detail)).toContain('skip=cmdline-mismatch')
+    expect(String(skips[0].detail)).toContain('recorded=tsc -b tsconfig.client.json')
+    expect(String(skips[0].detail)).toContain('live=C:\\Windows\\System32\\OpenConsole.exe')
+  })
+
+  it('identity 读不到 = fail-closed：不杀、不耗预算、留痕 identity-unreadable', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
+    armSignal(f)
+    const killPid = vi.fn(() => true)
+    const result = reclaimKillTick(makeTick(f, { killPid, readIdentity: () => null, state: { streak: 2, escalated: false } }))
+    expect(result).toEqual({ state: { streak: 2, escalated: false }, killed: null, escalated: false }) // 预算不动
+    expect(killPid).not.toHaveBeenCalled()
+    const skips = readAudit(f).filter((entry) => entry.action === 'skip-mismatch')
+    expect(skips).toHaveLength(1)
+    expect(String(skips[0].detail)).toContain('creation 读不到')
+  })
+
+  it('两读不同源（source 漂）= creation 复读不可信 → 剔池不杀', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
+    armSignal(f)
+    const killPid = vi.fn(() => true)
+    const sources = ['cim', 'ps']
+    let reads = 0
+    const readIdentity = (): PidIdentity | null => {
+      const live = f.live.get(101)
+      if (live === undefined) return null
+      return { ...live, source: sources[Math.min(reads++, sources.length - 1)] }
+    }
+    const result = reclaimKillTick(makeTick(f, { killPid, readIdentity }))
+    expect(result.killed).toBeNull()
+    expect(killPid).not.toHaveBeenCalled()
+    expect(String(readAudit(f).find((entry) => entry.action === 'skip-mismatch')?.detail)).toContain('两读不同源')
+  })
+
+  it('池准入面不因身份闸变形：collectKillPool 仍只按自账 + isAlive 出池，身份核在杀前', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
+    f.live.set(101, { creationFt: FT(101) + 7, cmdline: 'C:\\Windows\\System32\\OpenConsole.exe' }) // 身份不符
+    const pool = collectKillPool({ dshHome: f.dshHome, env: f.env, now: NOW, isAlive: () => true })
+    expect(pool.map((candidate) => candidate.pid)).toEqual([101])
+    armSignal(f)
+    const killPid = vi.fn(() => true)
+    expect(reclaimKillTick(makeTick(f, { killPid })).killed).toBeNull() // 但杀前被剔
+    expect(killPid).not.toHaveBeenCalled()
+  })
+
+  it('cmdline 快照核对：节点头匹配放行正常行，无快照/读不到 → 不放行', () => {
+    expect(cmdlineSnapshotMatches('tsc -b tsconfig.client.json round 1', 'C:\\node.exe C:\\tsc.js -b tsconfig.client.json')).toBe(true)
+    expect(cmdlineSnapshotMatches('pnpm run build', 'C:\\Program Files\\nodejs\\pnpm.CMD run build')).toBe(true)
+    expect(cmdlineSnapshotMatches('pnpm run build', 'C:\\Windows\\System32\\OpenConsole.exe')).toBe(false)
+    expect(cmdlineSnapshotMatches('', 'C:\\node.exe script.js')).toBe(false) // 无快照可核
+    expect(cmdlineSnapshotMatches('pnpm run build', '')).toBe(false) // 读不到 live cmdline
+  })
+
+  it('verifyCandidateIdentity 读不到 → identity-unreadable（fail-closed 不杀）', () => {
+    const verdict = verifyCandidateIdentity(
+      { pid: 101, sessionId: null, cmd: 'pnpm run build', releaseMB: 100, heldMs: 1000 },
+      () => null,
+    )
+    expect(verdict).toMatchObject({ ok: false, skip: 'identity-unreadable' })
   })
 })

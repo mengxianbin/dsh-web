@@ -28,9 +28,18 @@
  * Whitelist (#4): `killOrder` partitions first — git/gh/write shapes are
  * 恒人 and never enter the auto list; only the auto head is ever killed.
  *
- * The executor lives here, not in the watcher: `taskkill /T /F` is the only
- * spawn in the reclaim face, so the watcher source itself stays zero-child-
- * process (its spec greps for that, scoped to the watcher file).
+ * Identity (kill-pool-identity-1204): alive alone never authorized a kill —
+ * Windows recycles pids, so a pool row can outlive the process it named (3
+ * local hits, incl. pid 34624 = audit「OpenConsole」→ killed as a typecheck).
+ * The executor now runs the candidate through the identity gate first: the
+ * creation FILETIME is read TWICE from ONE source (同源复读) and reconciled
+ * with the 自账 cmdline snapshot. Disagreement = pid reuse → the candidate is
+ * dropped from this tick's pool with a `skip-mismatch` audit line, never killed.
+ *
+ * The executor lives here, not in the watcher: `taskkill /T /F` (and the one
+ * identity query behind it) are the only spawns in the reclaim face, so the
+ * watcher source itself stays zero-child-process (its spec greps for that,
+ * scoped to the watcher file).
  * @module dsh-task-fsm/host/reclaim-kill
  */
 import { spawnSync } from 'node:child_process'
@@ -86,6 +95,155 @@ function defaultIsAlive(pid: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'EPERM'
   }
+}
+
+/**
+ * One source's answer about one pid at one instant — creation FILETIME and
+ * command line arrive together, never split across sources (pid read here,
+ * creation read there = the pair can describe two different processes after a
+ * reuse, and no comparison below would notice).
+ */
+export interface PidIdentity {
+  /** Windows FILETIME (100ns ticks since 1601-01-01 UTC) — kill-audit `creation_ft` 同型. */
+  readonly creationFt: number
+  /** Command line verbatim from that same source (`''` = source reports none). */
+  readonly cmdline: string
+  /** Source name — both reads of one check must name the same source (同源). */
+  readonly source: string
+}
+
+/** Identity seam: one read, one source. Default = win32 CIM single query. */
+export type ReadPidIdentity = (pid: number) => PidIdentity | null
+
+/** Why a candidate never reached the executor. */
+export type IdentitySkip = 'creation-mismatch' | 'cmdline-mismatch' | 'identity-unreadable'
+
+/** Verdict of the pre-kill identity gate (ok = cleared to be killed). */
+export interface IdentityVerdict {
+  /** True when every leg agrees — the candidate may be killed. */
+  readonly ok: boolean
+  /** Why it was dropped (absent when `ok`). */
+  readonly skip?: IdentitySkip
+  /** Evidence line for the `skip-mismatch` audit record. */
+  readonly detail?: string
+}
+
+/** The default identity source (one `Win32_Process` query answers both fields). */
+const IDENTITY_SOURCE = 'win32-cim'
+
+/**
+ * Default identity read — ONE source, ONE query: `Win32_Process` carries both
+ * `CreationDate` and `CommandLine`, so pid + creation can never describe two
+ * different processes. Non-win32 / dead pid / spawn or parse failure → null
+ * (the gate reads that as「unreadable」and refuses to kill, fail-closed).
+ * @param pid - the candidate pid.
+ * @returns its identity, or null when this source cannot vouch for it.
+ */
+function defaultReadIdentity(pid: number): PidIdentity | null {
+  if (process.platform !== 'win32' || !Number.isInteger(pid) || pid <= 0) return null
+  try {
+    const script =
+      '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ' +
+      `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${String(pid)}" -ErrorAction SilentlyContinue; ` +
+      'if ($null -eq $p) { exit 0 }; ' +
+      '$ft = [int64](([datetime]$p.CreationDate).ToUniversalTime().Ticks); ' +
+      'Write-Output (@{ creationFt = $ft; cmdline = [string]$p.CommandLine } | ConvertTo-Json -Compress)'
+    const result = spawnSync('pwsh', ['-NoProfile', '-Command', script], {
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 5_000,
+    })
+    if (result.status !== 0 || result.stdout === null || result.stdout.trim() === '') return null
+    const row = JSON.parse(result.stdout) as { creationFt?: unknown; cmdline?: unknown }
+    const creationFt = typeof row.creationFt === 'number' ? row.creationFt : 0
+    if (!Number.isFinite(creationFt) || creationFt <= 0) return null // 读不到 creation = 不敢杀
+    return { creationFt, cmdline: typeof row.cmdline === 'string' ? row.cmdline : '', source: IDENTITY_SOURCE }
+  } catch {
+    return null
+  }
+}
+
+/** Lower-case, collapse runs of whitespace, drop one layer of quoting. */
+function normalizeCmdline(value: string): string {
+  const trimmed = value.trim().toLowerCase().replace(/\s+/g, ' ')
+  const unquoted = /^"(.*)"$/.exec(trimmed)
+  return unquoted === null ? trimmed : unquoted[1]
+}
+
+/** Program identity of a command line: last path segment, without extension. */
+function programHead(value: string): string {
+  const head = /^(\S+)/.exec(normalizeCmdline(value))?.[1]
+  if (head === undefined) return ''
+  const last = head.split(/[\\/]/).pop() ?? ''
+  return last.replace(/\.(exe|cmd|bat|com|cjs|mjs|js)$/i, '')
+}
+
+/**
+ * cmdline 快照核对 — the live command line must still be the process the 自账
+ * recorded for that pid. Full-sentence containment first (strongest), then
+ * program identity (the 自账 cmd is a label: `tsc -b … round 1` vs the live
+ * `node.exe …\tsc.js -b …`). No snapshot, or no readable live line = cannot
+ * vouch → false (fail-closed: an unverifiable pid is not killed).
+ * @param recorded - the cmd snapshot the pool row carries (自账).
+ * @param live - the command line the identity source just read.
+ * @returns true when the live line can be the recorded one's process.
+ */
+export function cmdlineSnapshotMatches(recorded: string, live: string): boolean {
+  const rec = normalizeCmdline(recorded)
+  const liv = normalizeCmdline(live)
+  if (rec === '' || liv === '') return false
+  if (liv.includes(rec)) return true
+  const head = programHead(rec)
+  if (head === '') return false
+  return liv.includes(head) || programHead(liv) === head
+}
+
+/**
+ * Pre-kill identity gate (kill-pool-identity-1204) — read the candidate's
+ * identity TWICE through the same source (creation_ft 同源复读) and reconcile
+ * both readings with the 自账 cmdline snapshot:
+ *
+ * 1. either read missing → `identity-unreadable` (fail-closed, no kill);
+ * 2. the two reads naming different sources → `creation-mismatch`
+ *    (两读不同源 = the pair is incoherent, never trusted);
+ * 3. creation FILETIME or cmdline disagreeing between the two reads →
+ *    `creation-mismatch` (the pid changed hands inside the read window);
+ * 4. live cmdline not matching the recorded snapshot → `cmdline-mismatch`
+ *    (the pid was recycled between the 自账 write and now — the 34624 shape).
+ *
+ * Any of these = drop from the pool, audit `skip-mismatch`, do NOT kill.
+ * @param candidate - pool row under consideration.
+ * @param read - the identity source (one source serves both reads).
+ * @returns whether it may be killed, and the evidence when it may not.
+ */
+export function verifyCandidateIdentity(candidate: KillCandidate, read: ReadPidIdentity): IdentityVerdict {
+  const first = read(candidate.pid)
+  const second = read(candidate.pid)
+  if (first === null || second === null) {
+    return { ok: false, skip: 'identity-unreadable', detail: `pid=${String(candidate.pid)} creation 读不到（fail-closed 不杀）` }
+  }
+  if (first.source !== second.source) {
+    return {
+      ok: false,
+      skip: 'creation-mismatch',
+      detail: `creation 两读不同源 first=${first.source} second=${second.source}`,
+    }
+  }
+  if (first.creationFt !== second.creationFt || first.cmdline !== second.cmdline) {
+    return {
+      ok: false,
+      skip: 'creation-mismatch',
+      detail: `creation 复读不等 first=${String(first.creationFt)} second=${String(second.creationFt)}`,
+    }
+  }
+  if (!cmdlineSnapshotMatches(candidate.cmd, first.cmdline)) {
+    return {
+      ok: false,
+      skip: 'cmdline-mismatch',
+      detail: `cmdline 快照不符 recorded=${candidate.cmd} live=${first.cmdline}`,
+    }
+  }
+  return { ok: true, detail: `creation=${String(first.creationFt)} cmdline=${first.cmdline}` }
 }
 
 /** Parse the metrics jsonl: latest row wins per pid (file order = time order). */
@@ -204,6 +362,8 @@ export interface KillTickInput {
   readonly state: KillState
   /** Liveness seam (default `process.kill(pid, 0)` probe). */
   readonly isAlive?: (pid: number) => boolean
+  /** Identity seam (creation_ft 同源复读 + cmdline 快照核对; default win32 CIM 单源). */
+  readonly readIdentity?: ReadPidIdentity
   /** Kill executor seam (default win32 `taskkill /T /F`). */
   readonly killPid?: (pid: number) => boolean
   /**
@@ -284,9 +444,29 @@ export function reclaimKillTick(input: KillTickInput): KillTickResult {
     isAlive: input.isAlive,
   })
   const { auto } = killOrder(pool)
-  const target = auto[0]
+  // 身份闸（kill-pool-identity-1204）：auto 行按序过 creation 同源复读 +
+  // cmdline 快照核对，mismatch → 剔出本拍池 + skip-mismatch 留痕、绝不杀；
+  // 全部不符 = 池空语义（无尝试、不耗预算）。
+  const readIdentity = input.readIdentity ?? defaultReadIdentity
+  let target: KillCandidate | undefined
+  for (const candidate of auto) {
+    const verdict = verifyCandidateIdentity(candidate, readIdentity)
+    if (verdict.ok) {
+      target = candidate
+      break
+    }
+    recordReclaimAudit(input.dshHome, {
+      ts: new Date(input.now).toISOString(),
+      action: 'skip-mismatch',
+      reason: 'mem-reclaim:hard-floor',
+      tier: 'tier2-kill',
+      freeMb: Math.round(input.free / MB),
+      targets: [String(candidate.pid)],
+      detail: `skip=${verdict.skip ?? 'identity-unreadable'} ${verdict.detail ?? ''} cmd=${candidate.cmd}`,
+    })
+  }
   if (target === undefined) {
-    return { state: input.state, killed: null, escalated: false } // 池空：无尝试、不耗预算
+    return { state: input.state, killed: null, escalated: false } // 池空/身份不符：无尝试、不耗预算
   }
 
   // intent-before-kill（kill-preaudit-1204）：动手前先落 outcome=pending 意图行
