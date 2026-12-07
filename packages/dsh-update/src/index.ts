@@ -29,6 +29,7 @@ import {
   type UpdateRunResult,
 } from './update.ts'
 import { makeUpdateRoutes } from './update-routes.ts'
+import { resolveKillAuditPath } from './kill-audit.ts'
 
 /** Cordis plugin name of the host half. */
 export const name = 'dsh-update'
@@ -117,7 +118,9 @@ export const apply = mountOnce('@linxin666/dsh-update', (ctx: Context): void => 
       // (same-day releases), which a plain exit-0 check would report as
       // success — the user then restarts and nothing changed.
       const result = await runUpdateVerified({
-        run: { profileDir: target.profileDir, packages: target.packages },
+        // killAuditPath：超时杀的 intent-before-kill 座位（kill-preaudit-1204，
+        // 单账本 kill-audit.log，fail-open 不挡杀）。
+        run: { profileDir: target.profileDir, packages: target.packages, killAuditPath: resolveKillAuditPath() },
         check: {
           anchorManifestPath: resolveAnchorPath(),
           resolve: hostResolve,

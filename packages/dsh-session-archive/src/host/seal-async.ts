@@ -23,7 +23,7 @@
  */
 
 import { computeSealInWorker, SealComputeError } from './seal-state.ts'
-import { memoPutSeal, probeSeal, type AnalyzeSealOptions } from './seal.ts'
+import { memoPutSeal, probeSeal, unknownSealCriteria, type AnalyzeSealOptions } from './seal.ts'
 import type { SealCheckResult } from '../core/types.ts'
 
 /**
@@ -47,7 +47,10 @@ export async function analyzeSealAsync(
     result = await computeSealInWorker(id, dir, options)
   } catch (error) {
     const detail = error instanceof SealComputeError ? error.detail : 'worker-error'
-    return { id, verdict: 'UNKNOWN', detail }
+    // Infra failures degrade to UNKNOWN with the machine detail — and, since
+    // archive-seal-criteria-1205, with the same 判据 table every other UNKNOWN
+    // carries (`readable` fails closed), so no UNKNOWN leaves the package bare.
+    return { id, verdict: 'UNKNOWN', detail, criteria: unknownSealCriteria(detail) }
   }
   if (probe.stamp !== undefined) memoPutSeal(probe.file, probe.stamp, result)
   return result

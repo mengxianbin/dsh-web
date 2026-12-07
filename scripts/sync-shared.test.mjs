@@ -24,10 +24,11 @@ test('copies cover the settings trio for all consumers plus host and http helper
   const entries = copyEntries().map(entry => ({ ...entry, target: entry.target.replaceAll('\\', '/') }))
   // The total is every generated copy in the manifest; the single-instance
   // guard alone contributes one mount-once.ts per host half (20 today). The
-  // buckets below partition the same set by target location. 163 = the 154
+  // buckets below partition the same set by target location. 165 = the 154
   // targets the manifest carried before the orphan sweep plus the 9 orphan
-  // copies that sweep registered (sync-shared-orphan-probe-1128).
-  assert.equal(entries.length, 163)
+  // copies that sweep registered (sync-shared-orphan-probe-1128) plus the
+  // 2 kill-audit.ts copies fan-out added by kill-preaudit-1204.
+  assert.equal(entries.length, 165)
   const clientTrio = entries.filter(entry => entry.target.includes('/src/client/'))
   assert.equal(clientTrio.length, 74)
   const hostCopies = entries.filter(entry => entry.target.includes('/src/host/')
@@ -37,7 +38,7 @@ test('copies cover the settings trio for all consumers plus host and http helper
     || entry.target.includes('/src/pair-access.ts')
     || entry.target.includes('/src/agent/')
     || entry.target.endsWith('/packages/dsh-task-board/src/http.ts'))
-  assert.equal(hostCopies.length, 71)
+  assert.equal(hostCopies.length, 72)
 })
 
 test('checkSync detects drift and applySync repairs it', async () => {

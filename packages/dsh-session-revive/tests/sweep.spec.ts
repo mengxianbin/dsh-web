@@ -318,6 +318,32 @@ describe('boot sweep orchestration', () => {
     expect(summary(sinks)?.detail).toMatchObject({ revived: 0, attached: 1 })
   })
 
+  // revive-attach-sweep-1206: an attach alone only resumes the Agent — it
+  // does not open a turn (browser auto re-attach at boot). The skip therefore
+  // needs a live Owner AND an open turn; the attached-idle shape must keep
+  // riding the decide chain or its red light hangs until a human types.
+  it('decides an attached session whose raw tail is closed — attach alone is not a driver (attach-sweep 正例)', async () => {
+    const { deps, sinks } = makeDeps(async () => [row('cand', { projections: TB_CLOSED_INTERRUPTED })], {
+      isAttached: () => true,
+    })
+    deps.readEvents = async () => [ev('turn/start'), ev('turn/end', { reason: { kind: 'interrupted' } })]
+    await runBootSweep(deps)
+    expect(sinks.decided.map((d) => d.sessionId)).toEqual(['cand'])
+    expect(summary(sinks)?.detail).toMatchObject({ revived: 1, attached: 0, confirmedClosed: 0 })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
+  it('still skips an attached session whose raw tail sits inside an open turn — never double-drive (attach-sweep 反例)', async () => {
+    const { deps, sinks } = makeDeps(async () => [row('cand', { projections: TB_OPEN })], {
+      isAttached: () => true,
+    })
+    deps.readEvents = async () => [ev('turn/start'), ev('assistant/message', { usage: { inputTokens: 10, cacheReadTokens: 5 } })]
+    await runBootSweep(deps)
+    expect(sinks.decided).toHaveLength(0)
+    expect(summary(sinks)?.detail).toMatchObject({ revived: 0, attached: 1 })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
   it('stops quietly when the sweep was aborted before it started', async () => {
     const controller = new AbortController()
     controller.abort()

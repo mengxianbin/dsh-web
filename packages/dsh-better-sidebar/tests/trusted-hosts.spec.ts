@@ -1,6 +1,6 @@
 /** The sidebar must use native Connection admission, never a reconstructed trust list. */
 import { describe, expect, it, vi } from 'vitest'
-import { apply } from '../src/index.ts'
+import { apply, inject } from '../src/index.ts'
 import type { SidebarHttpRequest, SidebarWebRoute, SidebarWebUpgradeRoute } from '../src/context-types.ts'
 
 /** No retired webRuntime service: every supported host answers admit() with a Peer or a refusal status. */
@@ -63,6 +63,14 @@ function response() {
 }
 
 describe('native Connection admission', () => {
+  it('declares the connection.authentication inject that admit() reads through the cordis guard', () => {
+    // The host's admit() touches `connection.authentication` (the credential
+    // registry) while the caller's frame is current, so the calling plugin
+    // must inject it — without the entry the guard throws
+    // "cannot get property \"connection.authentication\" without inject"
+    // and every fenced route answers 400 (observed 2026-11-30 host window).
+    expect(inject).toContain('connection.authentication')
+  })
   it('accepts the native verdict without webRuntime and preserves the request and method receiver', async () => {
     const mounted = mount()
     try {

@@ -38,7 +38,7 @@ import { execFileSync } from 'node:child_process'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
-import type { SealCheckResult, SealRef, SealVerdict } from '../core/types.ts'
+import type { SealCheckResult, SealCriterion, SealRef, SealVerdict } from '../core/types.ts'
 
 // ---- Vocabulary copied from scripts/dsh/session-sentinel-scan.mjs ----
 
@@ -113,6 +113,126 @@ const PASTE_REMEDY = '末行须原样粘贴 save-status.py 输出的整行背书
 
 /** The save-first remedy for a pending turn (seal-remedy-1119 receipt). */
 const SAVE_FIRST_REMEDY = 'save 未完成（PENDING）：先完成 save（清 dirty / 合入 / 推送），重跑 python scripts/git/save-status.py 取 DONE 背书行整行作为末条助手消息末行后重试归档'
+
+// ---- 判据输出 (archive-seal-criteria-1205): five dimensions, tool-side wording ----
+//
+// The structured 判据表 the archive dialog renders verbatim. The five ids,
+// their names, their 预期 text and the pass/fail/na mapping all live here and
+// nowhere else (UI 单纯按槽位渲染，不认识任何判据词); every 现状 (`actual`)
+// string is built from a reading this run already took — 实读末行 / 事件数 /
+// followUpCount / mtime / 背书复算结论 — never canned.
+
+type SealCriterionId = SealCriterion['id']
+
+/** One dimension's judged reading: the state plus the text actually read. */
+interface CriterionReading {
+  readonly state: SealCriterion['state']
+  readonly actual: string
+}
+
+/** The five readings that make one result's `criteria` (order = wire order). */
+interface CriterionReadings {
+  readonly readable: CriterionReading
+  readonly sentinel: CriterionReading
+  readonly endorsement: CriterionReading
+  readonly stale: CriterionReading
+  readonly era: CriterionReading
+}
+
+/**
+ * What one judged (non-UNKNOWN) outcome reports: the machine detail that
+ * decided it, plus the readings that decision actually produced — the
+ * sentinel token found on the judged line, that line itself, and the
+ * endorsement recheck's failure reason when it ran.
+ */
+interface JudgedContext {
+  readonly detail: string
+  readonly token?: string
+  readonly line?: string
+  readonly reason?: string
+}
+
+/** Dimension names (中文, tool-side single source). */
+const CRITERION_NAME = {
+  readable: '转录可解',
+  sentinel: '末回合作决定性哨兵',
+  endorsement: '背书行形态与复算（一票否决）',
+  stale: 'DONE 之后零续聊',
+  era: '纪元档',
+} as const satisfies Record<SealCriterionId, string>
+
+/** 预期 (中文, tool-side single source) — the shape each dimension requires. */
+const CRITERION_EXPECTED = {
+  readable: '会话转录可 zstd 解码且事件数 > 0（否则判 UNKNOWN，不给绿）',
+  sentinel: '末回合最后一条助手消息含决定性哨兵 SAVE_STATUS=DONE | PENDING(n) | N_A 之一',
+  // ENDORSEMENT_SHAPE is the same single-source shape the SealRef receipt quotes.
+  endorsement: `背书行七格齐全 ${ENDORSEMENT_SHAPE}，且每个 hash 在关联仓 cat-file -e 存在、branch -r --contains 可达`,
+  stale: '哨兵行之后 0 条新消息（≥1 条即判 sentinel-stale 降档）',
+  era: '末次写入 ≥ 哨兵纪元 2026-10-26 00:00+08:00 才走现代严格规则；早于纪元按 LEGACY 默认放行',
+} as const satisfies Record<SealCriterionId, string>
+
+/** `mtime` as the 判据表 shows it: local `YYYY-MM-DD HH:MM` (computed, never canned). */
+function stampText(mtimeMs: number): string {
+  const at = new Date(mtimeMs)
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${String(at.getFullYear())}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`
+}
+
+/**
+ * The 纪元档 reading for one pre-read stamp: `na` before the sentinel era
+ * (LEGACY default-pass applies), `pass` on a modern file, `na` when no stamp
+ * could be taken (a stat failure never green-lights, and never lies either).
+ */
+function eraReading(stamp: { readonly mtimeMs: number; readonly size: number } | undefined): CriterionReading {
+  if (stamp === undefined) return { state: 'na', actual: 'mtime 未读到（stat 失败），按现代严格规则保守判定' }
+  const at = stampText(stamp.mtimeMs)
+  if (stamp.mtimeMs < SENTINEL_ERA_START) return { state: 'na', actual: `${at} 早于哨兵纪元 2026-10-26 → LEGACY 默认放行` }
+  return { state: 'pass', actual: `${at} ≥ 哨兵纪元 2026-10-26 → 走现代严格规则` }
+}
+
+/** Assemble one result's `criteria` in the fixed wire order. */
+function sealCriteria(readings: CriterionReadings): readonly SealCriterion[] {
+  return (['readable', 'sentinel', 'endorsement', 'stale', 'era'] as const).map(id => ({
+    id,
+    name: CRITERION_NAME[id],
+    expected: CRITERION_EXPECTED[id],
+    actual: readings[id].actual,
+    state: readings[id].state,
+  }))
+}
+
+/**
+ * The five readings for an UNKNOWN outcome (archive-seal-criteria-1205): the
+ * `readable` dimension fails closed — an unreadable transcript is exactly what
+ * turned the verdict UNKNOWN — and the other four read `na`, because a
+ * judgement that could not decode the transcript has no sentinel / 背书 /
+ * 续聊 / 纪元 reading to report. Exported so every UNKNOWN the plugin builds
+ * (the worker's catch, the async channel's infra failure) carries the same
+ * table instead of a bare grouping.
+ * @param detail - the machine detail the UNKNOWN carries.
+ * @param stamp - the pre-read stamp, when one exists (it still dates the era).
+ * @returns the five criteria in wire order.
+ */
+export function unknownSealCriteria(
+  detail: string,
+  stamp?: { readonly mtimeMs: number; readonly size: number },
+): readonly SealCriterion[] {
+  const why = detail === DETAIL.decodeFail
+    ? '转录读出但解码失败（zstd/读取异常），未解析出任何事件'
+    : detail === DETAIL.emptyTranscript
+      ? '转录为空：可读文本中解析出 0 事件'
+      : detail === DETAIL.transcriptNotFound
+        ? '会话转录未找到（目录缺失或目录内无 session.vN.jsonl）'
+        : `转录未读出（${detail}），未解析出任何事件`
+  return sealCriteria({
+    readable: { state: 'fail', actual: why },
+    sentinel: { state: 'na', actual: '转录不可读，末回合哨兵未判定' },
+    endorsement: { state: 'na', actual: '转录不可读，背书复算未运行' },
+    stale: { state: 'na', actual: '转录不可读，续聊未计数' },
+    era: eraReading(stamp),
+  })
+}
+
 
 /**
  * The actionable `seal-required` receipt (seal-remedy-1119, 2026-11-19 用户
@@ -222,6 +342,16 @@ function lastLineOf(text: string): string {
     if (line !== '') return line
   }
   return ''
+}
+
+/**
+ * The sentinel token a text actually carried (archive-seal-criteria-1205):
+ * the newest `SAVE_STATUS=…` on its last non-empty line, e.g.
+ * `SAVE_STATUS=PENDING(2)` — the 现状 a 判据 row quotes instead of a canned
+ * label. `undefined` when the line carries no sentinel (a save-trace line).
+ */
+function sentinelTokenOf(text: string): string | undefined {
+  return [...lastLineOf(text).matchAll(new RegExp(SENTINEL, 'g'))].pop()?.[0]
 }
 
 /**
@@ -403,9 +533,13 @@ export type SealProbe =
  *   the pre-read stamp the caller must memoize against after deriving.
  */
 export function probeSeal(id: string, dir: string | undefined, options?: AnalyzeSealOptions): SealProbe {
-  if (dir === undefined) return { kind: 'answer', result: { id, verdict: 'UNKNOWN', detail: DETAIL.transcriptNotFound } }
+  if (dir === undefined) {
+    return { kind: 'answer', result: { id, verdict: 'UNKNOWN', detail: DETAIL.transcriptNotFound, criteria: unknownSealCriteria(DETAIL.transcriptNotFound) } }
+  }
   const file = latestTranscriptPath(dir)
-  if (file === undefined) return { kind: 'answer', result: { id, verdict: 'UNKNOWN', detail: DETAIL.transcriptNotFound } }
+  if (file === undefined) {
+    return { kind: 'answer', result: { id, verdict: 'UNKNOWN', detail: DETAIL.transcriptNotFound, criteria: unknownSealCriteria(DETAIL.transcriptNotFound) } }
+  }
 
   // Stamp before read, on purpose: a stamp taken after the read could pair a
   // post-append key with pre-append content and serve that stale verdict
@@ -466,9 +600,9 @@ function deriveSeal(
   try {
     text = decodeBuffer(file, readFileSync(file))
   } catch {
-    return { id, verdict: 'UNKNOWN', detail: DETAIL.decodeFail }
+    return { id, verdict: 'UNKNOWN', detail: DETAIL.decodeFail, criteria: unknownSealCriteria(DETAIL.decodeFail, stamp) }
   }
-  if (!text) return { id, verdict: 'UNKNOWN', detail: DETAIL.emptyTranscript }
+  if (!text) return { id, verdict: 'UNKNOWN', detail: DETAIL.emptyTranscript, criteria: unknownSealCriteria(DETAIL.emptyTranscript, stamp) }
 
   // One pass: the last turn's assistant texts (a `user/message` restarts the
   // turn), save traces anywhere, earlier sentinels, and the chat-message count
@@ -476,6 +610,7 @@ function deriveSeal(
   const turnMessages: string[] = []
   let saveTraceAnywhere = false
   let earlierSentinel = false
+  let earlierToken: string | undefined
   let chatCount = 0
   let chatAtSentinel = 0
   let eventCount = 0
@@ -496,6 +631,9 @@ function deriveSeal(
         if (SAVE_TRACE.test(t)) saveTraceAnywhere = true
         if (SENTINEL.test(t)) {
           earlierSentinel = true
+          // The token itself is only read on the (rare) sentinel-bearing
+          // message — the 判据 row quotes the sentinel it actually saw.
+          earlierToken = [...t.matchAll(new RegExp(SENTINEL, 'g'))].pop()?.[0]
           chatAtSentinel = chatCount
         }
         turnMessages.push(t)
@@ -511,7 +649,7 @@ function deriveSeal(
   // Text that parses to no events at all is "解不出" (contract: 解不出/找不到
   // = UNKNOWN), never a silent NEUTRAL pass; real transcripts always open with
   // a `session` root event.
-  if (eventCount === 0) return { id, verdict: 'UNKNOWN', detail: DETAIL.emptyTranscript }
+  if (eventCount === 0) return { id, verdict: 'UNKNOWN', detail: DETAIL.emptyTranscript, criteria: unknownSealCriteria(DETAIL.emptyTranscript, stamp) }
 
   // LEGACY cut: the file's last write before the sentinel era makes any
   // unsealed read a legacy save session (default-pass, no verdict asserted).
@@ -523,7 +661,103 @@ function deriveSeal(
   // The wire last line (seal-remedy-1119): what the gate read as the turn's
   // final line — the thing a `seal-required` receipt tells the caller to fix.
   const lastLine = lastLineOf(turnMessages[turnMessages.length - 1] ?? '').slice(0, 300)
-  const legacyRow = (): SealCheckResult => ({ id, verdict: 'LEGACY', detail: DETAIL.legacy, lastLine })
+
+  // ---- 判据读数 (archive-seal-criteria-1205) ----
+  // Everything the five dimensions report was already taken by the scan
+  // above, so the table is assembled from it: no second transcript read, no
+  // canned wording. `followUp` is the same number the stale row puts on the
+  // wire (followUpCount), `era` reads the pre-read stamp.
+  const followUp = chatAtSentinel > 0 ? Math.max(chatCount - chatAtSentinel, 0) : 0
+  const readable: CriterionReading = {
+    state: 'pass',
+    actual: `解码成功 · ${eventCount} 事件${stamp === undefined ? '' : ` · 末次写入 ${stampText(stamp.mtimeMs)}`}`,
+  }
+  const era = eraReading(stamp)
+
+  /**
+   * The five readings for one judged outcome. The detail names the decision;
+   * `pass`/`fail` follow the five-dimension mapping (任务书 §2), `na` marks a
+   * dimension that did not apply to this outcome (zero-output exemption, no
+   * DONE to复算, no sentinel scenario, LEGACY default-pass).
+   */
+  const judgedCriteria = (context: JudgedContext): readonly SealCriterion[] => {
+    const { detail, token, line, reason } = context
+    const judged = line === undefined || line === '' ? lastLine : line.slice(0, 300)
+    const noDone = { state: 'na', actual: '无 DONE 命中，背书复算不适用' } satisfies CriterionReading
+    const noSentinelScenario = { state: 'na', actual: '无哨兵场景，无续聊判据' } satisfies CriterionReading
+
+    let sentinel: CriterionReading
+    let endorsement: CriterionReading
+    let stale: CriterionReading
+    switch (detail) {
+      case DETAIL.sentinelOk:
+        sentinel = { state: 'pass', actual: `末回合末行命中 ${token ?? 'SAVE_STATUS=DONE'}` }
+        endorsement = { state: 'pass', actual: `实读末行 ${judged} → 背书七格齐全、声明 hash 逐个在关联仓存在且 remote 可达（复算通过）` }
+        stale = { state: 'pass', actual: `哨兵行之后 ${followUp} 条新消息（未触发 sentinel-stale 降档）` }
+        break
+      case DETAIL.noArtifacts:
+        sentinel = { state: 'pass', actual: `末回合末行命中 ${token ?? 'SAVE_STATUS=N_A'}` }
+        endorsement = { state: 'na', actual: `N_A 零产出豁免，背书复算不运行（实读末行 ${judged}）` }
+        stale = { state: 'na', actual: 'N_A 无 DONE 续聊判据' }
+        break
+      case DETAIL.pending:
+        sentinel = { state: 'pass', actual: `末回合末行命中 ${token ?? 'SAVE_STATUS=PENDING'}` }
+        endorsement = { state: 'na', actual: `未达 DONE（实读末行 ${judged}），背书复算不适用` }
+        stale = { state: 'na', actual: '无 DONE 哨兵，无续聊判据' }
+        break
+      case DETAIL.noEndorsement:
+        sentinel = { state: 'pass', actual: `末回合末行命中 ${token ?? 'SAVE_STATUS=DONE'}（背书复算未过）` }
+        endorsement = { state: 'fail', actual: `实读末行 ${judged} → ${reason ?? '背书复算未通过（fail-closed）'} → fail-closed 判 no-endorsement` }
+        stale = { state: 'pass', actual: `哨兵行之后 ${followUp} 条新消息（未触发 sentinel-stale 降档）` }
+        break
+      case DETAIL.stale:
+        sentinel = { state: 'pass', actual: `末回合无哨兵，转录内更早哨兵 ${token ?? 'SAVE_STATUS='} 在第 ${chatAtSentinel} 条消息（共 ${chatCount} 条）` }
+        endorsement = { state: 'na', actual: `决定性 DONE 不在末回合，背书复算未触发（更早哨兵 ${token ?? 'SAVE_STATUS='}）` }
+        stale = { state: 'fail', actual: `哨兵行之后 ${followUp} 条新消息（≥1 → sentinel-stale 降档）` }
+        break
+      case DETAIL.saveTail:
+        sentinel = { state: 'fail', actual: `末回合末行是 save 痕迹行而非决定性哨兵：${judged}` }
+        endorsement = noDone
+        stale = noSentinelScenario
+        break
+      case DETAIL.saveTrace:
+        sentinel = { state: 'fail', actual: `全转录有 save 痕迹，末回合无决定性哨兵（实读末行 ${lastLine === '' ? '（空）' : lastLine}）` }
+        endorsement = noDone
+        stale = noSentinelScenario
+        break
+      case DETAIL.workTrace:
+        sentinel = { state: 'fail', actual: '无哨兵、无 save 痕迹，检出工作痕迹（backticked hash / 落点头）' }
+        endorsement = noDone
+        stale = noSentinelScenario
+        break
+      case DETAIL.noSaveTrace:
+        sentinel = { state: 'na', actual: '末回合与全转录均无哨兵、无 save 痕迹（未见收口流程）' }
+        endorsement = noDone
+        stale = noSentinelScenario
+        break
+      case DETAIL.legacy:
+        // LEGACY default-pass: the era dimension is `na`, and no modern
+        // dimension may report a fail against a file the cut exempts.
+        sentinel = { state: 'na', actual: '纪元前文件按 LEGACY 默认放行，不按现代哨兵规则判定' }
+        endorsement = { state: 'na', actual: '纪元前文件按 LEGACY 默认放行，背书复算不适用' }
+        stale = { state: 'na', actual: '纪元前文件按 LEGACY 默认放行，无续聊判据' }
+        break
+      default:
+        sentinel = { state: 'na', actual: `detail=${detail} 未提供哨兵读数` }
+        endorsement = noDone
+        stale = noSentinelScenario
+        break
+    }
+    return sealCriteria({ readable, sentinel, endorsement, stale, era })
+  }
+
+  const legacyRow = (): SealCheckResult => ({
+    id,
+    verdict: 'LEGACY',
+    detail: DETAIL.legacy,
+    lastLine,
+    criteria: judgedCriteria({ detail: DETAIL.legacy }),
+  })
 
   // The decision pass (seal-shadow-1119, 乙): hits arrive newest-first and
   // the first **deciding** signal wins — N_A and PENDING decide outright; a
@@ -537,6 +771,7 @@ function deriveSeal(
   const hits = judge(turnMessages)
   let decided: JudgeHit | undefined
   let failedDone: JudgeHit | undefined
+  let failedReason: string | undefined
   let saveTail: JudgeHit | undefined
   for (const hit of hits) {
     if (hit.verdict === 'N_A') { decided = hit; break }
@@ -565,33 +800,55 @@ function deriveSeal(
       // a failed DONE's *decision* is UNSEALED/no-endorsement even though the
       // raw signal read DONE/sentinel-ok — remembering the raw hit would
       // re-green the very red this branch exists to produce.
-      failedDone ??= { verdict: 'UNSEALED', detail: DETAIL.noEndorsement, message: hit.message }
+      if (failedDone === undefined) {
+        failedDone = { verdict: 'UNSEALED', detail: DETAIL.noEndorsement, message: hit.message }
+        // The 判据 row quotes WHY this very line failed (which cell / which
+        // hash), paired with the line it judged — never a later scan's reason.
+        failedReason = endorsement.reason
+      }
       continue
     }
     saveTail ??= hit
   }
   decided ??= failedDone ?? saveTail
   if (decided !== undefined) {
+    // The judged line + token come from the message THIS decision read —
+    // under the last-turn gate it may sit earlier in the turn than lastLine.
+    const context: JudgedContext = {
+      detail: decided.detail,
+      token: sentinelTokenOf(decided.message),
+      line: lastLineOf(decided.message),
+      reason: failedReason,
+    }
     // An unsealed read of a pre-era file default-passes as LEGACY — every
     // UNSEALED decision except pending, exactly as the cut always applied
     // (no-endorsement joins that set uniformly; a pre-era file carrying an
     // unendorsed DONE claim is the same legacy default-pass).
     if (decided.verdict === 'UNSEALED' && legacy && !decided.detail.startsWith(DETAIL.pending)) return legacyRow()
-    return { id, verdict: decided.verdict, detail: decided.detail, lastLine }
+    return { id, verdict: decided.verdict, detail: decided.detail, lastLine, criteria: judgedCriteria(context) }
   }
   if (saveTraceAnywhere || earlierSentinel) {
     if (legacy) return legacyRow()
     if (earlierSentinel) {
       // Stale tier: a save completed earlier, the conversation continued after it.
-      return { id, verdict: 'UNSEALED', detail: DETAIL.stale, followUpCount: chatCount - chatAtSentinel, lastLine }
+      return {
+        id,
+        verdict: 'UNSEALED',
+        detail: DETAIL.stale,
+        followUpCount: chatCount - chatAtSentinel,
+        lastLine,
+        criteria: judgedCriteria({ detail: DETAIL.stale, token: earlierToken, line: lastLine }),
+      }
     }
-    return { id, verdict: 'UNSEALED', detail: DETAIL.saveTrace, lastLine }
+    return { id, verdict: 'UNSEALED', detail: DETAIL.saveTrace, lastLine, criteria: judgedCriteria({ detail: DETAIL.saveTrace, line: lastLine }) }
   }
   // 补法闸 (2026-11-05): no sentinel, no save trace, but the transcript shows
   // real work (commit hash / board backfill) — UNSEALED instead of the
   // default-pass NEUTRAL, so the gate never silently swallows it.
-  if (WORK_TRACE.test(text)) return { id, verdict: 'UNSEALED', detail: DETAIL.workTrace, lastLine }
-  return { id, verdict: 'NEUTRAL', detail: DETAIL.noSaveTrace, lastLine }
+  if (WORK_TRACE.test(text)) {
+    return { id, verdict: 'UNSEALED', detail: DETAIL.workTrace, lastLine, criteria: judgedCriteria({ detail: DETAIL.workTrace, line: lastLine }) }
+  }
+  return { id, verdict: 'NEUTRAL', detail: DETAIL.noSaveTrace, lastLine, criteria: judgedCriteria({ detail: DETAIL.noSaveTrace, line: lastLine }) }
 }
 
 // ---- Endorsement recheck (seal-noendorse-green-1106, save 可靠性批3 ②) ----
@@ -735,10 +992,15 @@ function repoCandidates(transcript: string): string[] {
  * `holds` is the fail-closed verdict; `probeFailed` records whether any git
  * probe failed (timeout / spawn / non-zero exit) instead of answering — the
  * caller reruns the whole check once on that signal before judging red.
+ * `reason` (archive-seal-criteria-1205) names the FIRST cell/hash that failed
+ * this judgement — the 现状 the `endorsement` 判据 row quotes — and is absent
+ * on a green recheck; it never changes `holds`/`probeFailed`.
  */
 interface EndorsementCheck {
   readonly holds: boolean
   readonly probeFailed: boolean
+  /** Why this line failed the recheck (which cell, which hash); green reads omit it. */
+  readonly reason?: string
 }
 
 /**
@@ -767,7 +1029,7 @@ interface EndorsementCheck {
 function checkEndorsement(message: string, transcript: string): EndorsementCheck {
   const tails = [...message.matchAll(DONE_TAIL_RE)].map((match) => match[1])
   const tail = tails[tails.length - 1] ?? ''
-  if (!/commits=\d+\/\d+/.test(tail)) return { holds: false, probeFailed: false }
+  if (!/commits=\d+\/\d+/.test(tail)) return { holds: false, probeFailed: false, reason: '背书行缺 commits=n/n 格（七格形态不全）' }
   let hashes: string[]
   if (/\bhashes=/.test(tail)) {
     // Declared mode: verify the declared lists only; each list must match its
@@ -787,17 +1049,20 @@ function checkEndorsement(message: string, transcript: string): EndorsementCheck
       // dropped). Prefix truncation ≠ loose hex-substring extraction — no
       // picking hex fragments out of arbitrary positions (防伪不降级).
       const list = hit[1].split(',').filter(Boolean).map((item) => (item.replace(/^[`\s]+/, '').match(/^[0-9a-f]*/) ?? [''])[0])
-      if (list.some((item) => !/^[0-9a-f]{7,40}$/.test(item))) return { holds: false, probeFailed: false }
+      const invalid = list.find((item) => !/^[0-9a-f]{7,40}$/.test(item))
+      if (invalid !== undefined) return { holds: false, probeFailed: false, reason: `hashes= 清单项「${invalid}」不是 7–40 位 hex` }
       const commits = /\bcommits=(\d+)\/(\d+)/.exec(candidate)
-      if (commits === null || commits[1] !== commits[2] || Number(commits[2]) !== list.length) return { holds: false, probeFailed: false }
+      if (commits === null) return { holds: false, probeFailed: false, reason: '带 hashes= 的背书行缺 commits=n/n 格' }
+      if (commits[1] !== commits[2]) return { holds: false, probeFailed: false, reason: `commits=${commits[1]}/${commits[2]} 自相矛盾（分子≠分母）` }
+      if (Number(commits[2]) !== list.length) return { holds: false, probeFailed: false, reason: `commits=${commits[1]}/${commits[2]} 与 hashes= 清单长度 ${list.length} 不符` }
       declared.push(...list)
     }
     hashes = [...new Set(declared)]
-    if (hashes.length === 0) return { holds: false, probeFailed: false }
+    if (hashes.length === 0) return { holds: false, probeFailed: false, reason: 'hashes= 清单为空（无可核 hash）' }
   } else {
     // Legacy tail (no hashes=): full message scan, unchanged from before.
     hashes = [...new Set([...message.matchAll(HASH_RE)].map((match) => match[1]))]
-    if (hashes.length === 0) return { holds: false, probeFailed: false }
+    if (hashes.length === 0) return { holds: false, probeFailed: false, reason: '背书行无 hashes= 格，正文亦未检出 backticked hash' }
   }
   const repos = repoCandidates(transcript)
   // archive-seal-gitprobe-1117 ③ 批量化快路: ≥2 hash 才走（1 个 hash 无批可言，
@@ -820,16 +1085,16 @@ function checkEndorsement(message: string, transcript: string): EndorsementCheck
       }
       probeFailed = true
     }
-    if (home === undefined) return { holds: false, probeFailed }
+    if (home === undefined) return { holds: false, probeFailed, reason: `hash ${hash} 不在任一关联仓（cat-file -e 未命中）` }
     const refsProbe = gitRun(home, ['branch', '-r', '--contains', hash])
-    if (!refsProbe.ok) return { holds: false, probeFailed: true }
+    if (!refsProbe.ok) return { holds: false, probeFailed: true, reason: `hash ${hash} 的 branch -r --contains 探针未答（${refsProbe.cause}）` }
     const refs = refsProbe.out
       .split('\n')
       .map((line) => line.trim())
       .filter((line) => line !== '' && !line.includes('->'))
     // Clean negative: the probe answered (exit 0) and no remote ref carries
     // the hash — deterministic, nothing to retry.
-    if (refs.length === 0) return { holds: false, probeFailed }
+    if (refs.length === 0) return { holds: false, probeFailed, reason: `hash ${hash} 不被任何 remote-tracking ref 包含（未推送/不可达）` }
   }
   return { holds: true, probeFailed }
 }

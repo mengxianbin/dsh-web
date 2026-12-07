@@ -20,6 +20,8 @@
  * machine's in-flight marker (a stuck marker would deny forever).
  */
 
+import { randomUUID } from 'node:crypto'
+
 /** Header facts the dispatch needs; captured from list rows and live events. */
 export interface ChildHeaderFacts {
   readonly origin?: 'subagent'
@@ -47,6 +49,79 @@ export interface NudgeDeliveryDeps {
   failed(sessionId: string, error: unknown): void
   /** Intercepted before any send — clear in-flight, land `stall-unsendable`. */
   unsendable(sessionId: string, reason: UnsendableReason): void
+}
+
+/**
+ * Structural view of the host subagent prompt seam (same projection style as
+ * `ReviveSessionApi` in the plugin shell): one **superset** request satisfies
+ * both cohorts. The pinned compile face (`@deepseek-ai/dsh-subagent` 0.2.1-rc.3)
+ * validates `parentSessionId` + `mode:'continuable'` and resolves the live
+ * parent it authorizes; the running harness (0.2.3-alpha.2) validates only
+ * `{childSessionId, delivery}` — `z.object` strip mode, no `.strict()`
+ * (`control.ts`) — builds the user source from `requestId`, and ignores the
+ * legacy fields. `prompt()` exists on both faces, so a single call covers
+ * either host without a pin bump (pin change = T2 归人 — untouched here).
+ */
+export interface SubagentPromptSeam {
+  prompt(
+    request: {
+      requestId: string
+      parentSessionId: string
+      childSessionId: string
+      mode: 'continuable'
+      delivery: 'queue'
+      content: readonly { type: 'text'; text: string }[]
+    },
+    signal: AbortSignal,
+  ): Promise<unknown>
+}
+
+/**
+ * Deliver one child nudge through the host's `SubagentRuntime.prompt()` seam.
+ * Replaces the removed `queueHostSubagentPrompt` /
+ * `Symbol.for('dsh.subagent.deliverPrompt')` key: the harness deleted that
+ * symbol in `f67ca5b866` and shipped without a shim since `dsh-v0.2.2-rc.2`,
+ * so the capability now lives only behind `prompt()` (ruling: version skew is
+ * the plugin's side to follow — see the task board row
+ * `content/tech/ai/dsh/tasks.md#subagent-nudge-seam-1206`).
+ *
+ * Loud version-skew guard: a runtime without `prompt()` fails with an explicit
+ * 「版本偏斜」 error naming the seam and the board row, never a bare
+ * `TypeError: … is not a function`.
+ *
+ * @param runtime - `ctx.get('subagents')` service, or `undefined`.
+ * @param parent - live direct parent agent; its `id` rides the superset request.
+ * @param childId - target child session id.
+ * @param text - nudge body.
+ * @param signal - sweep abort signal.
+ * @throws `subagents runtime unavailable` when the service is absent; a
+ *   版本偏斜 error when the host exposes no `prompt()` seam.
+ */
+export async function deliverChildPrompt(
+  runtime: unknown,
+  parent: unknown,
+  childId: string,
+  text: string,
+  signal: AbortSignal,
+): Promise<void> {
+  if (runtime === undefined || runtime === null) throw new Error('subagents runtime unavailable')
+  const seam = runtime as Partial<SubagentPromptSeam>
+  if (typeof seam.prompt !== 'function') {
+    throw new Error(
+      '版本偏斜：宿主 subagent runtime 无 prompt() 缝——dsh-session-revive 编译面 pin（读数见本包 package.json @deepseek-ai/dsh-subagent）与运行宿主 harness 不对齐；排查 = content/tech/ai/dsh/tasks.md#subagent-nudge-seam-1206',
+    )
+  }
+  await seam.prompt(
+    {
+      requestId: `session-revive-${randomUUID()}`,
+      parentSessionId: (parent as { id: string }).id,
+      childSessionId: childId,
+      mode: 'continuable',
+      delivery: 'queue',
+      content: [{ type: 'text', text }],
+    },
+    signal,
+  )
 }
 
 /**

@@ -15,7 +15,7 @@
  */
 
 import { parentPort } from 'node:worker_threads'
-import { analyzeSeal } from './seal.ts'
+import { analyzeSeal, unknownSealCriteria } from './seal.ts'
 import type { SealCheckResult } from '../core/types.ts'
 
 /** One request frame from the spawning parent. */
@@ -39,8 +39,10 @@ if (port !== null) {
     } catch (error) {
       // analyzeSeal degrades every read failure itself; an unexpected throw
       // still answers so the parent never waits on a silent worker — the
-      // client-visible form is the same UNKNOWN the endpoint would serve.
-      result = { id: request.id, verdict: 'UNKNOWN', detail: 'decode-fail' }
+      // client-visible form is the same UNKNOWN the endpoint would serve,
+      // 判据 table included (archive-seal-criteria-1205: every UNKNOWN carries
+      // a failing `readable` row instead of a bare grouping).
+      result = { id: request.id, verdict: 'UNKNOWN', detail: 'decode-fail', criteria: unknownSealCriteria('decode-fail') }
       void error
     }
     port.postMessage({ result })
