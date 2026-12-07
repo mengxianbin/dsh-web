@@ -551,20 +551,43 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
                 return
               }
             } else if (e1.status !== 200) {
-              const guard = typeof e1.json.guard === 'string' ? e1.json.guard : undefined
-              const detail = typeof e1.json.detail === 'string' ? e1.json.detail
-                : typeof e1.json.error === 'string' ? e1.json.error : JSON.stringify(e1.json)
-              const hint = guard === 'G3'
-                ? `；hint=开 scope 归人：POST /api/task-fsm/scope {key:"${seam.scope}",prio:"red|yellow",intent}`
-                : guard === 'G2' ? '；hint=同 taskRef FSM 已有 active 会话（409 防双跑）' : ''
-              console.warn(`[dispatch-fsm-e1] REFUSED status=${e1.status} taskRef=${taskRef} event=E1 guard=${guard ?? '-'} detail=${detail} orphanSession=${sessionId}${hint}`)
-              writeJson(res, e1.status >= 400 ? e1.status : 503, {
-                ok: false,
-                error: `E1_BLOCKED E1=${e1.status} ${detail}${hint}`,
-                ...(guard === undefined ? {} : { guard }),
-                taskRef,
-              })
-              return
+              // 幂等续投 (dispatch-timeout-halfstate-1207 修法 a): status 0 = loopback
+              // fetch 被 `AbortSignal.timeout(5_000)` 掐掉 (fsm-seam fsmFetch)，只是
+              // 客户端等待被放弃——服务端 transition 可能已完成落盘 (E1.at 在 abort 前
+              // 1–4s 落，三例日志实读)。本地复读 FSM (seat C 直读、零 loopback、无 5s
+              // 竞速) 确认 session.id 已回写本次 sessionId → E1 已受理，跳过拒派继续
+              // 入队 prompt 回 200 (语义 = 「没入队就续投」，半态不再产生)；不匹配 /
+              // 复读不到 → 原 503 fail-closed 一字不改 (诚实失败，5c 判据面零碰)。
+              let landed = false
+              if (e1.status === 0 && taskRef !== undefined && fsmSeam !== undefined && origin !== undefined) {
+                const reread = await fsmSeam.get(origin, 'state')
+                landed = reread.status === 200 && recordBriefOf(reread, taskRef).sessionId === sessionId
+                if (!landed) {
+                  // 未落也要响亮留痕（可用性四问④：修后半态再现必须可查，不许静默）。
+                  const why = reread.status === 200
+                    ? `session.id 不匹配（复读=${recordBriefOf(reread, taskRef).sessionId || '空'}）`
+                    : `复读失败 status=${reread.status}`
+                  console.warn(`[dispatch-fsm-e1] timeout but E1 NOT landed — fail-closed 503 (dispatch-timeout-halfstate-1207) taskRef=${taskRef} sessionId=${sessionId} ${why}`)
+                }
+              }
+              if (landed) {
+                console.warn(`[dispatch-fsm-e1] timeout but E1 landed — idempotent continuation (dispatch-timeout-halfstate-1207) taskRef=${taskRef} sessionId=${sessionId}`)
+              } else {
+                const guard = typeof e1.json.guard === 'string' ? e1.json.guard : undefined
+                const detail = typeof e1.json.detail === 'string' ? e1.json.detail
+                  : typeof e1.json.error === 'string' ? e1.json.error : JSON.stringify(e1.json)
+                const hint = guard === 'G3'
+                  ? `；hint=开 scope 归人：POST /api/task-fsm/scope {key:"${seam.scope}",prio:"red|yellow",intent}`
+                  : guard === 'G2' ? '；hint=同 taskRef FSM 已有 active 会话（409 防双跑）' : ''
+                console.warn(`[dispatch-fsm-e1] REFUSED status=${e1.status} taskRef=${taskRef} event=E1 guard=${guard ?? '-'} detail=${detail} orphanSession=${sessionId}${hint}`)
+                writeJson(res, e1.status >= 400 ? e1.status : 503, {
+                  ok: false,
+                  error: `E1_BLOCKED E1=${e1.status} ${detail}${hint}`,
+                  ...(guard === undefined ? {} : { guard }),
+                  taskRef,
+                })
+                return
+              }
             }
           }
           // B 案兜底挂载（§2-③）：会话已建，把 id 补写到空洞记录。失败 = 留痕继续

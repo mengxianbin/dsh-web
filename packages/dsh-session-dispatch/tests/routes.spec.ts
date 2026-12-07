@@ -1203,3 +1203,170 @@ describe('worker 有单底线 (no-ticket-scan-1203 ②)', () => {
     expect(captured.status).toBe(200)
   })
 })
+
+/** E1 超时幂等续投夹具（dispatch-timeout-halfstate-1207 修法 a）：FSM state 读面 double。 */
+const e1StateBody = (taskRef: string, record?: { state: string; session?: { id: string } }) => ({
+  status: 200,
+  json: { ok: true, file: { version: 1, scopes: {}, tasks: record === undefined ? {} : { [taskRef]: record } } },
+})
+
+/** Seam double: 第 1 读 = 闸①（记录未建 → 空账 clear），第 2 读 = E1 超时后的复读（opts.reread）。 */
+function e1SeamDouble(opts: {
+  taskRef: string
+  reread: { status: number; json: Record<string, unknown> }
+  transition?: { status: number; json: Record<string, unknown> }
+  create?: { status: number; json: Record<string, unknown> }
+}): { seam: DispatchFsmSeam; gets: () => number; posts: () => string[] } {
+  let gets = 0
+  const posts: string[] = []
+  const seam: DispatchFsmSeam = {
+    async get() {
+      gets += 1
+      return gets === 1 ? e1StateBody(opts.taskRef) : opts.reread
+    },
+    async post(_origin, path) {
+      posts.push(path)
+      if (path === 'create') return opts.create ?? { status: 200, json: { ok: true } }
+      if (path === 'transition') return opts.transition ?? { status: 200, json: { ok: true } }
+      return { status: 200, json: { ok: true } }
+    },
+  }
+  return { seam, gets: () => gets, posts: () => posts }
+}
+
+/** services 双：fsm 换 seam double，sessions 四方法记录调用（prompt 恰一次断言的取证面）。 */
+function e1ServicesWith(opts: {
+  seam: DispatchFsmSeam
+  sessionId: string
+  prompts: string[]
+  creates: string[]
+}): DispatchServices {
+  return happyServices({
+    fsm: opts.seam,
+    sessions: {
+      async create() { opts.creates.push('create'); return { sessionId: opts.sessionId } },
+      async rename() { return {} },
+      async prompt(request: { sessionId: string }) { opts.prompts.push(request.sessionId); return { accepted: true } },
+      async cancel() { return { accepted: true } },
+    },
+  })
+}
+
+describe('E1 超时幂等续投 (dispatch-timeout-halfstate-1207 修法 a)', () => {
+  // 三例同形 = 24h 实证三例的真实 taskRef/sid（板行派发快照在案）；代码路径同一 → 逐例各一夹具。
+  const THREE = [
+    { label: '#guard-ignored-add-1206 12-06 15:07', taskRef: 'content/tech/ai/dsh/tasks.md#guard-ignored-add-1206', sid: 'session-789be76c-d7c8-4955-a661-ea2541493577' },
+    { label: '#handoff-reader-linefind-1207 12-07 02:08', taskRef: 'content/tech/ai/dsh/tasks.md#handoff-reader-linefind-1207', sid: 'session-6cf7c1a4-00ba-44bb-9e86-ecc63636b0b3' },
+    { label: '#alert-inbox-cause-i18n-1207 12-07 13:48', taskRef: 'content/tech/ai/dsh/tasks.md#alert-inbox-cause-i18n-1207', sid: 'session-baf79692-94e7-4076-bd65-e2c53149e356' },
+  ]
+  const TIMEOUT_JSON = { error: 'The operation was aborted due to timeout' }
+  const PLAN = 'worktree 预案 = 开 .wt/e1-timeout-fixture 后动手'
+
+  const post = (services: DispatchServices, taskRef: string): Promise<Captured> => {
+    const handler = makeDispatchRoutes(services)[0].handler!
+    return run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: `${PLAN}\n正文`, taskRef }))
+  }
+
+  for (const c of THREE) {
+    it(`三例同形 ${c.label}: E1 超时但已落盘 → 续投入队回 200（不再半态）`, async () => {
+      const warns: string[] = []
+      const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
+      const prompts: string[] = []
+      const creates: string[] = []
+      const { seam, posts } = e1SeamDouble({
+        taskRef: c.taskRef,
+        reread: e1StateBody(c.taskRef, { state: 'active', session: { id: c.sid } }),
+        transition: { status: 0, json: TIMEOUT_JSON },
+      })
+      try {
+        const captured = await post(e1ServicesWith({ seam, sessionId: c.sid, prompts, creates }), c.taskRef)
+        expect(captured.status).toBe(200)
+        expect(captured.body).toEqual({ ok: true, sessionId: c.sid })
+      } finally {
+        spy.mockRestore()
+      }
+      expect(posts()).toEqual(['create', 'transition']) // 走到了 E1 才超时
+      expect(creates).toHaveLength(1)
+      expect(prompts).toEqual([c.sid]) // 续投恰一次，不多不少
+      expect(warns.some((w) => w.includes('idempotent continuation') && w.includes(c.taskRef))).toBe(true) // 修后可观测，不静默
+    })
+  }
+
+  it('E1 超时且复读未落盘（session.id 空）→ 维持原 503 半态语义，不投递', async () => {
+    const warns: string[] = []
+    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
+    const prompts: string[] = []
+    const creates: string[] = []
+    const taskRef = 'content/tech/ai/dsh/tasks.md#e1-timeout-not-landed'
+    const { seam } = e1SeamDouble({
+      taskRef,
+      reread: e1StateBody(taskRef, { state: 'backlog', session: { id: '' } }),
+      transition: { status: 0, json: TIMEOUT_JSON },
+    })
+    try {
+      const captured = await post(e1ServicesWith({ seam, sessionId: 'session-abc', prompts, creates }), taskRef)
+      expect(captured.status).toBe(503)
+      expect(String((captured.body as { error: string }).error)).toBe('E1_BLOCKED E1=0 The operation was aborted due to timeout')
+      expect(warns.some((w) => w.includes('NOT landed') && w.includes('复读=空'))).toBe(true) // 未落可查
+      expect(prompts).toHaveLength(0)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('E1 超时且复读本身读不到 → 503 fail-closed（诚实失败，不猜）', async () => {
+    const warns: string[] = []
+    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
+    const prompts: string[] = []
+    const creates: string[] = []
+    const taskRef = 'content/tech/ai/dsh/tasks.md#e1-timeout-reread-unreadable'
+    const { seam } = e1SeamDouble({
+      taskRef,
+      reread: { status: 0, json: { error: 'local state read failed after 3 attempt(s): EBUSY' } },
+      transition: { status: 0, json: TIMEOUT_JSON },
+    })
+    try {
+      const captured = await post(e1ServicesWith({ seam, sessionId: 'session-abc', prompts, creates }), taskRef)
+      expect(captured.status).toBe(503)
+      // 503 body 沿用 e1.json（原语义一字不改）；复读失败走 NOT-landed warn 留痕
+      expect(String((captured.body as { error: string }).error)).toBe('E1_BLOCKED E1=0 The operation was aborted due to timeout')
+      expect(warns.some((w) => w.includes('NOT landed') && w.includes('复读失败 status=0'))).toBe(true)
+      expect(prompts).toHaveLength(0)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('E1 非 0 非超时（服务端 500 拒）→ 原样透传 500 且不复读（复读只给 status 0）', async () => {
+    const prompts: string[] = []
+    const creates: string[] = []
+    const taskRef = 'content/tech/ai/dsh/tasks.md#e1-server-500'
+    const { seam, gets } = e1SeamDouble({
+      taskRef,
+      reread: e1StateBody(taskRef, { state: 'active', session: { id: 'session-other' } }),
+      transition: { status: 500, json: { error: 'boom' } },
+    })
+    const captured = await post(e1ServicesWith({ seam, sessionId: 'session-abc', prompts, creates }), taskRef)
+    expect(captured.status).toBe(500) // 原行为：e1.status>=400 透传，非 503
+    expect(String((captured.body as { error: string }).error)).toBe('E1_BLOCKED E1=500 boom')
+    expect(gets()).toBe(1) // 只有闸①读，无复读
+    expect(prompts).toHaveLength(0)
+  })
+
+  it('create 超时（会话未建）→ 原样 503 create=0，零会话零 prompt（5c-1b 同形服务端面）', async () => {
+    const prompts: string[] = []
+    const creates: string[] = []
+    const taskRef = 'content/tech/ai/dsh/tasks.md#create-timeout-fixture'
+    const { seam, posts } = e1SeamDouble({
+      taskRef,
+      reread: e1StateBody(taskRef),
+      create: { status: 0, json: TIMEOUT_JSON },
+    })
+    const captured = await post(e1ServicesWith({ seam, sessionId: 'session-abc', prompts, creates }), taskRef)
+    expect(captured.status).toBe(503)
+    expect(String((captured.body as { error: string }).error)).toBe('E1_BLOCKED create=0 The operation was aborted due to timeout')
+    expect(posts()).toEqual(['create']) // 没走到 transition
+    expect(creates).toHaveLength(0) // 会话未建
+    expect(prompts).toHaveLength(0)
+  })
+})
