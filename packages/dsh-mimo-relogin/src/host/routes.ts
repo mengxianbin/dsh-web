@@ -16,7 +16,7 @@ import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { isLoopbackRequest } from './loopback.ts'
 import { readJsonBody, writeBodyReadError, writeJson } from './http.ts'
-import { cdpAlive, readJars, type BrowserJars } from './cdp.ts'
+import { cdpAlive, readJars, PLATFORM_SERVICE_TOKEN, type BrowserJars } from './cdp.ts'
 import { performRenew, ACCOUNT_REF, PLATFORM_REF, credentialsOf, type CredentialsSeam } from './renew-core.ts'
 import { ensurePlatformWindow, type OpenOutcome } from './chrome.ts'
 import { assembleHeader, jarFromHeader, probeBalance, type Jar } from './probe.ts'
@@ -216,7 +216,11 @@ export function makeReloginRoutes(ctx: Context, options: ReloginOptions, deps: R
         writeJson(res, 502, { ok: false, error: '调试窗口没有可读页面或平台 Cookie 为空' })
         return
       }
-      if (!jars.platform.has('api-platform_serviceToken')) {
+      // readJars filters by PLATFORM_HOST, so only cookies scoped to the live
+      // host reach this gate; the pre-migration generation
+      // (api-platform_serviceToken, retired with the 2026-12-08 domain move)
+      // can no longer appear here. The balance probe below is the live proof.
+      if (!jars.platform.has(PLATFORM_SERVICE_TOKEN)) {
         writeJson(res, 409, { ok: false, error: '调试窗口尚未登录平台——先在窗口里完成登录再抓取' })
         return
       }
@@ -315,7 +319,7 @@ export function makeReloginRoutes(ctx: Context, options: ReloginOptions, deps: R
             // the profile keeps the watch waiting for the fresh login. Only
             // a CHANGED token is re-probed, so a never-logged-in window does
             // not hammer the balance endpoint once per tick.
-            const token = jars.platform.get('api-platform_serviceToken')
+            const token = jars.platform.get(PLATFORM_SERVICE_TOKEN)
             if (token !== lastProbed) {
               lastProbed = token
               const probe = await probeBalance(options.platformUrl, jars.platform, fetchImpl)
@@ -387,7 +391,7 @@ export function makeReloginRoutes(ctx: Context, options: ReloginOptions, deps: R
       if (body.slot === 'platform') {
         const probe = await probeBalance(options.platformUrl, jarFromHeader(body.cookie), fetchImpl)
         if (probe.status !== 200 || probe.balance === undefined) {
-          writeJson(res, 502, { ok: false, error: `粘贴的 Cookie 未通过余额验证（HTTP ${probe.status}）`, hint: '检查是否复制了完整的平台 Cookie 头（含 api-platform_serviceToken）' })
+          writeJson(res, 502, { ok: false, error: `粘贴的 Cookie 未通过余额验证（HTTP ${probe.status}）`, hint: '检查是否复制了完整的平台 Cookie 头（含 mimo-mi-st_serviceToken）' })
           return
         }
         try {

@@ -17,7 +17,7 @@
  * All fetches route through the injected fetchImpl so tests replay the chain.
  * @module dsh-mimo-relogin/host/chain
  */
-import { ACCOUNT_HOST, PLATFORM_HOST } from './cdp.ts'
+import { ACCOUNT_HOST, PLATFORM_HOST, PLATFORM_SERVICE_TOKEN } from './cdp.ts'
 import { probeBalance, assembleHeader, type Jar } from './probe.ts'
 
 /** One walked hop, redacted: secret query params never reach logs or reports. */
@@ -79,7 +79,7 @@ const setCookieNames = (headers: Headers, jar: Jar): string[] => {
     if (value === '') { jar.delete(name); continue }
     const rotated = jar.has(name) && jar.get(name) !== value
     jar.set(name, value)
-    if (rotated || name === 'api-platform_serviceToken' || name === 'passToken') changes.push(`${name}${rotated ? ' (rotated)' : ' (new)'}`)
+    if (rotated || name === PLATFORM_SERVICE_TOKEN || name === 'passToken') changes.push(`${name}${rotated ? ' (rotated)' : ' (new)'}`)
   }
   return changes
 }

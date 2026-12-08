@@ -19,12 +19,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import { startAutoRenew, type AutoRenewLogLevel } from '../src/host/auto-renew.ts'
 import { performRenew, ACCOUNT_REF, PLATFORM_REF } from '../src/host/renew-core.ts'
 
-const OPTIONS = { platformUrl: 'https://platform.xiaomimimo.com/', intervalMs: 86_400_000 }
+const OPTIONS = { platformUrl: 'https://mimo.mi.com/platform/', intervalMs: 86_400_000 }
 
-const PLATFORM = 'https://platform.xiaomimimo.com'
+const PLATFORM = 'https://mimo.mi.com'
 const ACCOUNT = 'https://account.xiaomi.com'
 
-const STORED_PLATFORM = 'api-platform_serviceToken=old-token; userId=42'
+const STORED_PLATFORM = 'mimo-mi-st_serviceToken=old-token; userId=42'
 const STORED_ACCOUNT = 'passToken=pass-value; userId=42'
 
 /** In-memory credential seam: resolve/set/describe over one map. */
@@ -59,7 +59,7 @@ function renewFetch(overrides: { serviceLogin?: () => Response } = {}) {
     }
     if (url.includes('/sts')) {
       const headers = new Headers({ location: `${PLATFORM}/console/balance` })
-      headers.append('set-cookie', 'api-platform_serviceToken=new-token; Path=/; HttpOnly')
+      headers.append('set-cookie', 'mimo-mi-st_serviceToken=new-token; Path=/; HttpOnly')
       return new Response(null, { status: 307, headers })
     }
     if (url.includes('/console/balance')) {
@@ -122,7 +122,7 @@ describe('startAutoRenew', () => {
 
     await timers.fire()
     // The rotated serviceToken landed in the store (shared renew core).
-    expect(store.get(PLATFORM_REF)).toContain('api-platform_serviceToken=new-token')
+    expect(store.get(PLATFORM_REF)).toContain('mimo-mi-st_serviceToken=new-token')
     expect(logger.text()).toContain('ok: serviceToken rotated')
     expect(logger.text()).toContain('balance 1.23 CNY')
     // Exactly one follow-up attempt, one full interval out.

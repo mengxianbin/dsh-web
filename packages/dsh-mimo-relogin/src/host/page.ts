@@ -86,7 +86,7 @@ export const PAGE_HTML = `<!doctype html>
         <option value="account">粘贴：账号 Cookie（MIMO_ACCOUNT_COOKIES，续期燃料）</option>
       </select>
     </div>
-    <textarea id="paste-cookie" placeholder="从浏览器 DevTools 复制的整行 Cookie 头，形如 api-platform_serviceToken=…; userId=…"></textarea>
+    <textarea id="paste-cookie" placeholder="从浏览器 DevTools 复制的整行 Cookie 头，形如 mimo-mi-st_serviceToken=…; userId=…"></textarea>
     <div class="row" style="margin-top:8px">
       <button id="btn-paste">保存粘贴</button>
       <span class="sub" style="margin:0">保存前会先用它探测一次余额，不通过则不入库</span>

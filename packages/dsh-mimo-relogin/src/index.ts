@@ -62,7 +62,7 @@ export const Config: z<Config> = z.object({
   chromePath: z.string().default('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'),
   chromeProfile: z.string().default(resolveChromeProfile()),
   cdpPort: z.number().min(1).max(65_535).default(9224),
-  platformUrl: z.string().default('https://platform.xiaomimimo.com/'),
+  platformUrl: z.string().default('https://mimo.mi.com/platform/'),
   autoRenew: z.boolean().default(true),
   autoRenewIntervalHours: z.number().min(1).default(24),
 })
@@ -88,7 +88,7 @@ export function resolveConfig(config?: Config): ResolvedConfig {
     chromePath: config?.chromePath ?? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
     profile: resolveChromeProfile(config?.chromeProfile),
     port: config?.cdpPort ?? 9224,
-    platformUrl: config?.platformUrl ?? 'https://platform.xiaomimimo.com/',
+    platformUrl: config?.platformUrl ?? 'https://mimo.mi.com/platform/',
   }
 }
 

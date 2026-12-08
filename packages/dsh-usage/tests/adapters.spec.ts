@@ -156,7 +156,9 @@ describe('mimo balance parse', () => {
     // (MIMO_PLATFORM_COOKIE), not the sk- chat key — mimo exposes no
     // api-key balance route (30 conventional paths 404, 2026-10-25).
     expect(adapter.balance?.build({ apiKey: 'sid=abc; token=xyz' })).toEqual({
-      url: 'https://platform.xiaomimimo.com/api/v1/balance',
+      // 2026-12-08 platform migration: the old host 302s away and following it
+      // loses the balance segment (404) — the probe addresses mimo.mi.com.
+      url: 'https://mimo.mi.com/platform/api/v1/balance',
       headers: { cookie: 'sid=abc; token=xyz' },
     })
     // Envelope straight off the 2026-10-25 live capture.

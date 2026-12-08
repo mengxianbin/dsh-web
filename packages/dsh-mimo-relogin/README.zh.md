@@ -26,7 +26,7 @@
 | `chromePath` | `C:\Program Files\Google\Chrome\Application\chrome.exe` | 冷启动路径使用的 Chrome 可执行文件。 |
 | `chromeProfile` | CDP 配置契约：显式配置 > `$CHROME_PROFILE` > `~/.cdp` | 专用调试 profile（与 chrome-debug / chrome-headed / `cdp.ChromeProfile()` 同一解析契约，单源 = m-note `fetch-runbook.md`「profile 位置（单一权威指针）」；2026-11-29 起不再内置路径默认值，cdp-profile-evict-1122 迁出仓外后旧默认已失效）。 |
 | `cdpPort` | `9224` | 调试端口（chrome-debug 约定）。 |
-| `platformUrl` | `https://platform.xiaomimimo.com/` | 套件登录并探测的平台源。 |
+| `platformUrl` | `https://mimo.mi.com/platform/` | 套件登录并探测的平台源（2026-12-08 平台迁移，旧域 `platform.xiaomimimo.com` 已成纯跳转）。 |
 | `autoRenew` | `true` | 运行常驻 auto-renew 循环（`verdict: interactive` 时暂停）。 |
 | `autoRenewIntervalHours` | `24` | 自动续期间隔（小时）；钳到 24 小时下限。 |
 

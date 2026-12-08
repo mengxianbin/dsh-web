@@ -8,9 +8,23 @@
  */
 import { domainMatch, type Jar } from './probe.ts'
 
-/** Both cookie domains the kit manages: the platform probe fuel and the account SSO fuel. */
-export const PLATFORM_HOST = 'platform.xiaomimimo.com'
+/**
+ * Both cookie domains the kit manages: the platform probe fuel and the account
+ * SSO fuel.
+ *
+ * The platform migrated 2026-12-08: `platform.xiaomimimo.com` is now a pure
+ * redirector to `mimo.mi.com` (every path 302s, live-verified that day), the
+ * console lives at `mimo.mi.com/platform/`, and the SSO cookie generation
+ * changed with it (`api-platform_serviceToken` → `mimo-mi-st_serviceToken`,
+ * `sid=mimo-mi-st`). Capture filters browser cookies by this host, so a stale
+ * value here reads as "debug window has no platform cookie" (HTTP 502) even
+ * while the window sits logged in.
+ */
+export const PLATFORM_HOST = 'mimo.mi.com'
 export const ACCOUNT_HOST = 'account.xiaomi.com'
+
+/** The platform serviceToken cookie name the current generation issues. */
+export const PLATFORM_SERVICE_TOKEN = 'mimo-mi-st_serviceToken'
 
 const WS_OPEN_TIMEOUT_MS = 8_000
 const CALL_TIMEOUT_MS = 15_000

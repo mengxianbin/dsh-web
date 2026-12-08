@@ -26,7 +26,7 @@ The kit writes two managed credentials (provider-managed store, which outranks t
 | `chromePath` | `C:\Program Files\Google\Chrome\Application\chrome.exe` | Chrome executable for the cold-start path. |
 | `chromeProfile` | CDP config contract: explicit config > `$CHROME_PROFILE` > `~/.cdp` | Dedicated debug profile — same resolution contract as chrome-debug / chrome-headed / `cdp.ChromeProfile()` (single source = m-note `fetch-runbook.md` "profile location (single authority pointer)"; no built-in path default since 2026-11-29, the old default died with the cdp-profile-evict-1122 move out of the repo). |
 | `cdpPort` | `9224` | Debug port (chrome-debug's convention). |
-| `platformUrl` | `https://platform.xiaomimimo.com/` | Platform origin the kit logs in to and probes. |
+| `platformUrl` | `https://mimo.mi.com/platform/` | Platform origin the kit logs in to and probes (moved off `platform.xiaomimimo.com`, a pure redirector since 2026-12-08). |
 | `autoRenew` | `true` | Run the resident auto-renew loop (pauses on `verdict: interactive`). |
 | `autoRenewIntervalHours` | `24` | Hours between automatic renewals; clamped to a 24-hour floor. |
 

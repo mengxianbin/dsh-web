@@ -17,10 +17,10 @@ const OPTIONS: ReloginOptions = {
   chromePath: 'C:/chrome.exe',
   profile: 'D:/profile',
   port: 9224,
-  platformUrl: 'https://platform.xiaomimimo.com/',
+  platformUrl: 'https://mimo.mi.com/platform/',
 }
 
-const PLATFORM = 'https://platform.xiaomimimo.com'
+const PLATFORM = 'https://mimo.mi.com'
 const ACCOUNT = 'https://account.xiaomi.com'
 
 interface FakeReqOptions {
@@ -74,7 +74,7 @@ function fakeCredentials(initial: Record<string, string> = {}) {
 
 const PLATFORM_REF = 'MIMO_PLATFORM_COOKIE'
 const ACCOUNT_REF = 'MIMO_ACCOUNT_COOKIES'
-const STORED_PLATFORM = 'api-platform_serviceToken=old-token; userId=42'
+const STORED_PLATFORM = 'mimo-mi-st_serviceToken=old-token; userId=42'
 const STORED_ACCOUNT = 'passToken=pass-value; userId=42'
 
 function ctxWith(seam: object | undefined): Context {
@@ -102,8 +102,8 @@ function renewFetch(overrides: { serviceLogin?: () => Response, balanceStatus?: 
     }
     if (url.includes('/sts')) {
       const headers = new Headers({ location: `${PLATFORM}/console/balance` })
-      headers.append('set-cookie', 'api-platform_serviceToken=new-token; Path=/; HttpOnly')
-      headers.append('set-cookie', 'api-platform_slh=s; Path=/')
+      headers.append('set-cookie', 'mimo-mi-st_serviceToken=new-token; Path=/; HttpOnly')
+      headers.append('set-cookie', 'mimo-mi-st_slh=s; Path=/')
       return new Response(null, { status: 307, headers })
     }
     if (url.includes('/console/balance')) {
@@ -157,7 +157,7 @@ describe('mimo-relogin routes', () => {
     expect(body.balance).toMatchObject({ status: 200, balance: '1.23', currency: 'CNY' })
     expect(body.mimo).toMatchObject({ provider: 'mimo' })
     // The rotated token landed in the store; the hop list never carries tickets.
-    expect(store.get(PLATFORM_REF)).toContain('api-platform_serviceToken=new-token')
+    expect(store.get(PLATFORM_REF)).toContain('mimo-mi-st_serviceToken=new-token')
     expect(JSON.stringify(body.hops)).not.toContain('ticket')
     expect(body.hops.map((hop: { path: string }) => hop.path)).toContain('/sts')
   }, 20_000)
@@ -212,7 +212,7 @@ describe('mimo-relogin routes', () => {
   it('capture stores both jars only after the balance probe passes', async () => {
     const { seam, store } = fakeCredentials()
     const jars = {
-      platform: new Map([['api-platform_serviceToken', 'fresh'], ['userId', '42']]),
+      platform: new Map([['mimo-mi-st_serviceToken', 'fresh'], ['userId', '42']]),
       account: new Map([['passToken', 'pass-value']]),
     }
     const fetchImpl = renewFetch()
@@ -223,14 +223,14 @@ describe('mimo-relogin routes', () => {
     const body = JSON.parse(res.body ?? '{}')
     expect(body.ok).toBe(true)
     expect(body.balance).toMatchObject({ balance: '1.23' })
-    expect(body.cookies.platform).toContain('api-platform_serviceToken')
-    expect(store.get(PLATFORM_REF)).toContain('api-platform_serviceToken=fresh')
+    expect(body.cookies.platform).toContain('mimo-mi-st_serviceToken')
+    expect(store.get(PLATFORM_REF)).toContain('mimo-mi-st_serviceToken=fresh')
     expect(store.get(ACCOUNT_REF)).toContain('passToken=pass-value')
   }, 20_000)
 
   it('capture fails closed when the harvested jar does not answer the balance probe', async () => {
     const { seam, store } = fakeCredentials()
-    const jars = { platform: new Map([['api-platform_serviceToken', 'stale']]), account: new Map() }
+    const jars = { platform: new Map([['mimo-mi-st_serviceToken', 'stale']]), account: new Map() }
     const fetchImpl = renewFetch({ balanceStatus: 401 })
     const routes = makeReloginRoutes(ctxWith(seam), OPTIONS, { fetchImpl, alive: async () => true, readJars: async () => jars })
     const res = fakeRes()
@@ -254,7 +254,7 @@ describe('mimo-relogin routes', () => {
     const instantSleep = async (): Promise<void> => {}
     const notIn = { platform: new Map([['userId', '42']]), account: new Map() }
     const signedIn = {
-      platform: new Map([['api-platform_serviceToken', 'fresh'], ['userId', '42']]),
+      platform: new Map([['mimo-mi-st_serviceToken', 'fresh'], ['userId', '42']]),
       account: new Map([['passToken', 'pass-value']]),
     }
 
@@ -278,13 +278,13 @@ describe('mimo-relogin routes', () => {
       expect(body.balance).toMatchObject({ balance: '1.23' })
       // The window was part of the one-click flow, not a separate step.
       expect(ensureWindow).toHaveBeenCalledTimes(1)
-      expect(store.get(PLATFORM_REF)).toContain('api-platform_serviceToken=fresh')
+      expect(store.get(PLATFORM_REF)).toContain('mimo-mi-st_serviceToken=fresh')
       expect(store.get(ACCOUNT_REF)).toContain('passToken=pass-value')
     }, 20_000)
 
     it('keeps waiting on a stale token (probe gate holds), re-probing only when the token changes', async () => {
       const { seam, store } = fakeCredentials()
-      const stale = { platform: new Map([['api-platform_serviceToken', 'stale']]), account: new Map() }
+      const stale = { platform: new Map([['mimo-mi-st_serviceToken', 'stale']]), account: new Map() }
       const fetchImpl = renewFetch({ balanceStatus: 401 })
       const routes = makeReloginRoutes(ctxWith(seam), OPTIONS, {
         fetchImpl,
@@ -382,7 +382,7 @@ describe('mimo-relogin routes', () => {
     // Platform paste failing the probe stores nothing.
     res = fakeRes()
     const badRoutes = makeReloginRoutes(ctxWith(seam), OPTIONS, { fetchImpl: renewFetch({ balanceStatus: 401 }), alive: async () => false })
-    await routeOf(badRoutes, '/api/mimo-relogin/paste').handler(fakeReq({ body: { slot: 'platform', cookie: 'api-platform_serviceToken=zz' } }), res.res)
+    await routeOf(badRoutes, '/api/mimo-relogin/paste').handler(fakeReq({ body: { slot: 'platform', cookie: 'mimo-mi-st_serviceToken=zz' } }), res.res)
     expect(res.status).toBe(502)
     expect(store.size).toBe(0)
     // Account paste lands without a probe (its proof is renew).

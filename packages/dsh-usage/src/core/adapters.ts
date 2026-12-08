@@ -513,13 +513,20 @@ function codexWindowKey(seconds: number | undefined): string {
  * delivered by the host's resolveCredential override (`MIMO_PLATFORM_COOKIE`)
  * and never the sk- chat key; an expired cookie reads as a 401 and the fact
  * degrades to absent.
+ *
+ * Endpoint moved 2026-12-08 with the platform migration: every path on
+ * `platform.xiaomimimo.com` now 302s to `mimo.mi.com` (following that
+ * redirect lands on `/platform/api/v1` without the `balance` segment → 404),
+ * so the probe must address the new host directly. Live-verified same day:
+ * new-host endpoint + browser session cookie → `200 {"code":0,…,"balance":
+ * "39.34"}`; old host with the stored pre-migration cookie → 302 → 404.
  */
 const MIMO: ProviderAdapter = {
   ids: ['mimo'],
   displayName: 'MiMo',
   balance: {
     build: ({ apiKey }) => ({
-      url: 'https://platform.xiaomimimo.com/api/v1/balance',
+      url: 'https://mimo.mi.com/platform/api/v1/balance',
       headers: { cookie: apiKey },
     }),
     parse: (status, body) => {
