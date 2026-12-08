@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { AddressInfo } from 'node:net'
 import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService, PlanMismatchError } from '../src/host/janitor.ts'
-import { createFakeHost, fakeContext, fakeEventContext, fixtureSources, writeProjcacheSessionFile } from './fixtures.ts'
+import { createFakeHost, fakeContext, fakeEventContext, fixtureSources, greenHandoffReader, writeProjcacheSessionFile } from './fixtures.ts'
 import { canonicalSessionId } from '../src/host/session-files.ts'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 
@@ -184,7 +184,7 @@ describe('route fencing and contracts', () => {
     // four-tuple seal gate (contract C2), so session-a carries all-green
     // dimension sources here (lamp-wiring-1126 — no transcript involved).
     const host = createFakeHost({ feedItems: [{ sessionId: 'session-a', updatedAt: 1 }], persistedIds: ['session-a'] })
-    const service = new ArchiveService(fakeContext(host) as never, { dshHome: host.home, verdictSources: fixtureSources() })
+    const service = new ArchiveService(fakeContext(host) as never, { dshHome: host.home, verdictSources: fixtureSources(), handoffReader: greenHandoffReader })
     const { server, url } = await startServer(makeArchiveRoutes(service))
     servers.push(server)
     const missing = await post(url, '/api/dsh-session-archive/archive', { ids: ['session-a'] })
@@ -215,7 +215,7 @@ describe('route fencing and contracts', () => {
     // above — without it the gate skips the id (`seal-required`, still HTTP
     // 200) and the refresh would keep serving archived=false.
     const host = createFakeHost({ feedItems: [{ sessionId: 'session-a', updatedAt: 1 }], persistedIds: ['session-a'] })
-    const service = new ArchiveService(fakeContext(host) as never, { dshHome: host.home, verdictSources: fixtureSources() })
+    const service = new ArchiveService(fakeContext(host) as never, { dshHome: host.home, verdictSources: fixtureSources(), handoffReader: greenHandoffReader })
     const { server, url } = await startServer(makeArchiveRoutes(service))
     servers.push(server)
 

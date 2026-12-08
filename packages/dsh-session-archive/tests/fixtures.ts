@@ -13,6 +13,44 @@ import { appendPluginRecord, type Session } from '@deepseek-ai/dsh-session'
 import type { LedgerDocument } from '../src/host/ledger.ts'
 import type { InventorySources } from '../src/host/inventory.ts'
 import type { AliveBinding, BindingOutcome, FsmTaskLike, VerdictSources } from '../src/host/archive-verdict.ts'
+import type { HandoffRunner } from '../src/host/handoff.ts'
+
+/**
+ * The handoff reader's GREEN answer for a fixture session (archive-abort-save-1202
+ * 丙裁定, 2026-12-09: 可归档判据 = 交接两层结构、全腿生效). Non-handoff subjects
+ * inject this so 「四元组绿 + 交接绿」的正常归档照旧走通; the non-GREEN branches
+ * (RED / UNKNOWN / spawn 失败) stay covered by handoff-enforce.spec's own readers.
+ * Four session rows only — the assembled face then needs no line row, and
+ * `sessionVerdictOf` folds exactly these (S1–S4).
+ */
+export const greenHandoffReader: HandoffRunner = async (sessionId) =>
+  JSON.stringify({
+    sessionId,
+    verdict: 'GREEN',
+    criteria: [
+      { id: 'five-clean', layer: 'session', name: 'S1 五清', expected: '五清齐', actual: '夹具：齐', state: 'pass' },
+      { id: 'ctx', layer: 'session', name: 'S2 ctx 未提交清零', expected: 'ctx 未提交=0', actual: '夹具：0', state: 'pass' },
+      { id: 'handoff-block', layer: 'session', name: 'S3 交接块在场', expected: '交接块在场', actual: '夹具：在场', state: 'pass' },
+      { id: 'transcript-readable', layer: 'session', name: 'S4 转录可读', expected: '转录可读', actual: '夹具：可读', state: 'pass' },
+    ],
+  })
+
+/**
+ * The handoff reader's RED answer — 交接块缺席那一格 fail。喂给串行闸走
+ * `deferred`（排到轮 end 重算）而非拒收，用来钉验收②「save 未完成/判据未齐
+ * → 自动归档跳过且留痕」的 auto 腿（janitor sweep, `source=auto`）。
+ */
+export const redHandoffReader: HandoffRunner = async (sessionId) =>
+  JSON.stringify({
+    sessionId,
+    verdict: 'RED',
+    criteria: [
+      { id: 'five-clean', layer: 'session', name: 'S1 五清', expected: '五清齐', actual: '夹具：齐', state: 'pass' },
+      { id: 'ctx', layer: 'session', name: 'S2 ctx 未提交清零', expected: 'ctx 未提交=0', actual: '夹具：0', state: 'pass' },
+      { id: 'handoff-block', layer: 'session', name: 'S3 交接块在场', expected: '交接块在场', actual: '夹具：缺席', state: 'fail' },
+      { id: 'transcript-readable', layer: 'session', name: 'S4 转录可读', expected: '转录可读', actual: '夹具：可读', state: 'pass' },
+    ],
+  })
 
 export interface FeedItem {
   sessionId: string

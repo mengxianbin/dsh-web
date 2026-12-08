@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { ArchiveService } from '../src/host/janitor.ts'
 import { appendJournal, type JournalEvent } from '../src/host/journal.ts'
 import { writeJsonAtomic } from '../src/host/ledger.ts'
-import { createFakeHost, fakeContext, fixtureSources, type FakeHost } from './fixtures.ts'
+import { createFakeHost, fakeContext, fixtureSources, greenHandoffReader, type FakeHost } from './fixtures.ts'
 
 const DAY = 86_400_000
 
@@ -27,7 +27,7 @@ function makeService(host: FakeHost): ArchiveService {
   // Green four-tuple fixture: the sweep's auto cycle passes the archive gate
   // (session-row-build-1202 §九③), and these specs judge journal rows, not
   // the gate — a live loopback source would refuse every fixture id.
-  return new ArchiveService(fakeContext(host) as never, { dshHome: host.home, verdictSources: fixtureSources() })
+  return new ArchiveService(fakeContext(host) as never, { dshHome: host.home, verdictSources: fixtureSources(), handoffReader: greenHandoffReader })
 }
 
 async function settledService(host: FakeHost, config: Record<string, unknown> = {}): Promise<ArchiveService> {

@@ -1,21 +1,19 @@
 // @vitest-environment node
 /**
- * 执行面 enforcement 腿 (archive-handoff-gate-1206): the `handoffEnforce`
- * switch on the archive gate + the report-only handoff fields on the
- * seal-check response.
+ * 执行面 enforcement 腿 (archive-handoff-gate-1206) + 串行闸判据
+ * (archive-abort-save-1202 丙裁定, 用户 2026-12-09「可归档判据 = 交接双层结构」)。
  *
- *  ① 默认 OFF（翻闸位预留）: seal-required walks the four-tuple path with
- *     ZERO reader spawn, the response still reports `handoffVerdict` +
- *     `handoffSessionVerdict` + `wouldBlock` + `lineRedCount` (只报不拦 —
- *     a `wouldBlock: true` row archives anyway), and
- *     `HANDOFF_ENFORCE_DEFAULT` is pinned `false` (反例 = 默认改 ON
- *     未观察先硬拦);
+ *  ① 默认 OFF（翻闸位保留）: `HANDOFF_ENFORCE_DEFAULT` 仍钉 `false`（反例 = 默认改 ON
+ *     未观察先硬拦），seal-check 的只报字段不动；但**归档腿的交接判据不再看这个开关**
+ *     —— 串行闸在 seal gate 之前、全 source 读一次会话级 verdict：GREEN 归档、
+ *     非 GREEN 一律 `deferred`（排到轮 end 重算，⛔ 不是拒收回执）。四元组红档仍
+ *     走旧 `seal-required` 回执且不付 spawn（可用性②）；`wouldBlock` 仍纯上报。
  *  ② ON = **formula 乙分层** (T2 裁定, callId `call_00dda47be4f24dd1ad78fba1`
- *     「3. Q1 乙」): 会话级 GREEN admits, 会话级 RED refuses with
- *     `handoff-red`, 会话级 UNKNOWN (spawn 失败 / 非 JSON / 形状坏) fails
- *     closed with `handoff-unknown`; **线级红只报不拦** (会话级绿+线级红 →
- *     放行且报告带线级红, `lineRedCount`); `force` still overrides, and a
- *     four-tuple red keeps its ORIGINAL receipt without paying a spawn;
+ *     「3. Q1 乙」): 会话级 GREEN admits, RED/UNKNOWN fail-closed 不放行 —— 丙裁定后
+ *     这两支的落点从「seal-required 拒」变成「deferred 延后」（判据先在串行闸判过），
+ *     seal gate 里的 enforce 块经 `handoffReading` 的 per-request memo 复用同一次
+ *     读数（单请求一次付费）；**线级红只报不拦**、`force` 仍压过一切、四元组红档
+ *     回执逐字节同形。
  *  ③ 四元组零回归锚: foldFourTuple/TUPLE_REMEDIES stay the receipt data
  *     source (the 4t-red receipt under ON is byte-identical to OFF).
  *
@@ -227,13 +225,18 @@ describe('① 默认 OFF — seal-required 走旧四元组路径、读数只报'
     expect(reader).not.toHaveBeenCalled()
   })
 
-  it('OFF 期 archive：四元组路径零动 + 读取器零 spawn', async () => {
+  it('OFF 期 archive：绿档过交接判据归档（丙：判据不分开关），红档照拦不付 spawn', async () => {
     const reader = vi.fn(async (id: string) => greenAnswer(id))
     const service = serviceWith(reader)
 
-    // 绿档照放、红档照拦（回执 = 四元组原样，TUPLE_REMEDIES 数据源未动）
+    // 绿档照放 —— 但先过交接两层判据（archive-abort-save-1202 丙裁定, 用户
+    // 2026-12-09「可归档判据 = 交接双层结构」全腿生效 → OFF 不再等于「零 spawn」，
+    // 串行闸读一次 GREEN 即归档；单请求一次付费见 handoffReading 的 memo）。
     const green = await archiveId(service, 'session-green')
     expect(green.results).toEqual([{ id: 'session-green', status: 'ok' }])
+    expect(reader).toHaveBeenCalledTimes(1)
+    expect(reader).toHaveBeenCalledWith('session-green', expect.any(String))
+    // 红档照拦（回执 = 四元组原样，TUPLE_REMEDIES 数据源未动），且不付 spawn（可用性②）
     const red = await archiveId(service, 'session-red')
     expect(red.results).toEqual([{
       id: 'session-red',
@@ -241,8 +244,7 @@ describe('① 默认 OFF — seal-required 走旧四元组路径、读数只报'
       reason: 'seal-required',
       seal: { verdict: 'UNSEALED', detail: '4t-red-e8', remedy: expect.stringContaining('验收未过') },
     }])
-    // ⛔ OFF = enforcement 不触读取器（占空与现状同）
-    expect(reader).not.toHaveBeenCalled()
+    expect(reader).toHaveBeenCalledTimes(1) // 仍是绿档那 1 次：红档不重复付费
   })
 
   it('显式 handoffEnforce:false 与缺省等价（零 spawn、旧回执）', async () => {
@@ -271,17 +273,25 @@ describe('② handoffEnforce ON — 会话级绿放 / 会话级红拦 / 会话�
     expect(reader).toHaveBeenCalledWith('session-green', expect.any(String))
   })
 
-  it('会话级 RED：拦，回执 handoff-red（四元组绿档才走到这条），不落台账', async () => {
+  it('会话级 RED：延后（deferred handoff-RED），不落台账，轮 end 重算', async () => {
     const reader = vi.fn(async (id: string) => redAnswer(id))
     const service = serviceWith(reader)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const result = await archiveId(service, 'session-green', { handoffEnforce: true })
+    // 丙裁定下判据在串行闸先判：非 GREEN = 延后（不是拒收回执），与 OFF 同形
     expect(result.results).toEqual([{
       id: 'session-green',
       status: 'skipped',
-      reason: 'seal-required',
-      seal: { verdict: 'UNSEALED', detail: 'handoff-red', remedy: expect.stringContaining('会话级读数红') },
+      reason: 'deferred',
+      detail: expect.stringContaining('handoff-RED'),
     }])
     expect(service.ledgerSnapshot().entries['session-green']).toBeUndefined()
+    // 留痕面（验收②「跳过且留痕」）：SERIAL-DEFER warn 必出，且写明放行时点=轮 end
+    const deferLogs = warn.mock.calls.map((args) => String(args[0])).filter((line) => line.includes('SERIAL-DEFER'))
+    expect(deferLogs).toEqual([
+      expect.stringContaining('id=session-green source=manual handoff-RED（交接两层判据非 GREEN：排到轮 end 重算）'),
+    ])
+    warn.mockRestore()
   })
 
   it('会话级绿 + 线级红 → 放行（线级只报不拦），报告字段带线级红', async () => {
@@ -311,7 +321,7 @@ describe('② handoffEnforce ON — 会话级绿放 / 会话级红拦 / 会话�
     expect(row.lineRedCount).toBe(0)
   })
 
-  it('会话级 UNKNOWN：spawn 失败与非 JSON 都 fail-closed 拦（handoff-unknown，无 remedy）', async () => {
+  it('会话级 UNKNOWN：spawn 失败与非 JSON 都 fail-closed 延后（deferred handoff-UNKNOWN，无台账）', async () => {
     const cases: readonly ((id: string, root: string) => Promise<string>)[] = [
       () => Promise.reject(new Error('timeout')),
       async () => 'not json at all',
@@ -325,8 +335,8 @@ describe('② handoffEnforce ON — 会话级绿放 / 会话级红拦 / 会话�
       expect(result.results).toEqual([{
         id: 'session-green',
         status: 'skipped',
-        reason: 'seal-required',
-        seal: { verdict: 'UNKNOWN', detail: 'handoff-unknown' },
+        reason: 'deferred',
+        detail: expect.stringContaining('handoff-UNKNOWN'),
       }])
       expect(service.ledgerSnapshot().entries['session-green']).toBeUndefined()
     }))
@@ -362,7 +372,7 @@ describe('② handoffEnforce ON — 会话级绿放 / 会话级红拦 / 会话�
 // ── ③ wouldBlock 只读证明 + 四元组回执零回归 ───────────────────────────
 
 describe('③ wouldBlock 只读 + 四元组回执零回归', () => {
-  it('wouldBlock:true 在 OFF 下照样归档（字段纯上报，门不读它）', async () => {
+  it('wouldBlock:true 在 OFF 下也延后（丙：判据不分开关；字段仍只报）', async () => {
     const reader = vi.fn(async (id: string) => redAnswer(id))
     const service = serviceWith(reader)
     const { server, url } = await startServer(makeArchiveRoutes(service))
@@ -372,10 +382,15 @@ describe('③ wouldBlock 只读 + 四元组回执零回归', () => {
     const row = (await post(url, '/api/dsh-session-archive/seal-check', { ids: ['session-green'], handoff: true })).body.results[0]
     expect(row.wouldBlock).toBe(true)
 
-    // 同一服务、OFF：照样归档，且 archive 未再触读取器（那 1 次 = seal-check 的）
+    // 同一服务、OFF：交接读数红 → 延后（不是归档），archive 再付 1 次读取（第 1 次 = seal-check 的）
     const result = await archiveId(service, 'session-green')
-    expect(result.results).toEqual([{ id: 'session-green', status: 'ok' }])
-    expect(reader).toHaveBeenCalledTimes(1)
+    expect(result.results).toEqual([{
+      id: 'session-green',
+      status: 'skipped',
+      reason: 'deferred',
+      detail: expect.stringContaining('handoff-RED'),
+    }])
+    expect(reader).toHaveBeenCalledTimes(2)
   })
 
   it('ON 的四元组红回执与 OFF 逐字节同形（TUPLE_REMEDIES 数据源零改）', async () => {

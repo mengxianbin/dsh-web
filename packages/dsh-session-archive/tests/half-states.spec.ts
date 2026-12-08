@@ -25,7 +25,7 @@ import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService } from '../src/host/janitor.ts'
 import { classifyHalfStates, parseFsmDoneRows, readFsmDoneRows } from '../src/host/reconcile.ts'
-import { createFakeHost, fakeContext, fixtureSources, type FakeHost } from './fixtures.ts'
+import { createFakeHost, fakeContext, fixtureSources, greenHandoffReader, type FakeHost } from './fixtures.ts'
 
 function startServer(routes: WebRoute[]): Promise<{ server: Server; url: string }> {
   return new Promise((resolve) => {
@@ -116,6 +116,7 @@ function halfService(host: FakeHost): ArchiveService {
     // Green four-tuple for the half-state session: the seal gate is the only
     // gate that could still refuse it, and this fixture makes it pass.
     verdictSources: fixtureSources({ bindings: { [OPEN]: { taskRef: REF_OPEN, workspaceId: 'ws-fixture' } } }),
+    handoffReader: greenHandoffReader,
   })
 }
 

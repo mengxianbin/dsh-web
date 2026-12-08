@@ -30,7 +30,7 @@ import { ArchiveService } from '../src/host/janitor.ts'
 import { analyzeSeal, clearSealMemo } from '../src/host/seal.ts'
 import { sessionSealProjection } from '../src/host/seal-projection.ts'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { FIXTURE_ROOT, FIXTURE_SAVE_GREEN, assistantMsg, createFakeHost, fakeContext, fixtureSources, modelHostAppend, userMsg, writeTranscript, type FakeHost } from './fixtures.ts'
+import { FIXTURE_ROOT, FIXTURE_SAVE_GREEN, assistantMsg, createFakeHost, fakeContext, fixtureSources, greenHandoffReader, modelHostAppend, userMsg, writeTranscript, type FakeHost } from './fixtures.ts'
 
 function startServer(routes: WebRoute[]): Promise<{ server: Server; url: string }> {
   return new Promise((resolve) => {
@@ -452,7 +452,7 @@ describe('machine check A-2 — 判定锚在结构化信号，不在转录哨兵
   ]
 
   function transcriptService(host: FakeHost, sources: VerdictSources): ArchiveService {
-    return new ArchiveService(fakeContext(host) as never, { dshHome: host.home, verdictSources: sources })
+    return new ArchiveService(fakeContext(host) as never, { dshHome: host.home, verdictSources: sources, handoffReader: greenHandoffReader })
   }
 
   it('operator judges a closed-out session DONE even though its transcript carries no sentinel line text', async () => {

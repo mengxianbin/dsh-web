@@ -156,6 +156,16 @@ describe('S2 archive execution leg (event-driven triggers → POST /archive)', (
       expect(t.store.load().tasks[ROOT_REF]?.queue).toBe('yellow')
       await leg.idle()
 
+      // ③ 解耦（archive-abort-save-1202）: save 未背书（history 无 E17）→ 零 POST，
+      // 只留 ARCHIVE-HELD 痕 —— 落 done 就 POST 正是四起实证的病灶
+      // （E8→E18→ArchiveLeg <10s 打断 push/merge，代码困死 worktree）。
+      expect(calls).toHaveLength(0)
+
+      // E17（收口 save 背书，save-status.py 背书步产出）落库 → 这一笔才交归档腿。
+      const e17 = await call(t.transition, { taskRef: ROOT_REF, event: 'E17', evidence: { writer: 'acceptance-gate' } })
+      expect(e17.status).toBe(200)
+      await leg.idle()
+
       // 触发②: 终态即归自己的会话（旧「回执前不归 + E19 后归」二阶腿退役）。
       expect(calls).toHaveLength(1)
       expect(calls[0].url).toContain('/api/dsh-session-archive/archive')
@@ -188,6 +198,11 @@ describe('S2 archive execution leg (event-driven triggers → POST /archive)', (
       expect(e8.status).toBe(200)
       await leg.idle()
 
+      // ③ 解耦: 落 done 不 POST（save 未背书），E17 才放行。
+      expect(calls).toHaveLength(0)
+      expect((await call(t.transition, { taskRef: PARENT_REF, event: 'E17', evidence: { writer: 'acceptance-gate' } })).status).toBe(200)
+      await leg.idle()
+
       expect(calls).toHaveLength(1)
       expect(calls[0].body.ids).toEqual(['session-parent-1']) // 自归，不再代归子
       expect(calls[0].body.ids).not.toContain('session-child-1')
@@ -196,9 +211,12 @@ describe('S2 archive execution leg (event-driven triggers → POST /archive)', (
       expect(calls[0].body.force).toBeUndefined()
       expect(calls[0].body.managedOnly).toBe(true)
 
-      // 子记录自己落 done → 各归各的会话。
+      // 子记录自己落 done → 各归各的会话（同样押后到子自己的 E17）。
       const childDone = await call(t.transition, { taskRef: CHILD_REFS[0], event: 'E8', ...GREEN_E8 })
       expect(childDone.status).toBe(200)
+      await leg.idle()
+      expect(calls).toHaveLength(1)
+      expect((await call(t.transition, { taskRef: CHILD_REFS[0], event: 'E17', evidence: { writer: 'acceptance-gate' } })).status).toBe(200)
       await leg.idle()
       expect(calls).toHaveLength(2)
       expect(calls[1].body.ids).toEqual(['session-child-1'])
@@ -225,6 +243,41 @@ describe('S2 archive execution leg (event-driven triggers → POST /archive)', (
     }
   })
 
+  it('③解耦（archive-abort-save-1202）: fsm-accept(E8) 后 save 未背书 → 零 POST + ARCHIVE-HELD 留痕；E17 到齐才放行', async () => {
+    // 机检夹具③: 「E8 已落、commit/save 未背书」这一段窗口里，归档腿必须一个 POST
+    // 都不打 —— 四起实证（session-6561d9ef / 99dbf94e / bb754759 / 8751b036）的
+    // 病灶就是这段窗口里 ArchiveLeg 打断了 save 收尾的轮，代码困死 worktree。
+    const warns: string[] = []
+    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
+    const { leg, calls } = capturingLeg()
+    const t = setup(leg)
+    try {
+      await seedScope(t)
+      await seedActive(t, ROOT_REF, 'session-root-1')
+
+      const e8 = await call(t.transition, { taskRef: ROOT_REF, event: 'E8', ...GREEN_E8 })
+      expect(e8.status).toBe(200)
+      expect(e8.body.record?.state).toBe('done') // 面① 落库照旧
+      await leg.idle()
+
+      // 窗口内: 零 POST + 响亮留痕（⛔ 不静默）。
+      expect(calls).toHaveLength(0)
+      expect(warns.some((w) => w.includes('ARCHIVE-HELD') && w.includes('no-E17-yet') && w.includes(ROOT_REF))).toBe(true)
+
+      // save 背书（E17）到齐 → 放行，归档 POST 才发出。
+      const e17 = await call(t.transition, { taskRef: ROOT_REF, event: 'E17', evidence: { writer: 'acceptance-gate' } })
+      expect(e17.status).toBe(200)
+      await leg.idle()
+      expect(calls).toHaveLength(1)
+      expect(calls[0].body.ids).toEqual(['session-root-1'])
+      expect(calls[0].body.managedOnly).toBe(true)
+      expect(calls[0].body.force).toBeUndefined()
+    } finally {
+      spy.mockRestore()
+      t.cleanup()
+    }
+  })
+
   it('归档失败 = 留痕 warn + 不回滚 FSM（fail-open：done/pendingAck 照写）', async () => {
     const warns: string[] = []
     const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
@@ -234,6 +287,9 @@ describe('S2 archive execution leg (event-driven triggers → POST /archive)', (
       await seedScope(t)
       await seedActive(t, ROOT_REF, 'session-root-1')
       expect((await call(t.transition, { taskRef: ROOT_REF, event: 'E8', ...GREEN_E8 })).status).toBe(200)
+      await leg.idle()
+      expect(leg.consecutiveFailures(ROOT_REF)).toBe(0) // ③: E8 不再立刻 POST（无败可计）
+      expect((await call(t.transition, { taskRef: ROOT_REF, event: 'E17', evidence: { writer: 'acceptance-gate' } })).status).toBe(200)
       expect((await call(t.ack, { taskRef: ROOT_REF })).status).toBe(200)
       await leg.idle()
 
