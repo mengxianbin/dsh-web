@@ -821,8 +821,15 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
    * applyTransition（零事件发射）；记录侧只做零 history 结构镜像（session.mode
    * frozen + cause quota-wait + 队列重 derive，Wave 2 客户端改读 summary `frozen`
    * 后退役）。随腿同迁: 403 总闸（关态三面全拒）、双形键解析（裁定 B）、格判
-   * byte-parity 拒、会话侧写失败 500 响亮。body = `{taskRef, reason?}` —— 老 E7
-   * payload 的 reason 形（缺省 = 记录 session.reason），零破坏。
+   * byte-parity 拒、会话侧写失败 500 响亮。body = `{taskRef, reason?, actor?}` ——
+   * 老 E7 payload 的 reason 形（缺省 = 记录 session.reason）+ 分期④ 审计留痕的
+   * 调用面（缺省 `web-ui`），零破坏。
+   *
+   * 人冻半开态修复 (freeze-halfopen-1207 ①): 行尾三态下拉的人冻现在只打**这一记**
+   * —— `freezeSide.freeze(…, 'human-freeze', actor)` 单次 writeState 同落
+   * `frozen` + `freezeControl` + 审计，客户端先行的 `freeze-control` 撤除；因此
+   * 格判拒 (409) / 总闸关 (403) / 查无 (404) 全部落在**任何一写之前** = 失败零残留
+   * （宁不同落不半开）。⛔ E7 格判与 FSM 事件语义零改。
    */
   const freeze: WebRoute = {
     kind: 'exact',
@@ -843,8 +850,16 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         if (error instanceof CharsetError) { writeBodyReadError(res, error); return }
       }
       const taskRef = typeof body?.taskRef === 'string' ? body.taskRef : ''
-      if (body === undefined || taskRef === '') {
-        writeJson(res, 400, { ok: false, error: 'body needs { taskRef, reason? }' }); return
+      // 分期④ 审计留痕 (who = 调用面): 人冻链既已在这一记里同落 control + frozen,
+      // 调用面就随本体走 —— 规则与 /freeze-control 同: 缺省 `web-ui`（兼容未带
+      // actor 的旧调用方）; 在场但非法（非串/空白/>64）= 400 拒（fail-closed，
+      // 不静默改写）。⛔ 与 E7 格判无关，只多读一个可选字段。
+      const rawActor: unknown = body?.actor
+      const actor = rawActor === undefined ? 'web-ui'
+        : typeof rawActor === 'string' && rawActor.trim() !== '' && rawActor.length <= 64 ? rawActor.trim()
+        : undefined
+      if (body === undefined || taskRef === '' || actor === undefined) {
+        writeJson(res, 400, { ok: false, error: 'body needs { taskRef, reason?, actor? non-blank ≤64 }' }); return
       }
       try {
         // 双形键解析（裁定 B，与老 E7 腿逐字同源）: 记录形 → 键 = 记录 session.id；
@@ -871,7 +886,7 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
               return
             }
             const bareReason = typeof body?.reason === 'string' ? body.reason : ''
-            const direct = await freezeSide.freeze(taskRef, bareReason, 'human-freeze')
+            const direct = await freezeSide.freeze(taskRef, bareReason, 'human-freeze', actor)
             if (!direct.ok) {
               console.warn(`[task-fsm] freeze freeze-side write FAILED taskRef=${taskRef} sessionId=${taskRef} reason=${direct.reason}`)
               writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${direct.reason}` })
@@ -904,7 +919,7 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         }
         // reason 缺省 = 记录侧 session.reason（老 E7 payload.reason 同形）。
         const reason = typeof body.reason === 'string' ? body.reason : bound.session?.reason ?? ''
-        const frozen = await freezeSide.freeze(sessionId, reason, 'human-freeze')
+        const frozen = await freezeSide.freeze(sessionId, reason, 'human-freeze', actor)
         if (!frozen.ok) {
           console.warn(`[task-fsm] freeze freeze-side write FAILED taskRef=${taskRef} sessionId=${sessionId} reason=${frozen.reason}`)
           writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${frozen.reason}` })

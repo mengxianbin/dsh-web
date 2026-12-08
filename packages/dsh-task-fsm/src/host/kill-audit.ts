@@ -78,10 +78,12 @@ export interface KillOutcomeInput extends KillIntentInput {
   readonly detail?: string
 }
 
+/** Two-digit pad for the local-offset timestamp fields. */
+const pad = (n: number): string => String(n).padStart(2, '0')
+
 /** Local-offset ISO timestamp with seconds — matches python `astimezone().isoformat(timespec='seconds')`. */
 function localIso(epochMs: number): string {
   const d = new Date(epochMs)
-  const pad = (n: number): string => String(n).padStart(2, '0')
   const offsetMin = -d.getTimezoneOffset()
   const sign = offsetMin >= 0 ? '+' : '-'
   const abs = Math.abs(offsetMin)

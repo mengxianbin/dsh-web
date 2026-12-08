@@ -841,23 +841,30 @@ export function setFreezeControl(
 /**
  * 人冻动作腿 (返工·动作即置态): the freeze 本体 through its OWN route
  * (`POST /api/task-fsm/freeze`, freeze-exit-fsm-1203 判据③ 字面全归零 —— the
- * row menu's 人冻 chains `freeze-control human-freeze` (bit first — the
- * machine never auto-wakes mid-chain) and then this freeze). Response is
- * byte-parity with the retired E7 transition leg: 200 `{ok:true, record,
- * queue}`; the host refuses while the master switch is off (403), an unknown
- * taskRef answers 404 with a hint, an unbound record answers 400.
+ * row menu's 人冻 now makes **ONE** call here). The host lands `frozen` +
+ * `freezeControl` (+ the 分期④ audit entry) in a single freeze-side write, so
+ * a refusal answers BEFORE anything is written —— 失败零残留, 档位与冻结态
+ * 要么同落、要么同不落 (freeze-halfopen-1207 ① 宁不同落不半开). The retired
+ * client-first `freeze-control` leg is gone from this chain; the
+ * already-frozen branch still writes the gear alone (one write = atomic).
+ * Response is byte-parity with the retired E7 transition leg: 200
+ * `{ok:true, record, queue}`; the host refuses while the master switch is off
+ * (403), an unknown taskRef answers 404 with a hint, an unbound record answers
+ * 400, a non-transfer E7 cell answers 409 byte-parity (⛔ 格判零改).
  *
  * fsm-action-falsefail-1201: same read-back verification the E7 leg carried
- * (`view.frozen?.mode === 'frozen'` —— 分期 3 会话侧权威): an unobservable
- * outcome is judged by one session read-back, never by a bare status.
- * @param taskRef - the record to freeze.
+ * (`view.frozen?.mode === 'frozen'` —— 分期 3 会话侧权威), ⛔ 判据本体零改
+ * (本单边界: 不改写面回读校验语义). 同落由**服务端单写**保证 + 夹具断言,
+ * 不靠回读谓词加 conjunct。
+ * @param taskRef - the record (or session-form key) to freeze.
  * @param reason - freeze reason (lands in the frozen state's `reason`).
+ * @param actor - the calling face recorded in the audit trail (default row menu).
  * @returns the action verdict (ok / loud error).
  */
-export function freezeFsmSession(taskRef: string, reason?: string): Promise<FsmActionResult> {
+export function freezeFsmSession(taskRef: string, reason?: string, actor = 'row-menu'): Promise<FsmActionResult> {
   return postFsmAction(
     '/api/task-fsm/freeze',
-    { taskRef, ...(reason === undefined ? {} : { reason }) },
+    { taskRef, ...(reason === undefined ? {} : { reason }), actor },
     'freeze',
     { taskRef, verify: (view) => view.frozen?.mode === 'frozen' },
   )

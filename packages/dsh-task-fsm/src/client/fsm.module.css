@@ -332,6 +332,28 @@
   word-break: break-all;
 }
 
+/* ② 行上持久失败位 (freeze-halfopen-1207): the line above dies with the menu —
+ * this body-portal bubble keeps the SAME text pinned to the button after the
+ * dropdown closes, until the user reopens it or retries. Fixed + portal like
+ * .triMenu (the row list scrolls with overflow-x/overflow-y, so an in-row box
+ * would clip); z-index 1001 sits over the menu's 1000 so a flip never hides it. */
+.triRowError {
+  position: fixed;
+  z-index: 1001;
+  box-sizing: border-box;
+  max-width: 300px;
+  padding: 4px 8px;
+  border: 1px solid rgba(229, 72, 77, 0.45);
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-overlay, #26262b);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  color: #e5484d;
+  font-size: 11px;
+  line-height: 14px;
+  text-align: left;
+  word-break: break-all;
+}
+
 .triMenuHint {
   margin-top: 4px;
   padding: 6px 8px 2px;

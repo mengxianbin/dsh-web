@@ -28,6 +28,17 @@
  * session, so the button renders from it and writes with the session-form
  * key. The menu portals to document.body so leaving the row never kills an
  * open menu.
+ *
+ * 人冻半开态修复 (freeze-halfopen-1207):
+ *  · **① 原子化** — 人冻 on a not-yet-frozen row is ONE `POST /freeze` (the
+ *    host lands `frozen` + `freezeControl` in a single freeze-side write), so
+ *    a 409 格判 / 403 总闸 / 404 查无 answers before anything is written:
+ *    档位与冻结态要么同落、要么同不落, never the half-open 「档位写了、没冻」
+ *    the old client-first `freeze-control` leg produced. The human-thaw chain
+ *    keeps its deliberate bit-first order (§6.2 豁免先生效, ⛔ 零改).
+ *  · **② 失败可见** — a refusal stays loud INSIDE the open menu and, once the
+ *    menu closes, as a body-portal bubble pinned to this button: the failure
+ *    no longer dies with the dropdown (可截图取证).
  * @module @linxin666/dsh-task-fsm/client/FsmTriStateButton
  */
 
@@ -100,6 +111,10 @@ function iconOf(control: Control): ReactNode {
 const MENU_W = 300
 /** Menu height guess for the flip-up clamp (three items + hint padding). */
 const MENU_H = 230
+/** Persistent-failure bubble width used for viewport clamping (matches .triRowError max-width). */
+const ERR_W = 300
+/** Persistent-failure bubble height guess for the flip-up clamp (two text lines + padding). */
+const ERR_H = 44
 
 /**
  * The row-end 常驻三态按钮 (整钮下拉: click = menu, glyph = state face).
@@ -111,6 +126,8 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   const [anchor, setAnchor] = useState<DOMRect | null>(null)
   const [pending, setPending] = useState<Control | null>(null)
   const [error, setError] = useState<string | null>(null)
+  /** Where the failure happened — pins the ② 行上持久位 once the menu is gone. */
+  const [errorRect, setErrorRect] = useState<DOMRect | null>(null)
   const rootRef = useRef<HTMLSpanElement | null>(null)
   const glyphRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
@@ -201,6 +218,17 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
 
   const fail = (detail: string | undefined): void => {
     setError(`${t('fsm.frozen.fail')}: ${detail ?? 'unknown error'}`)
+    // ② 行上持久位: pin the bubble's anchor AT FAILURE TIME — the menu may be
+    // closed before anyone reads the line, and a failure that lives only
+    // inside the dropdown vanishes the moment it shuts (报障原话「甚至 input
+    // panel 还是活的」的姊妹面: 点了、失败了、屏幕上什么都没留下)。
+    setErrorRect(glyphRef.current?.getBoundingClientRect() ?? null)
+  }
+
+  /** Drop BOTH the message and its row anchor (a fresh attempt / a reopened menu). */
+  const dropError = (): void => {
+    setError(null)
+    setErrorRect(null)
   }
 
   /**
@@ -226,26 +254,35 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   /** 动作即置态 — a menu pick IS the state switch (调用顺序与语义零改). */
   async function select(next: Control): Promise<void> {
     if (pending !== null) return
-    if (next === current) {
+    // A pick is a no-op ONLY when its outcome is already in effect. The
+    // 半开态 (档位 human-freeze 已落、但没真冻着) must stay retryable from this
+    // menu — otherwise the exact state this fix repairs can never be repaired
+    // here (silent no-op = 报障原话「似乎并没有冻结」的另一半).
+    const inEffect = next === 'auto' ? true : next === 'human-freeze' ? frozen : !frozen
+    if (next === current && inEffect) {
       setAnchor(null)
       return
     }
     setPending(next)
-    setError(null)
+    dropError()
     try {
       if (next === 'human-thaw') {
         // Bit first: the exemption is live before the thaw, so no watcher tick
-        // can re-freeze the row between the two calls.
+        // can re-freeze the row between the two calls. ⛔ 零改 (§6.2 原设计意图).
         if (!await writeThawBit('row-menu')) return
         if (frozen && !await wakeNow()) return
       } else if (next === 'human-freeze') {
-        const bit = await setFreezeControl(taskRef, 'human-freeze')
-        if (!bit.ok) { fail(bit.error); return }
-        if (!frozen) {
-          // Freeze 本体 through its OWN route (POST /api/task-fsm/freeze,
-          // freeze-exit-fsm-1203 判据③: the transition E7 leg retired into it
-          // — same body shape `{taskRef, reason}`, same refusals); the host
-          // additionally refuses while the master switch is off (403).
+        if (frozen) {
+          // Already 真冻着: only the gear is missing — ONE write, nothing to pair.
+          const bit = await setFreezeControl(taskRef, 'human-freeze')
+          if (!bit.ok) { fail(bit.error); return }
+        } else {
+          // ① 原子化 (freeze-halfopen-1207): ONE write — the host lands
+          // `frozen` + `freezeControl` (+ audit) inside freezeSide.freeze, and
+          // every refusal (409 格判 / 403 总闸 / 404 查无) answers BEFORE that
+          // write. The retired client-first `freeze-control` leg is exactly
+          // what left半开态 behind; the previously-empty window it opened
+          // (机器可能中途自动醒) is closed by there being no gap at all.
           const froze = await freezeFsmSession(taskRef, '人工冻结（人冻 · 行尾三态下拉）')
           if (!froze.ok) { fail(froze.error); return }
         }
@@ -264,7 +301,7 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
     // Anchor on the button box itself — the caret half it used to hang on is
     // retired (2026-12-03 去倒三角).
     const rect = glyphRef.current?.getBoundingClientRect()
-    if (clearError) setError(null)
+    if (clearError) dropError()
     setAnchor(rect ?? null)
   }
 
@@ -343,10 +380,30 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
     )
   }
 
+  // ② 行上持久位 (freeze-halfopen-1207): the menu's loud line dies with the
+  // menu — this body-portal bubble keeps the SAME text pinned to this button
+  // until the user reopens the menu or retries. Exactly ONE `role="alert"` is
+  // ever mounted (menu open → the menu's own line; menu closed → this one),
+  // so a screenshot taken after closing the dropdown still carries the
+  // failure (可截图取证). Body-portal + fixed, exactly like .triMenu: the row
+  // list scrolls with overflow-x/overflow-y, so an in-row absolute box would
+  // be clipped the moment it left the 32px row.
+  let rowError: ReactNode = null
+  if (error !== null && anchor === null) {
+    const left = errorRect === null ? 8 : Math.max(8, Math.min(errorRect.left, window.innerWidth - ERR_W - 8))
+    const below = (errorRect?.bottom ?? 8) + 4
+    const top = below + ERR_H > window.innerHeight ? Math.max(8, (errorRect?.top ?? 8) - ERR_H - 4) : below
+    rowError = createPortal(
+      <div className={css.triRowError} role="alert" style={{ left, top }}>{error}</div>,
+      document.body,
+    )
+  }
+
   return (
     <span ref={rootRef} className={css.triRoot} data-fsm-tri={current}>
       {button}
       {menu}
+      {rowError}
     </span>
   )
 }
