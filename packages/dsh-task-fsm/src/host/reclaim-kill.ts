@@ -21,8 +21,10 @@
  * (per-pid latest footprint) ∪ gate `history.log` live acquires. owner.json
  * is written at the same acquire moment as history, so history already
  * carries the holder; a stale-broken or crashed holder dies at the alive
- * filter. A pid no dsh file names is never a candidate — nothing enumerates
- * the process table. A live holder with no flushed metrics row keeps
+ * filter. A pid no dsh file names is never a candidate — pool admission never
+ * enumerates the process table (the B-class relocation below reads it once,
+ * only to re-resolve a command a 自账 row already recorded, and never to admit
+ * a candidate). A live holder with no flushed metrics row keeps
  * releaseMB 0 → ranks last (safe direction).
  *
  * Whitelist (#4): `killOrder` partitions first — git/gh/write shapes are
@@ -36,8 +38,30 @@
  * with the 自账 cmdline snapshot. Disagreement = pid reuse → the candidate is
  * dropped from this tick's pool with a `skip-mismatch` audit line, never killed.
  *
- * The executor lives here, not in the watcher: `taskkill /T /F` (and the one
- * identity query behind it) are the only spawns in the reclaim face, so the
+ * Relocation (reclaim-skipmismatch-1208 · B 类有效性修): a `cmdline-mismatch`
+ * is no longer a straight drop, because the gate ledger records TWO different
+ * layers — `history.log`'s `pid` is the job's ROOT process (a driver imports
+ * this gate in-process, so `process.pid` = `scripts/build.ts …`), while its
+ * `cmd` carries the CURRENT SUB-STEP label (`tsc -b tsconfig.host.json`). The
+ * root's own line therefore can never contain the snapshot, yet the recorded
+ * job is demonstrably alive inside that pid's tree — that is the 4.3 GB
+ * aggregate tsc the 2026-12-08 hard-floor window could not kill (5 of 28
+ * skip-mismatch rows, pid 13116). So on `cmdline-mismatch` ONLY, the executor
+ * re-resolves the recorded command in one process-table read, runs the SAME
+ * `verifyCandidateIdentity` gate on the located process, and then:
+ *   · located inside the candidate's tree → kill the 自账 candidate
+ *     (the tree kill takes the job's real body with it);
+ *   · located elsewhere → the 自账 pid has been recycled, so kill the located
+ *     process and never the innocent pid that now wears the number;
+ *   · nothing located, or the located pid failing the gate → the old skip,
+ *     fail-closed (A 类: the recorded job is dead, its memory already gone).
+ * `identity-unreadable` / `creation-mismatch` never reach relocation — those
+ * legs stay fail-closed exactly as kill-pool-identity-1204 left them, and the
+ * gate function itself is byte-unchanged (zero 防误杀回退).
+ *
+ * The executor lives here, not in the watcher: `taskkill /T /F`, the one
+ * identity query behind it, and (only after a `cmdline-mismatch`) the single
+ * relocation table read are the only spawns in the reclaim face, so the
  * watcher source itself stays zero-child-process (its spec greps for that,
  * scoped to the watcher file).
  * @module dsh-task-fsm/host/reclaim-kill
@@ -246,6 +270,145 @@ export function verifyCandidateIdentity(candidate: KillCandidate, read: ReadPidI
   return { ok: true, detail: `creation=${String(first.creationFt)} cmdline=${first.cmdline}` }
 }
 
+/** One row of the process table, as the relocation read sees it. */
+export interface ProcessRow {
+  /** Process id. */
+  readonly pid: number
+  /** Parent process id (0/absent = no parent known). */
+  readonly ppid: number
+  /** Command line verbatim (`''` = the source reports none). */
+  readonly cmdline: string
+}
+
+/**
+ * Process-table seam for relocation (default: one win32 CIM query). Answers
+ * `[]` on non-win32 / on any failure — no rows = no relocation = the old
+ * skip (fail-closed, never a kill).
+ */
+export type ListProcesses = () => readonly ProcessRow[]
+
+/** Where the recorded command's live process was found (reclaim-skipmismatch-1208). */
+export interface RelocatedTarget {
+  /** pid the executor may take: the 自账 candidate when the job lives in its tree, else the located pid. */
+  readonly killPid: number
+  /** The located process — the recorded cmd's live embodiment. */
+  readonly locatedPid: number
+  /** Its command line, as the table read saw it (the gate re-reads it itself). */
+  readonly locatedCmdline: string
+  /** True when the located process is the candidate itself or one of its descendants. */
+  readonly inTree: boolean
+}
+
+/** Ancestry walk cap — a pid chain this deep is not a job tree we trust. */
+const RELOCATE_MAX_DEPTH = 32
+
+/**
+ * Default relocation source — ONE `Win32_Process` read returning pid / parent /
+ * command line for the table. Non-win32, spawn failure, timeout, torn or
+ * unparseable JSON → `[]` (the caller keeps the skip; never a kill).
+ * @returns the process rows, or none when this source cannot vouch.
+ */
+function defaultListProcesses(): readonly ProcessRow[] {
+  if (process.platform !== 'win32') return []
+  try {
+    const script =
+      '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ' +
+      '$rows = Get-CimInstance Win32_Process | ForEach-Object { ' +
+      '[pscustomobject]@{ pid=[int]$_.ProcessId; ppid=[int]$_.ParentProcessId; cmdline=[string]$_.CommandLine } }; ' +
+      'ConvertTo-Json -InputObject @($rows) -Compress'
+    const result = spawnSync('pwsh', ['-NoProfile', '-Command', script], {
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 5_000,
+      maxBuffer: 8 * 1024 * 1024,
+    })
+    if (result.status !== 0 || result.stdout === null || result.stdout.trim() === '') return []
+    const parsed: unknown = JSON.parse(result.stdout)
+    const list = Array.isArray(parsed) ? parsed : [parsed]
+    const rows: ProcessRow[] = []
+    for (const item of list) {
+      if (typeof item !== 'object' || item === null) continue
+      const record = item as Record<string, unknown>
+      const pid = typeof record.pid === 'number' ? record.pid : Number(record.pid)
+      if (!Number.isInteger(pid) || pid <= 0) continue
+      rows.push({
+        pid,
+        ppid: typeof record.ppid === 'number' ? record.ppid : 0,
+        cmdline: typeof record.cmdline === 'string' ? record.cmdline : '',
+      })
+    }
+    return rows
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Is `pid` the ancestor of (or equal to) `ancestor`? Walks the parent chain
+ * from the located process up, bounded by `RELOCATE_MAX_DEPTH`.
+ * @param pid - process to test (usually the located one).
+ * @param ancestor - the 自账 candidate pid.
+ * @param byPid - parent lookup built from the same table read.
+ * @returns true when `pid` sits inside `ancestor`'s tree.
+ */
+function isInTree(pid: number, ancestor: number, byPid: ReadonlyMap<number, ProcessRow>): boolean {
+  let current: number | undefined = pid
+  for (let depth = 0; current !== undefined && depth < RELOCATE_MAX_DEPTH; depth += 1) {
+    if (current === ancestor) return true
+    const row: ProcessRow | undefined = byPid.get(current)
+    if (row === undefined || row.ppid <= 0 || row.ppid === current) return false
+    current = row.ppid
+  }
+  return false
+}
+
+/**
+ * Relocation match — the STRONGEST leg of the snapshot check only (full-sentence
+ * containment), deliberately narrower than `cmdlineSnapshotMatches`'s three legs.
+ * The gate's weaker legs (`live.includes(head)` — head `tsc` sits inside
+ * `tsconfig`, head `node` inside any node line) are tolerable for a pid the 自账
+ * already names, but relocation may hand the executor a pid NO dsh file names,
+ * so it only ever accepts a process whose line carries the whole recorded
+ * command. A miss = the old skip (fail-closed) —漏杀不误杀.
+ * @param recorded - the cmd snapshot the 自账 row carries.
+ * @param live - the candidate process's command line from the table read.
+ * @returns true only when the live line contains the whole recorded command.
+ */
+function relocationMatch(recorded: string, live: string): boolean {
+  const rec = normalizeCmdline(recorded)
+  const liv = normalizeCmdline(live)
+  if (rec === '' || liv === '') return false
+  return liv.includes(rec)
+}
+
+/**
+ * B 类重定位 (reclaim-skipmismatch-1208) — re-resolve the 自账 `cmd` snapshot
+ * against one process-table read with `relocationMatch` (whole-command
+ * containment only). A match inside the candidate's own tree wins (the
+ * recorded job IS this pid's job → kill the 自账 pid, tree kill takes the
+ * body); otherwise the first match elsewhere is the真身 of a recycled 自账
+ * pid (kill it, never the innocent pid wearing the number). This only ever
+ * *locates* — the located pid still has to clear `verifyCandidateIdentity`
+ * before anything is killed, and no row enters the pool from here (#15
+ * admission face untouched).
+ * @param candidate - the pool row whose snapshot just failed to match.
+ * @param rows - one process-table read.
+ * @returns where the recorded command lives, or null when it is gone (A 类).
+ */
+export function relocateRecordedTarget(candidate: KillCandidate, rows: readonly ProcessRow[]): RelocatedTarget | null {
+  const matches = rows.filter((row) => relocationMatch(candidate.cmd, row.cmdline))
+  if (matches.length === 0) return null
+  const byPid = new Map(rows.map((row) => [row.pid, row] as const))
+  const inTree = matches.find((row) => isInTree(row.pid, candidate.pid, byPid))
+  const chosen = inTree ?? matches[0]
+  return {
+    killPid: inTree === undefined ? chosen.pid : candidate.pid,
+    locatedPid: chosen.pid,
+    locatedCmdline: chosen.cmdline,
+    inTree: inTree !== undefined,
+  }
+}
+
 /** Parse the metrics jsonl: latest row wins per pid (file order = time order). */
 function parseMetrics(text: string): Map<number, { cmd: string; releaseMB: number; heldMs: number }> {
   const latest = new Map<number, { cmd: string; releaseMB: number; heldMs: number }>()
@@ -364,6 +527,12 @@ export interface KillTickInput {
   readonly isAlive?: (pid: number) => boolean
   /** Identity seam (creation_ft 同源复读 + cmdline 快照核对; default win32 CIM 单源). */
   readonly readIdentity?: ReadPidIdentity
+  /**
+   * Process-table seam for B 类重定位 (reclaim-skipmismatch-1208; default: one
+   * win32 CIM query, read lazily and at most once per tick). `[]`/absent on a
+   * non-win32 seat = never relocates → the pre-existing skip behaviour.
+   */
+  readonly listProcesses?: ListProcesses
   /** Kill executor seam (default win32 `taskkill /T /F`). */
   readonly killPid?: (pid: number) => boolean
   /**
@@ -448,12 +617,43 @@ export function reclaimKillTick(input: KillTickInput): KillTickResult {
   // cmdline 快照核对，mismatch → 剔出本拍池 + skip-mismatch 留痕、绝不杀；
   // 全部不符 = 池空语义（无尝试、不耗预算）。
   const readIdentity = input.readIdentity ?? defaultReadIdentity
+  // B 类重定位的进程表：lazy、整拍至多读一次（只有真撞上 cmdline-mismatch 才读）。
+  let tableRows: readonly ProcessRow[] | null = null
+  const processTable = (): readonly ProcessRow[] => {
+    if (tableRows !== null) return tableRows
+    try {
+      const rows = (input.listProcesses ?? defaultListProcesses)()
+      tableRows = Array.isArray(rows) ? rows : []
+    } catch {
+      tableRows = [] // 表读不到 = 不重定位 = 维持原 skip（fail-closed，绝不因此多杀）
+    }
+    return tableRows
+  }
   let target: KillCandidate | undefined
   for (const candidate of auto) {
     const verdict = verifyCandidateIdentity(candidate, readIdentity)
     if (verdict.ok) {
       target = candidate
       break
+    }
+    // 只有 cmdline-mismatch 走重定位（B 类）；读不到/creation 不符仍是 fail-closed 原样。
+    let relocate = ''
+    if (verdict.skip === 'cmdline-mismatch') {
+      const hit = relocateRecordedTarget(candidate, processTable())
+      if (hit === null) {
+        relocate = ' relocate=miss' // A 类：真身已死，skip 正确
+      } else {
+        // 被定位者再走一遍同一身份闸（verifyCandidateIdentity 本体零改）——过闸才谈杀谁。
+        const located: KillCandidate = { ...candidate, pid: hit.locatedPid, sessionId: null }
+        const locatedVerdict = verifyCandidateIdentity(located, readIdentity)
+        if (locatedVerdict.ok) {
+          // 树内 → 杀自账 pid（树杀连带真身，整条作业停掉）；
+          // 树外 → 自账 pid 已被复用，杀真身、绝不碰戴着这个号的无辜进程。
+          target = hit.killPid === candidate.pid ? candidate : located
+          break
+        }
+        relocate = ` relocate=gate-refused(${locatedVerdict.skip ?? 'identity-unreadable'})`
+      }
     }
     recordReclaimAudit(input.dshHome, {
       ts: new Date(input.now).toISOString(),
@@ -462,7 +662,7 @@ export function reclaimKillTick(input: KillTickInput): KillTickResult {
       tier: 'tier2-kill',
       freeMb: Math.round(input.free / MB),
       targets: [String(candidate.pid)],
-      detail: `skip=${verdict.skip ?? 'identity-unreadable'} ${verdict.detail ?? ''} cmd=${candidate.cmd}`,
+      detail: `skip=${verdict.skip ?? 'identity-unreadable'} ${verdict.detail ?? ''} cmd=${candidate.cmd}${relocate}`,
     })
   }
   if (target === undefined) {
