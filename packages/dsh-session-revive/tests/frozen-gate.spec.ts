@@ -161,18 +161,82 @@ describe('frozen reader — sync fail-open view of the freeze projection mirror'
     }
   })
 
-  it('serves one scan per TTL window (gate bursts share the snapshot)', () => {
+  it('serves one snapshot per TTL window and revalidates in the background', async () => {
+    // Given a reader whose first gate call lands the boot-shot snapshot
     const { dir, cleanup } = fixture({ 'session-frozen.json': frozenRow('frozen') })
     try {
       const clock = { value: 0 }
-      const read = makeFrozenSetReader({ dir, now: () => clock.value })
+      let notifyRefresh: (() => void) | undefined
+      const refreshed = new Promise<void>((resolve) => { notifyRefresh = resolve })
+      const read = makeFrozenSetReader({
+        dir,
+        now: () => clock.value,
+        onScan: (via) => { if (via === 'refresh') notifyRefresh?.() },
+      })
       expect(read()).toEqual(new Set(['session-frozen', 'frozen']))
       // Within the TTL the file change is invisible (cached snapshot).
       writeFileSync(join(dir, 'session-frozen.json'), JSON.stringify(frozenRow(null)), 'utf8')
       clock.value = 999
       expect(read()).toEqual(new Set(['session-frozen', 'frozen']))
-      // Past the TTL the next gate call re-reads (mtime/size moved).
+      // Past the TTL the gate call still serves the PREVIOUS snapshot on the
+      // spot — the sync re-read moved off the gate path (a gate-time rescan
+      // here is exactly the releaseDue stall this change removes).
       clock.value = 1_000
+      expect(read()).toEqual(new Set(['session-frozen', 'frozen']))
+      // …and the background refresh lands the updated reading afterwards.
+      await refreshed
+      expect(read()).toEqual(new Set())
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('cold directory: the first scan lands off the gate path (快照在场读数)', async () => {
+    // Given a cold directory whose ASYNC prewarm is awaited before any gate call
+    const { dir, cleanup } = fixture({ 'session-frozen.json': frozenRow('frozen') })
+    try {
+      const clock = { value: 0 }
+      let notifyPrewarm: (() => void) | undefined
+      const prewarmed = new Promise<void>((resolve) => { notifyPrewarm = resolve })
+      const read = makeFrozenSetReader({
+        dir,
+        now: () => clock.value,
+        onScan: (via) => { if (via === 'prewarm') notifyPrewarm?.() },
+      })
+      await prewarmed
+      // When the authority disappears before the first gate call — any sync
+      // scan AT that call would fail open to the empty set instead.
+      rmSync(dir, { recursive: true, force: true })
+      // Then the first gate call reads the prewarmed snapshot (首扫不发生在闸门调用当次)…
+      expect(read()).toEqual(new Set(['session-frozen', 'frozen']))
+      // …and stays on the snapshot for the rest of the TTL window.
+      expect(read()).toEqual(new Set(['session-frozen', 'frozen']))
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('fails open through the background refresh when the authority disappears after the snapshot', async () => {
+    // Given a reader that already serves a proven frozen snapshot
+    const { dir, cleanup } = fixture({ 'session-frozen.json': frozenRow('frozen') })
+    try {
+      const clock = { value: 0 }
+      let notifyRefresh: (() => void) | undefined
+      const refreshed = new Promise<void>((resolve) => { notifyRefresh = resolve })
+      const read = makeFrozenSetReader({
+        dir,
+        now: () => clock.value,
+        onScan: (via) => { if (via === 'refresh') notifyRefresh?.() },
+      })
+      expect(read()).toEqual(new Set(['session-frozen', 'frozen']))
+      // When the whole authority vanishes and the TTL expires
+      rmSync(dir, { recursive: true, force: true })
+      clock.value = 1_000
+      // Then the gate call still serves the previous snapshot (no gate-time scan:
+      // a sync scan here would already have failed open to the empty set)…
+      expect(read()).toEqual(new Set(['session-frozen', 'frozen']))
+      // …and the background refresh lands the fail-open answer (① 语义不变).
+      await refreshed
       expect(read()).toEqual(new Set())
     } finally {
       cleanup()

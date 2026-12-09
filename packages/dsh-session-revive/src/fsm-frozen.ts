@@ -15,19 +15,33 @@
  *
  * Design notes:
  *   - synchronous on purpose: the v2 machine's gates are sync, so the reader
- *     scans at gate time behind a short TTL cache — one directory
- *     revalidation per TTL window, zero new timers, zero polling;
+ *     serves a prewarmed SNAPSHOT at gate time behind a short TTL cache —
+ *     zero new timers, zero polling; from the boot shot below on, a gate call
+ *     only ever READS the snapshot (archive-stall-fix-1209 ④);
  *   - fail-open: an unreadable directory (the whole authority gone) reads as
  *     "nothing frozen" — availability first, mirroring the task-fsm watcher's
  *     own fail-open, and one session file that cannot be read keeps its LAST
  *     proven value (a half-torn mirror never unfreezes anything);
  *   - 1029 checkpoints / 14MB on the production box (2026-12-04 实测: cold
- *     full read ≈ 3.1s, warm ≈ 0.45s, warm stat-all ≈ 87ms) ⇒ every TTL
- *     window only revalidates `readdir` + `stat` (~100ms) and re-reads the
- *     files whose mtime/size moved, and construction kicks an ASYNC prewarm
- *     scan so the first sync gate call usually never pays the cold read;
+ *     full read ≈ 3.1s, warm ≈ 0.45s, warm stat-all ≈ 87ms; grown to 973
+ *     files by 2026-12-09: cold full read 8.54s, warm full 0.85s, stat-only
+ *     0.24s) ⇒ a gate-time revalidation is exactly the stall this file must
+ *     never cause again (event-loop dump 14:31:13, frame
+ *     `statSync → scanSync → releaseDue`, main thread held ≈ 2.1s). So the
+ *     TTL-expired revalidation moved OFF the gate path: the reader's existing
+ *     TTL check returns the previous snapshot on the spot and kicks ONE
+ *     background async refresh (threadpool readdir/stat/readFile, single
+ *     flight), which lands the next snapshot when it finishes;
+ *   - the boot shot: while no snapshot exists yet (construction → the
+ *     prewarm's first landing) the first gate call still runs the sync scan.
+ *     This is red line ⑤ — a frozen/locked session must never read "not
+ *     frozen" just because the snapshot is not warm yet, and only proven rows
+ *     can answer that; the scan LANDS the snapshot, so it runs at most once
+ *     per reader (byte-identical to the pre-fix first call), and the prewarm
+ *     race rule below ("a sync scan that starts first wins") keeps holding;
  *   - zero new timers: the reader is pulled at gate time only (the prewarm is
- *     a one-shot promise, not a cadence).
+ *     a one-shot promise; the refresh is kicked by the existing TTL check,
+ *     never by a cadence).
  * @module dsh-session-revive/fsm-frozen
  */
 
@@ -88,11 +102,14 @@ function stampOf(stats: { mtimeMs: number; size: number }): string {
 
 /**
  * Build the frozen-set reader the machine gates call.
- * @param options - test seams: explicit checkpoint directory and clock.
+ * @param options - test seams: explicit checkpoint directory, clock, and a
+ *   scan-landing observer (`onScan` fires once per landed scan — fixtures
+ *   await the `prewarm` / `refresh` landings deterministically; dropped race
+ *   losers never fire it).
  * @returns a sync source of the session ids currently frozen or locked.
  */
 export function makeFrozenSetReader(
-  options: { dir?: string; now?: () => number } = {},
+  options: { dir?: string; now?: () => number; onScan?: (via: 'prewarm' | 'sync' | 'refresh') => void } = {},
 ): () => ReadonlySet<string> {
   const dir = options.dir ?? join(dshHome(), 'storages', 'session_projcache', 'sessions')
   const now = options.now ?? (() => Date.now())
@@ -100,6 +117,8 @@ export function makeFrozenSetReader(
   let rows: Map<string, StampRow> | undefined
   /** The served snapshot and when it was produced (TTL window). */
   let snapshot: { at: number; set: FrozenScan } | undefined
+  /** A background refresh is in flight (single flight; kicked only by the TTL check). */
+  let refreshing = false
 
   /** Assemble one scan's set from `names` + the rows this scan proved. */
   const assemble = (names: readonly string[], proven: ReadonlyMap<string, StampRow>): FrozenScan => {
@@ -141,12 +160,85 @@ export function makeFrozenSetReader(
       if (rows !== undefined) return
       rows = built
       snapshot = { at: now(), set: assemble(names, built) }
+      options.onScan?.('prewarm')
     } catch {
       // Absent / unreadable directory: the sync path owns the fail-open answer.
     }
   }
 
-  /** One sync revalidation: `readdir` + `stat`, reading only what moved. */
+  /**
+   * The TTL-expired revalidation, OFF the gate path (archive-stall-fix-1209
+   * ④): same incremental rules as {@link scanSync} — ① whole directory
+   * unreadable → fail-open empty, ② a never-read file contributes nothing
+   * (未证冻 = 没冻着), ③ a file that vanishes mid-scan keeps its last
+   * verdict — but async (`readdir` + 64-file batches of `stat`/`readFile` on
+   * the threadpool), so the event loop never pays the scan (cold full read
+   * 8.54s / warm 0.85s on 973 files; the `statSync → scanSync → releaseDue`
+   * dump frame is this function's reason to exist).
+   *
+   * Kicked only by the reader's existing TTL check (zero new timers) and
+   * single-flight. The `rows` identity captured at entry is the race guard:
+   * a sync boot scan or the prewarm landing `rows` first means this refresh
+   * was beaten and drops its result — never merged, the "first to land wins"
+   * rule the prewarm comment states, extended to this leg.
+   */
+  const refresh = async (): Promise<void> => {
+    const startRows = rows
+    try {
+      let names: string[]
+      try {
+        names = jsonNames(await readdir(dir))
+      } catch {
+        // ① whole authority unreadable → fail-open: nothing frozen (语义逐字不变),
+        // unless someone landed real rows while this readdir was pending.
+        if (rows === startRows) {
+          snapshot = { at: now(), set: new Set<string>() }
+          options.onScan?.('refresh')
+        }
+        return
+      }
+      const proven = new Map<string, StampRow>()
+      for (let i = 0; i < names.length; i += 64) {
+        const chunk = names.slice(i, i + 64)
+        // oxlint-disable-next-line eslint/no-await-in-loop -- bounded 64-file batches, same cadence as the prewarm (never floods the threadpool).
+        const built = await Promise.all(chunk.map(async (name) => {
+          const path = join(dir, name)
+          const known = startRows?.get(name)
+          let stamp: string
+          try {
+            stamp = stampOf(await stat(path))
+          } catch {
+            // ③ vanished mid-scan: keep the last verdict.
+            return known === undefined ? undefined : ([name, known] as const)
+          }
+          if (known !== undefined && known.stamp === stamp) return [name, known] as const
+          try {
+            return [name, { stamp, frozen: frozenOf(await readFile(path, 'utf8')) }] as const
+          } catch {
+            // ② read failure: never-read contributes nothing, retried next window.
+            return known === undefined ? undefined : ([name, known] as const)
+          }
+        }))
+        // Beaten to the landing: drop our result whole (never merged).
+        if (rows !== startRows) return
+        for (const row of built) if (row !== undefined) proven.set(row[0], row[1])
+      }
+      rows = proven
+      snapshot = { at: now(), set: assemble(names, proven) }
+      options.onScan?.('refresh')
+    } catch {
+      // Unexpected: keep the previous snapshot — stale-but-proven beats a broken answer.
+    } finally {
+      refreshing = false
+    }
+  }
+
+  /**
+   * One sync scan: `readdir` + `stat`, reading only what moved. Since
+   * archive-stall-fix-1209 ④ this runs only while no snapshot exists yet
+   * (the boot shot — see the reader below); every TTL-expired revalidation
+   * goes through {@link refresh} instead.
+   */
   const scanSync = (at: number): FrozenScan => {
     let names: string[]
     try {
@@ -154,6 +246,7 @@ export function makeFrozenSetReader(
     } catch {
       // Whole authority unreadable → fail-open: nothing frozen (语义逐字不变).
       snapshot = { at, set: new Set<string>() }
+      options.onScan?.('sync')
       return snapshot.set
     }
     const previous = rows
@@ -182,6 +275,7 @@ export function makeFrozenSetReader(
     rows = proven
     const set = assemble(names, proven)
     snapshot = { at, set }
+    options.onScan?.('sync')
     return set
   }
 
@@ -191,7 +285,24 @@ export function makeFrozenSetReader(
   return (): FrozenScan => {
     const at = now()
     const cached = snapshot
-    if (cached !== undefined && at - cached.at < TTL_MS) return cached.set
-    return scanSync(at)
+    if (cached === undefined) {
+      // The boot shot (red line ⑤): no snapshot exists yet, and returning an
+      // empty set here would judge frozen/locked sessions "not frozen" just
+      // because the prewarm has not landed. This one sync scan answers with
+      // proven rows and LANDS the snapshot, so it runs at most once per
+      // reader — byte-identical to the pre-fix first gate call. Every later
+      // call, TTL expiry included, reads the snapshot only.
+      return scanSync(at)
+    }
+    if (at - cached.at < TTL_MS) return cached.set
+    // TTL expired: serve the previous snapshot on the spot and revalidate in
+    // the background — kicked by this existing TTL check, zero new timers,
+    // single flight (archive-stall-fix-1209 ④). The next refresh landing
+    // replaces the snapshot this call just served.
+    if (!refreshing) {
+      refreshing = true
+      void refresh()
+    }
+    return cached.set
   }
 }
