@@ -13,16 +13,19 @@
  * in its tooltip. The seats coordinate through {@link ./presence.ts} so
  * exactly one chip paints at a time.
  *
- * The wall clock (`MM-DD HH:MM`, 2026-10-29 ruling: fullscreen work hides
- * the OS taskbar clock) splits out of the chip body into its own component
- * with its own 1s timer rather than the payload: open Sessions read it from
- * the header utilities, and the fallback copy carries it where no utilities
- * row renders, so a dead host never stops time.
+ * The wall clock (`WED MM-DD HH:MM`, 2026-10-29 ruling: fullscreen work hides
+ * the OS taskbar clock; weekday prefix 2026-12-09 ask `q34-clock`) splits out
+ * of the chip body into its own component with its own 1s timer rather than
+ * the payload: open Sessions read it from the header utilities, and the
+ * fallback copy carries it where no utilities row renders, so a dead host
+ * never stops time. Seconds live on the hover face only.
  *
  * Tooltip stability: the payload ticks every second, and mutating a native
  * `title` attribute under the pointer dismisses the browser tooltip (the
- * flicker users saw). While hovered the title snapshot is frozen; leaving
- * resumes the live title on the next payload.
+ * flicker users saw). The chip therefore rides a controlled {@link Tooltip}
+ * (`side="top"` so the dock copy's bubble never flips up over the chip it
+ * describes), fed by the same frozen snapshot: while hovered the label is
+ * not written, and leaving resumes the live title on the next payload.
  *
  * Degradation contract (mirrors UsageGlance): a 404 means the host half is
  * off or disabled and the read-outs hide themselves entirely — the clock is
@@ -44,6 +47,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 // Type-only: pulls the ui-conversation SlotMap merge (the header holes).
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { clampBusy, formatMBps } from '../core/sample.ts'
@@ -58,6 +62,9 @@ const POLL_MS = 1_000
 
 /** Request ceiling: a stalled host must not pile up chip fetches. */
 const FETCH_TIMEOUT_MS = 3_000
+
+/** Hover delay before any sysmon bubble paints (matches the event-loop pill). */
+const TOOLTIP_DELAY_MS = 500
 
 /**
  * Freshness threshold (freshness-pill-1201): no fresh sample for longer than
@@ -86,16 +93,63 @@ function formatClock(at: number): string {
 }
 
 /**
- * Format the local wall clock as `MM-DD HH:MM` for the trailing clock cell.
+ * Weekday abbreviations as a **fixed English three-letter array**
+ * (2026-12-09 ask `q34-clock`): the cell is a glance clock, so every locale
+ * shows the same `WED` form. `toLocaleDateString` would follow the system
+ * language and make the cell's width locale-dependent; a hardcoded English
+ * array degrades to English by construction and needs no locale key, so
+ * non-English locales ride the same string (the ask's「其他语言走降级流程」).
+ */
+const WEEKDAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'] as const
+
+/**
+ * Format the local wall clock as `WED MM-DD HH:MM` for the trailing clock cell.
  * Deliberately minute-precision (2026-10-29 ask, format ruling): the cell is a
  * glance replacement for the OS taskbar clock, so seconds would only add
- * per-second motion to a value nobody reads.
+ * per-second motion to a value nobody reads. Seconds moved to the hover face
+ * (2026-12-09 ask `q34-clock`) — read on demand, never painted at rest.
  * @param at - epoch milliseconds (local timezone, matching the OS clock).
- * @returns the `MM-DD HH:MM` string.
+ * @returns the `WED MM-DD HH:MM` string.
  */
 export function formatDayTime(at: number): string {
   const date = new Date(at)
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+  return `${WEEKDAYS[date.getDay()]} ${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+/**
+ * The hover face of both clock seats: `HH:MM:SS`, resolved while the bubble is
+ * visible (2026-12-09 ask `q34-clock`). The body keeps its minute-precision
+ * no-motion ruling (2026-10-29), so the seconds a reader asks for never cost
+ * anybody a per-second repaint at rest.
+ * @returns the `HH:MM:SS` string read at hover time.
+ */
+function clockHoverLabel(): string {
+  return formatClock(Date.now())
+}
+
+/**
+ * A 1 s re-render that runs **only while a seat is hovered**. The bubble
+ * resolves its label on render, so without this the `HH:MM:SS` a reader is
+ * looking at would freeze at hover-open and lie about the current second.
+ * The tick starts and stops with the hover, so the body's minute-precision
+ * face (2026-10-29) is untouched and a resting seat never repaints.
+ * @returns Mouse handlers to chain onto the tooltip anchor.
+ */
+function useHoverSeconds(): { onMouseEnter: () => void; onMouseLeave: () => void } {
+  const [hovering, setHovering] = useState(false)
+  const [, setSecond] = useState(0)
+  useEffect(() => {
+    if (!hovering) return
+    const timer = window.setInterval(() => { setSecond(value => value + 1) }, 1000)
+    return () => { window.clearInterval(timer) }
+  }, [hovering])
+  // `onMouseEnter`/`onMouseLeave`, not the pointer pair: the Tooltip this
+  // rides chains the anchor's OWN mouse handlers ahead of its own, and the
+  // installed `0.2.1-rc.3` build injects the mouse pair.
+  return {
+    onMouseEnter: () => { setHovering(true) },
+    onMouseLeave: () => { setHovering(false) },
+  }
 }
 
 /**
@@ -107,7 +161,8 @@ export function formatDayTime(at: number): string {
  * cell only repaints when it actually reads differently. Paused while the
  * tab is hidden and re-synced on return so a backgrounded tab never paints
  * a stale minute.
- * @returns the current `MM-DD HH:MM` string, re-rendering on minute changes.
+ * @returns the current `WED MM-DD HH:MM` string, re-rendering on minute
+ *   changes.
  */
 function useDayTime(): string {
   const [dayTime, setDayTime] = useState(() => formatDayTime(Date.now()))
@@ -130,15 +185,21 @@ function useDayTime(): string {
 
 /**
  * The in-chip wall-clock cell (the fallback copy's trailing cell): no key
- * label — `MM-DD HH:MM` reads unambiguously and the cell keeps its width
+ * label — `WED MM-DD HH:MM` reads unambiguously and the cell keeps its width
  * when the container query strips the unit labels at narrow row widths.
  * @returns the trailing metric cell.
  */
 function ClockCell() {
   const dayTime = useDayTime()
+  const hover = useHoverSeconds()
   return (
     <span className={css.metric}>
-      <span className={css.v}>{dayTime}</span>
+      {/* Seconds ride the hover (2026-12-09 ask `q34-clock`): nested under the
+          chip's own tooltip, so the suppression channel withdraws the chip's
+          bubble while this one is up — never two bubbles at once. */}
+      <Tooltip label={clockHoverLabel} side="bottom" delayMs={TOOLTIP_DELAY_MS} portal>
+        <span className={css.v} onMouseEnter={hover.onMouseEnter} onMouseLeave={hover.onMouseLeave}>{dayTime}</span>
+      </Tooltip>
     </span>
   )
 }
@@ -327,64 +388,73 @@ function SysmonBody({ t, seat, clock }: SysmonBodyProps) {
     : ([warn.cpu && 'cpu', warn.mem && 'mem', warn.disk && 'disk'].filter(Boolean) as string[]).join(' ') || undefined
 
   return (
-    <span
-      className={`${css.chip}${seat === 'dock' ? ` ${css.chipDock}` : ''}${stale ? ` ${css.chipStale}` : ''}`}
-      data-dsh-plugin="sysmon"
-      data-dsh-part="chip"
-      data-warn={warnAttr}
-      data-stale={stale ? 'true' : undefined}
-      title={title}
-      aria-label={t('chip.aria')}
-      onMouseEnter={() => { hoveredRef.current = true }}
-      onMouseLeave={() => {
-        hoveredRef.current = false
-        setTitle(chipTitle(payload, t))
-      }}
-    >
-      <span className={css.metric}>
-        <span className={css.k}>{t('chip.cpu')}</span>
-        <span className={warn?.cpu ? `${css.v} ${css.vWarn}` : css.v}>{cpu == null ? dash : `${String(Math.round(cpu))}%`}</span>
+    // Controlled bubble instead of a native `title` (2026-12-09 row C): the
+    // dock copy sits at the bottom of the viewport, where the browser flips
+    // its native tooltip UP over the chip it describes. `side="top"` places
+    // the bubble above the anchor with a gap (`placeTooltip` never lets it
+    // cover the anchor), and `portal` escapes the composer row's stacking
+    // context so the bubble is not clipped or buried by it. The label is the
+    // frozen snapshot — a controlled bubble never blinks, and the freeze keeps
+    // the 2026-10-28 "don't rewrite under the pointer" contract honest.
+    <Tooltip label={title} side="top" delayMs={TOOLTIP_DELAY_MS} portal>
+      <span
+        className={`${css.chip}${seat === 'dock' ? ` ${css.chipDock}` : ''}${stale ? ` ${css.chipStale}` : ''}`}
+        data-dsh-plugin="sysmon"
+        data-dsh-part="chip"
+        data-warn={warnAttr}
+        data-stale={stale ? 'true' : undefined}
+        aria-label={t('chip.aria')}
+        onMouseEnter={() => { hoveredRef.current = true }}
+        onMouseLeave={() => {
+          hoveredRef.current = false
+          setTitle(chipTitle(payload, t))
+        }}
+      >
+        <span className={css.metric}>
+          <span className={css.k}>{t('chip.cpu')}</span>
+          <span className={warn?.cpu ? `${css.v} ${css.vWarn}` : css.v}>{cpu == null ? dash : `${String(Math.round(cpu))}%`}</span>
+        </span>
+        <span className={css.sep} aria-hidden="true" />
+        <span className={css.metric}>
+          <span className={css.k}>{t('chip.mem')}</span>
+          <span className={warn?.mem ? `${css.v} ${css.vWarn}` : css.v}>{mem == null ? dash : `${String(Math.round(mem))}%`}</span>
+        </span>
+        <span className={css.sep} aria-hidden="true" />
+        <span className={css.metric}>
+          <span className={css.k}>{t('chip.disk')}</span>
+          <span className={warn?.disk ? `${css.v} ${css.vWarn}` : css.v}>{disk == null ? dash : `${String(clampBusy(disk))}%`}</span>
+        </span>
+        <span className={css.sep} aria-hidden="true" />
+        <span className={`${css.metric} ${css.metricNet}`}>
+          <span className={css.k}>{t('chip.net')}</span>
+          {/* Never warns: the net red state left the display with the failure
+              count (2026-10-28 ruling); only the probe round trip renders. */}
+          <span className={css.v}>{net === null ? dash : formatNetValue(net)}</span>
+        </span>
+        {/* Freshness suffix (freshness-pill-1201): names the lag only when the
+            face is already gray — the number is the proof, the gray is the
+            verdict. Absent while fresh, so a healthy chip renders byte-identical
+            to before. */}
+        {stale ? (
+          <>
+            <span className={css.sep} aria-hidden="true" />
+            <span className={css.staleAge}>{t('chip.staleAge').replace('{n}', String(staleSec))}</span>
+          </>
+        ) : null}
+        {clock ? (
+          <>
+            <span className={css.sep} aria-hidden="true" />
+            {/* Trailing wall clock (2026-10-29 ruling): the F11-fullscreen work
+                mode hides the OS taskbar, so the glance clock lives here. No key
+                label — `WED MM-DD HH:MM` reads unambiguously and the cell keeps its
+                width when the container query strips the unit labels at narrow
+                row widths. Open Sessions read the clock from the header
+                utilities instead; this cell is the fallback copy's. */}
+            <ClockCell />
+          </>
+        ) : null}
       </span>
-      <span className={css.sep} aria-hidden="true" />
-      <span className={css.metric}>
-        <span className={css.k}>{t('chip.mem')}</span>
-        <span className={warn?.mem ? `${css.v} ${css.vWarn}` : css.v}>{mem == null ? dash : `${String(Math.round(mem))}%`}</span>
-      </span>
-      <span className={css.sep} aria-hidden="true" />
-      <span className={css.metric}>
-        <span className={css.k}>{t('chip.disk')}</span>
-        <span className={warn?.disk ? `${css.v} ${css.vWarn}` : css.v}>{disk == null ? dash : `${String(clampBusy(disk))}%`}</span>
-      </span>
-      <span className={css.sep} aria-hidden="true" />
-      <span className={`${css.metric} ${css.metricNet}`}>
-        <span className={css.k}>{t('chip.net')}</span>
-        {/* Never warns: the net red state left the display with the failure
-            count (2026-10-28 ruling); only the probe round trip renders. */}
-        <span className={css.v}>{net === null ? dash : formatNetValue(net)}</span>
-      </span>
-      {/* Freshness suffix (freshness-pill-1201): names the lag only when the
-          face is already gray — the number is the proof, the gray is the
-          verdict. Absent while fresh, so a healthy chip renders byte-identical
-          to before. */}
-      {stale ? (
-        <>
-          <span className={css.sep} aria-hidden="true" />
-          <span className={css.staleAge}>{t('chip.staleAge').replace('{n}', String(staleSec))}</span>
-        </>
-      ) : null}
-      {clock ? (
-        <>
-          <span className={css.sep} aria-hidden="true" />
-          {/* Trailing wall clock (2026-10-29 ruling): the F11-fullscreen work
-              mode hides the OS taskbar, so the glance clock lives here. No key
-              label — `MM-DD HH:MM` reads unambiguously and the cell keeps its
-              width when the container query strips the unit labels at narrow
-              row widths. Open Sessions read the clock from the header
-              utilities instead; this cell is the fallback copy's. */}
-          <ClockCell />
-        </>
-      ) : null}
-    </span>
+    </Tooltip>
   )
 }
 
@@ -413,15 +483,22 @@ export function SysmonChip(props: SysmonChipProps) {
  */
 export function SysmonClock({ t }: SysmonChipProps) {
   const dayTime = useDayTime()
+  const hover = useHoverSeconds()
   return (
-    <span
-      className={css.clock}
-      data-dsh-plugin="sysmon"
-      data-dsh-part="clock"
-      aria-label={t('clock.aria')}
-    >
-      <span className={css.v}>{dayTime}</span>
-    </span>
+    // The utilities seat sits at the top-right of the viewport, so the bubble
+    // prefers `bottom` — `placeTooltip` flips it rather than covering the cell.
+    <Tooltip label={clockHoverLabel} side="bottom" delayMs={TOOLTIP_DELAY_MS} portal>
+      <span
+        className={css.clock}
+        data-dsh-plugin="sysmon"
+        data-dsh-part="clock"
+        aria-label={t('clock.aria')}
+        onMouseEnter={hover.onMouseEnter}
+        onMouseLeave={hover.onMouseLeave}
+      >
+        <span className={css.v}>{dayTime}</span>
+      </span>
+    </Tooltip>
   )
 }
 

@@ -187,6 +187,23 @@ interface PersistenceHandleFace {
   close(): Promise<void>
 }
 
+/**
+ * Structural port of the Host's `sessionWriteLane` service
+ * (session-write-serialize-1209 单写+串行写): dsh-web consumes harness
+ * services by string probe — no cross-repo import — and the spec's fixture
+ * lane mirrors this exact shape (live-first, cold opens through the provided
+ * persistence).
+ */
+interface WriteLaneFace {
+  withSessionWrite<T>(
+    sessionId: string,
+    ops: {
+      live(session: Session): T | Promise<T>
+      cold(open: (access?: 'read' | 'write') => Promise<PersistenceHandleFace>): Promise<T>
+    },
+  ): Promise<T>
+}
+
 /** One stored session's detached metadata (only `header` is read). */
 interface PersistenceFace {
   stat(id: string): Promise<{ readonly header: SessionHeader } | undefined>
@@ -233,14 +250,22 @@ function classRecord(sessionClass: SessionClass, seq: number): SessionEvent {
  * Cold path for one recorded Session: stat → checkpoint fast-path skip →
  * write-open append (only when the record is missing) → cold refold that
  * refreshes the checkpoint. Pure with respect to the plugin context, so it
- * stays at module scope.
- * @param persistence - the persistence service face to stat/open through.
+ * stays at module scope. The handle arrives from the caller's write lane
+ * (session-write-serialize-1209) — this unit never opens on its own.
+ * @param persistence - the persistence service face to stat through.
  * @param cache - the projection cache face serving the fast path and refold.
  * @param id - the stored Session id (canonical ledger spelling).
  * @param sessionClass - the class the ledger holds for this Session.
+ * @param open - the lane's handle opener (claim + busy handling live there).
  * @returns resolution after the handle is closed (per-session, fail-open).
  */
-async function backfillCold(persistence: PersistenceFace, cache: ProjectionCacheFace, id: string, sessionClass: SessionClass): Promise<void> {
+async function backfillCold(
+  persistence: PersistenceFace,
+  cache: ProjectionCacheFace,
+  id: string,
+  sessionClass: SessionClass,
+  open: (access?: 'read' | 'write') => Promise<PersistenceHandleFace>,
+): Promise<void> {
   const snapshot = await persistence.stat(id)
   // Never materialized / already gone (janitor): nothing to fold.
   if (snapshot === undefined) return
@@ -248,7 +273,7 @@ async function backfillCold(persistence: PersistenceFace, cache: ProjectionCache
   // Zero-I/O fast path: a checkpoint that already carries this class.
   const served = cache.cachedSnapshot(header, ['sessionClass'])
   if (served !== undefined && toClass(served.values.sessionClass) === sessionClass) return
-  const handle = await persistence.open(id, 'write')
+  const handle = await open('write')
   try {
     const { events } = await handle.read()
     let complete: readonly SessionEvent[] = events
@@ -350,6 +375,13 @@ export function createClassProjection(ctx: Context): ClassProjection {
       : undefined
   }
 
+  const writeLane = (): WriteLaneFace | undefined => {
+    const service = probe('sessionWriteLane')
+    return typeof service === 'object' && service !== null && typeof (service as WriteLaneFace).withSessionWrite === 'function'
+      ? service as WriteLaneFace
+      : undefined
+  }
+
   /** Retire one Session's pending re-check — its class now stands. */
   const dropRetry = (id: string, entry: RetryEntry): void => {
     if (entry.timer !== undefined) {
@@ -440,20 +472,31 @@ export function createClassProjection(ctx: Context): ClassProjection {
     const attempt = entry.attempts
     let failure: string | undefined
     try {
-      const session = store()?.get?.(id)
-      if (session !== undefined) {
-        applyLive(session, applied)
-      } else {
-        const persistence = probe('sessionPersistence') as PersistenceFace | undefined
-        const cache = probe('sessionProjectionCache') as ProjectionCacheFace | undefined
-        if (persistence === undefined || cache === undefined) {
-          // No write surface: this profile serves no cold writes — quiet stop,
-          // the same stance the boot pass takes for the same condition.
-          dropRetry(id, entry)
-          return
-        }
-        await backfillCold(persistence, cache, id, applied)
+      const lane = writeLane()
+      if (lane === undefined) {
+        // No lane = no write surface stance (session-write-serialize-1209):
+        // quiet stop, the same the boot pass takes for a missing surface.
+        dropRetry(id, entry)
+        return
       }
+      // 单写+串行写 (session-write-serialize-1209): the store probe moves
+      // INSIDE the lane — an attach window that lands mid-wait switches this
+      // op to the live path instead of tripping the raw write-claim error.
+      await lane.withSessionWrite(id, {
+        live: (session) => {
+          applyLive(session, applied)
+        },
+        cold: async (open) => {
+          const persistence = probe('sessionPersistence') as PersistenceFace | undefined
+          const cache = probe('sessionProjectionCache') as ProjectionCacheFace | undefined
+          if (persistence === undefined || cache === undefined) {
+            // No write surface: this profile serves no cold writes — quiet
+            // stop, the same stance the boot pass takes for the condition.
+            return
+          }
+          await backfillCold(persistence, cache, id, applied, open)
+        },
+      })
     } catch (error) {
       failure = errorDetail(error)
     }
@@ -522,7 +565,8 @@ export function createClassProjection(ctx: Context): ClassProjection {
     async backfill(classes): Promise<void> {
       const persistence = probe('sessionPersistence') as PersistenceFace | undefined
       const cache = probe('sessionProjectionCache') as ProjectionCacheFace | undefined
-      if (persistence === undefined || cache === undefined) return
+      const lane = writeLane()
+      if (persistence === undefined || cache === undefined || lane === undefined) return
       const face = store()
       try {
         for (const [id, value] of Object.entries(classes)) {
@@ -535,8 +579,16 @@ export function createClassProjection(ctx: Context): ClassProjection {
               continue
             }
             // One bad Session never stops the pass (fail-open, per-session).
+            // 单写+串行写 (session-write-serialize-1209): the cold write rides
+            // the lane — its own probe runs inside the serialized section, so
+            // a Session that goes live mid-wait is synced live instead.
             // oxlint-disable-next-line eslint/no-await-in-loop -- the sequential pass IS the design: one Session's read+refold at a time, like the controller's repair pump.
-            await backfillCold(persistence, cache, id, sessionClass)
+            await lane.withSessionWrite(canonicalSessionId(id), {
+              live: (liveSession) => {
+                applyToLive(liveSession, sessionClass, 'pass')
+              },
+              cold: (open) => backfillCold(persistence, cache, id, sessionClass, open),
+            })
           } catch (error) {
             // Missing directory, owned handle, unreadable log: never silent —
             // warn with the id + class + reason and arm the bounded re-check.

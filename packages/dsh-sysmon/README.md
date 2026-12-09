@@ -21,8 +21,9 @@ leaving the chat.
   the eye; a warned metric keeps the full semantic error color. Every value
   cell holds a digit floor, so a reading crossing a digit boundary never
   re-centers the row.
-- Seats the local wall clock (`MM-DD HH:MM`, 2026-10-29 ruling — fullscreen
-  work hides the OS taskbar clock) into
+- Seats the local wall clock (`WED MM-DD HH:MM`, 2026-10-29 ruling — fullscreen
+  work hides the OS taskbar clock; fixed English weekday prefix and
+  seconds-on-hover, 2026-12-09 ask `q34-clock`) into
   `conversation.session.header.utilities` at order -20: the right cluster's
   first cell, immediately left of the open-in-app control. It ticks on its
   own 1s timer, never on the host payload — a stalled host freezes the metric

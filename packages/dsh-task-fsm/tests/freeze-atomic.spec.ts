@@ -370,4 +370,90 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
       h.cleanup()
     }
   })
+
+  it('/wake + control human-thaw: ONE write lands frozen→null + 档位 + 审计（单写 session-write-serialize-1209）', async () => {
+    const h = serve()
+    try {
+      await seedDone(h.store)
+      h.side.state.set(SID, { control: 'human-freeze', frozen: { mode: 'frozen', reason: FREEZE_REASON } })
+
+      const response = await fetchMock('/api/task-fsm/wake', {
+        method: 'POST',
+        body: JSON.stringify({ taskRef: REF, trigger: 'quota-free', control: 'human-thaw', actor: 'row-menu' }),
+      }) as unknown as Response
+
+      // Then: 一记同落两个维度 —— 没有拆开的 setFrozen 腿（旧 bit-first 链的
+      // 半程失败缝就此关死: 档位与冻结态要么同落、要么同不落）。
+      expect(response.status).toBe(200)
+      expect(h.side.setFrozenCalls).toHaveLength(0)
+      expect(h.side.wakeCalls).toEqual([{ sessionId: SID, actor: 'row-menu' }])
+      expect(h.side.frozenOf(SID)).toBeNull()
+      expect(h.side.controlOf(SID)).toBe('human-thaw')
+      expect(h.side.auditOf(SID).at(-1)).toMatchObject({ who: 'row-menu', from: 'human-freeze', to: 'human-thaw' })
+      // 记录镜像零改 (格判退役 freeze-gate-retire-1209): state / history 逐字不动。
+      const after = h.store.load().tasks[REF]
+      expect(after?.state).toBe('done')
+      expect(after?.session?.mode).toBe('active')
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('/wake busy (写柄占用原样抛错) → 500 一句中文 + 路由响亮留痕（错误面 session-write-serialize-1209）', async () => {
+    const h = serve()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await seedDone(h.store)
+      h.side.state.set(SID, { control: 'human-freeze', frozen: { mode: 'frozen', reason: FREEZE_REASON } })
+      // 存储层原样抛错的形态（attach 期写柄占用窗 = 报障原话的裸英文 error 面）。
+      h.side.wake = () => Promise.reject(new Error(`session "${SID}" is already owned by an active write handle`))
+
+      const response = await fetchMock('/api/task-fsm/wake', {
+        method: 'POST',
+        body: JSON.stringify({ taskRef: REF, trigger: 'quota-free', control: 'human-thaw', actor: 'row-menu' }),
+      }) as unknown as Response
+
+      expect(response.status).toBe(500)
+      const payload = await response.json() as { ok: boolean; error?: string }
+      expect(payload.ok).toBe(false)
+      // UI 一句中文（wakeErrorText）, 不再是裸英文 storage 句。
+      expect(payload.error).toBe('会话正被其他写入方占用，请稍后重试')
+      // 日志恒留痕（原始英文句, 诊断零丢失）——旧路由 catch 是零日志。
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('already owned by an active write handle'))
+      // 抛错发生在写之前: 冻结态零残留（失败零残留, 宁不同落不半开）。
+      expect(h.side.frozenOf(SID)).not.toBeNull()
+      expect(h.side.controlOf(SID)).toBe('human-freeze')
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('/freeze busy (写柄占用原样抛错) → 500 一句中文 + 路由响亮留痕（错误面批3 session-write-serialize-1209）', async () => {
+    const h = serve()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await seedDone(h.store)
+      h.side.state.set(SID, { control: 'auto', frozen: null })
+      // 存储层原样抛错的形态（attach 期写柄占用窗）。
+      h.side.freeze = () => Promise.reject(new Error(`session "${SID}" is already owned by an active write handle`))
+
+      const response = await fetchMock('/api/task-fsm/freeze', {
+        method: 'POST',
+        body: JSON.stringify({ taskRef: REF, reason: FREEZE_REASON, actor: 'row-menu' }),
+      }) as unknown as Response
+
+      expect(response.status).toBe(500)
+      const payload = await response.json() as { ok: boolean; error?: string }
+      expect(payload.ok).toBe(false)
+      // UI 一句中文（writeErrorText）, 不再是裸英文 storage 句。
+      expect(payload.error).toBe('会话正被其他写入方占用，请稍后重试')
+      // 日志恒留痕（原始英文句, 诊断零丢失）——旧路由 catch 是零日志。
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('freeze FAILED taskRef='))
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('already owned by an active write handle'))
+      // 抛错发生在写之前: 冻结态零残留。
+      expect(h.side.frozenOf(SID)).toBeNull()
+    } finally {
+      h.cleanup()
+    }
+  })
 })
