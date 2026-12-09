@@ -76,6 +76,12 @@ export interface DispatchRequest {
   readonly permission?: string
   readonly taskRef?: string
   readonly sessionClass?: SessionClass
+  /**
+   * 记录复用显式标志（record-reuse-1209）：true = 当 FSM 记录停在 `done` 时
+   * 允许经 E22 开回 backlog 续派（常设锚二代新失败）。缺省/ false = 终态门
+   * 行为逐字不变（默认拒）。
+   */
+  readonly reuse?: boolean
 }
 
 /**
@@ -215,7 +221,7 @@ export function parseDispatchBody(body: unknown): DispatchBodyResult {
     return { ok: false, error: 'body must be a JSON object' }
   }
   const record = body as Record<string, unknown>
-  const { workspaceId, prompt, title, mode, permission, taskRef, sessionClass } = record
+  const { workspaceId, prompt, title, mode, permission, taskRef, sessionClass, reuse } = record
   if (typeof workspaceId !== 'string' || workspaceId.trim() === '') {
     return { ok: false, error: 'workspaceId must be a non-empty string' }
   }
@@ -244,6 +250,9 @@ export function parseDispatchBody(body: unknown): DispatchBodyResult {
   if (sessionClass !== undefined && !isWireSessionClass(sessionClass)) {
     return { ok: false, error: `sessionClass must be one of ${SESSION_CLASS_WIRE.slice(0, 3).join(' | ')}` }
   }
+  if (reuse !== undefined && typeof reuse !== 'boolean') {
+    return { ok: false, error: 'reuse must be a boolean when present (record-reuse-1209)' }
+  }
   return {
     ok: true,
     value: {
@@ -256,6 +265,7 @@ export function parseDispatchBody(body: unknown): DispatchBodyResult {
       // Legacy `bot` collapses to `bot-worker` so the ledger only ever holds
       // triclass values; `sessionClass ?? 'human'` below is the wire default.
       ...(sessionClass === undefined ? {} : { sessionClass: sessionClass === 'bot' ? 'bot-worker' : sessionClass }),
+      ...(reuse === undefined ? {} : { reuse }),
     },
   }
 }
@@ -330,7 +340,7 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
         writeJson(res, 400, { ok: false, error: parsed.error })
         return
       }
-      const { workspaceId, prompt, title, mode, permission, taskRef, sessionClass } = parsed.value
+      const { workspaceId, prompt, title, mode, permission, taskRef, sessionClass, reuse } = parsed.value
       const workspace = services.workspaces.get(workspaceId)
       if (workspace === undefined) {
         writeJson(res, 404, { ok: false, error: `workspace not found: ${workspaceId}` })
@@ -503,9 +513,31 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
                 return
               }
             } else if (brief.state !== 'backlog') {
-              console.warn(`[dispatch-fsm-e1] REFUSED status=409 taskRef=${taskRef} detail=记录态=${brief.state ?? '查无'} 非 backlog/active（终态/冻结拒派）`)
-              writeJson(res, 409, { ok: false, error: `E1_BLOCKED 记录态=${brief.state ?? '查无'} 非 backlog/active（终态/冻结拒派）`, taskRef })
-              return
+              // 记录复用（record-reuse-1209，ask 回执「立单，并原地施工」2026-12-09）：
+              // 显式 reuse=true ∧ state=done → 内部 loopback POST E22 开回队列续跑
+              // （needE1 照发 E1；G2 在 E1 侧再验一次 = 防双跑纵深）。默认行为零改：
+              // 未带标志 / 非 done / 开回被拒 → 逐字原 409 fail-closed，⛔ 不静默开终态。
+              let reused = false
+              if (brief.state === 'done' && reuse === true) {
+                const reopened = await fsmSeam.post(origin, 'transition', {
+                  taskRef,
+                  event: 'E22',
+                  payload: { reason: 'record-reuse-1209 常设锚复用续派' },
+                })
+                reused = reopened.status === 200
+                if (reused) {
+                  console.warn(`[dispatch-fsm-e1] REUSED taskRef=${taskRef} event=E22 done→backlog（record-reuse-1209）`)
+                } else {
+                  const detail = typeof reopened.json.detail === 'string' ? reopened.json.detail
+                    : typeof reopened.json.error === 'string' ? reopened.json.error : JSON.stringify(reopened.json)
+                  console.warn(`[dispatch-fsm-e1] reuse REFUSED taskRef=${taskRef} event=E22 status=${reopened.status} detail=${detail} — 回落原 409`)
+                }
+              }
+              if (!reused) {
+                console.warn(`[dispatch-fsm-e1] REFUSED status=409 taskRef=${taskRef} detail=记录态=${brief.state ?? '查无'} 非 backlog/active（终态/冻结拒派）`)
+                writeJson(res, 409, { ok: false, error: `E1_BLOCKED 记录态=${brief.state ?? '查无'} 非 backlog/active（终态/冻结拒派）`, taskRef })
+                return
+              }
             }
           } else if (created.status !== 200) {
             const status = created.status >= 400 ? created.status : 503

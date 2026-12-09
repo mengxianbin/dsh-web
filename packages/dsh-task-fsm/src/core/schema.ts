@@ -148,7 +148,7 @@ const StateSchema = z.union(STATES.map((s) => z.const(s)) as [ReturnType<typeof 
 const QueueSchema = z.union([z.const('none'), z.const('red'), z.const('yellow')])
 const ModeSchema = z.union([z.const('active'), z.const('frozen'), z.const('locked')])
 
-/** E1, E3–E21 plus the rebind / session-attach pseudo-events and retired E2 (history face only). */
+/** E1, E3–E22 plus the rebind / session-attach pseudo-events and retired E2 (history face only). */
 const HistoryEventSchema = z.union([
   ...EVENTS.map((e) => z.const(e)),
   ...REBIND_EVENTS.map((e) => z.const(e)),
@@ -231,7 +231,7 @@ export const FsmFileSchema: z<FsmFileShape> = z.object({
 /**
  * Semantic checks first (loud, specific messages), then the structural
  * schema: a record must live under its own taskRef key, its state must be
- * one of the six, and history events must be E1, E3–E21 (plus rebind marks
+ * one of the six, and history events must be E1, E3–E22 (plus rebind marks
  * and retired E2 — read-face tolerance, see `RETIRED_EVENTS`). The structural layer
  * is permissive about missing keys (schemastery object semantics), so this
  * layer carries the invariants the machine depends on.

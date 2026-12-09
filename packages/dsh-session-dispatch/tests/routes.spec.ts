@@ -1370,3 +1370,105 @@ describe('E1 超时幂等续投 (dispatch-timeout-halfstate-1207 修法 a)', () 
     expect(prompts).toHaveLength(0)
   })
 })
+
+/** 复用三分形服务面：done 记录 + 可注入 seam + create/prompt 计数器（模块级定义，不捕获 describe 作用域）。 */
+function reuseServices(seam: DispatchFsmSeam, creates: string[], prompts: string[]): DispatchServices {
+  return happyServices({
+    fsm: seam,
+    sessions: {
+      async create() { creates.push('create'); return { sessionId: 'session-new' } },
+      async rename() { return {} },
+      async prompt(request: { sessionId: string }) { prompts.push(request.sessionId); return { accepted: true } },
+      async cancel() { return { accepted: true } },
+    },
+  })
+}
+
+describe('常设锚终态记录复用三分形 (record-reuse-1209)', () => {
+  const REUSE_REF = 'content/tech/ai/dsh/tasks.md#record-reuse-fixture'
+  const PLAN = 'worktree 预案 = 开 .wt/record-reuse-fixture 后动手'
+  const doneBody = e1StateBody(REUSE_REF, { state: 'done', session: { id: 'session-dead' } })
+  const ORIGINAL_409 = 'E1_BLOCKED 记录态=done 非 backlog/active（终态/冻结拒派）'
+
+  /** done 记录 + create 恒 409（记录在场）的 seam double；E22 回应可注入。 */
+  function reuseSeam(opts: { e22?: { status: number; json: Record<string, unknown> } } = {}) {
+    const transitions: Array<{ event?: string }> = []
+    const seam: DispatchFsmSeam = {
+      async get() { return doneBody },
+      async post(_origin, path, body) {
+        if (path === 'create') return { status: 409, json: { ok: false, error: 'record exists' } }
+        if (path === 'transition') {
+          const b = body as { event?: string }
+          transitions.push(b)
+          if (b.event === 'E22') return opts.e22 ?? { status: 200, json: { ok: true } }
+        }
+        return { status: 200, json: { ok: true } }
+      },
+    }
+    return { seam, transitions }
+  }
+
+  const post = (services: DispatchServices, body: Record<string, unknown>): Promise<Captured> => {
+    const handler = makeDispatchRoutes(services)[0].handler!
+    return run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: `${PLAN}\n正文`, taskRef: REUSE_REF, ...body }))
+  }
+
+  it('① done + reuse=true → E22 开回队列后续派 200（E22 恰一次先于 E1，REUSED 留痕）', async () => {
+    const warns: string[] = []
+    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
+    const { seam, transitions } = reuseSeam()
+    const creates: string[] = []
+    const prompts: string[] = []
+    try {
+      const captured = await post(reuseServices(seam, creates, prompts), { reuse: true })
+      expect(captured.status).toBe(200)
+      expect(captured.body).toEqual({ ok: true, sessionId: 'session-new' })
+    } finally {
+      spy.mockRestore()
+    }
+    expect(transitions.map((t) => t.event)).toEqual(['E22', 'E1']) // 先开回、后派发
+    expect(creates).toHaveLength(1)
+    expect(prompts).toEqual(['session-new'])
+    expect(warns.some((w) => w.includes('REUSED') && w.includes('E22'))).toBe(true) // 复用可观测，不静默
+  })
+
+  it('② done 无 reuse → 逐字原 409（默认终态门零改），零 transition 零会话', async () => {
+    const { seam, transitions } = reuseSeam()
+    const creates: string[] = []
+    const prompts: string[] = []
+    const captured = await post(reuseServices(seam, creates, prompts), {})
+    expect(captured.status).toBe(409)
+    expect(String((captured.body as { error: string }).error)).toBe(ORIGINAL_409)
+    expect(transitions).toHaveLength(0)
+    expect(creates).toHaveLength(0)
+    expect(prompts).toHaveLength(0)
+  })
+
+  it('③ done + reuse 但 E22 被拒（G2 等）→ 回落逐字原 409，E1 不发、会话零建', async () => {
+    const warns: string[] = []
+    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
+    const { seam, transitions } = reuseSeam({ e22: { status: 409, json: { ok: false, kind: 'guard-refused', guard: 'G2', detail: 'FSM 记录有 active 会话（409 防双跑）' } } })
+    const creates: string[] = []
+    const prompts: string[] = []
+    try {
+      const captured = await post(reuseServices(seam, creates, prompts), { reuse: true })
+      expect(captured.status).toBe(409)
+      expect(String((captured.body as { error: string }).error)).toBe(ORIGINAL_409) // fail-closed 回落逐字
+    } finally {
+      spy.mockRestore()
+    }
+    expect(transitions.map((t) => t.event)).toEqual(['E22']) // 只试了开回，没发 E1
+    expect(creates).toHaveLength(0)
+    expect(prompts).toHaveLength(0)
+    expect(warns.some((w) => w.includes('reuse REFUSED') && w.includes('status=409') && w.includes('E22'))).toBe(true) // 落因响亮
+  })
+
+  it('parseDispatchBody：reuse 布尔透传；非布尔 400 拒（协议面）', () => {
+    expect(parseDispatchBody({ workspaceId: 'ws-1', prompt: 'x', reuse: true })).toEqual({
+      ok: true, value: { workspaceId: 'ws-1', prompt: 'x', reuse: true },
+    })
+    expect(parseDispatchBody({ workspaceId: 'ws-1', prompt: 'x', reuse: 'yes' })).toMatchObject({
+      ok: false, error: expect.stringContaining('reuse'),
+    })
+  })
+})

@@ -330,3 +330,40 @@ describe('stage evidence carrier (分期证据, legA-stage-overreach-1203)', () 
     expect(stripStage(withStage.record.history)).toEqual(stripStage(without.record.history))
   })
 })
+
+describe('E22 记录复用（常设锚终态复用, record-reuse-1209）', () => {
+  it('done → backlog：释放 session、清 pendingAck/cause，熔断计数不动（跨代继承 fail-safe）', () => {
+    const done = record('done', {
+      session: { id: 'session-old', mode: 'locked', reason: '' },
+      pendingAck: true,
+      cause: 'awaiting-ack',
+      attempts: { redisp: 2, autofix: 1 },
+    })
+    const result = applyTransition(done, 'E22', deps(), payload)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.record.state).toBe('backlog')
+    expect(result.record.session?.id).toBe('') // 释放旧 id（新会话由 E1 绑）
+    expect(result.record.pendingAck).toBe(false)
+    expect(result.record.cause).toBeUndefined()
+    expect(result.record.attempts).toEqual({ redisp: 2, autofix: 1 }) // 计数零改
+    expect(result.record.history.at(-1)?.event).toBe('E22')
+  })
+
+  it('G2 防双跑纵深：活会话在场 → guard-refused G2（复用不开双跑口）', () => {
+    const result = applyTransition(record('done'), 'E22', deps({ liveTaskSessions: () => 1 }), payload)
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.kind).toBe('guard-refused')
+    expect(result.guard).toBe('G2')
+  })
+
+  it('非 done 不开：active → not-applicable、cancelled → forbidden（结构拒，逐字格）', () => {
+    const active = applyTransition(record('active'), 'E22', deps(), payload)
+    expect(active.ok).toBe(false)
+    if (!active.ok) expect(active.kind).toBe('not-applicable')
+    const cancelled = applyTransition(record('cancelled'), 'E22', deps(), payload)
+    expect(cancelled.ok).toBe(false)
+    if (!cancelled.ok) expect(cancelled.kind).toBe('forbidden')
+  })
+})

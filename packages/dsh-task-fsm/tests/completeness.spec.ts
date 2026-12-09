@@ -1,7 +1,8 @@
 /**
- * Completeness spec (design §2.3): the 6 states x 20 events cartesian
- * product (E1, E3–E21; the former 开工核验过 event retired by
- * freeze-reclaim-phase2-1127 分期4) must be fully covered by explicit
+ * Completeness spec (design §2.3): the 6 states x EVENTS cartesian
+ * product (E1, E3–E22; the former 开工核验过 event retired by
+ * freeze-reclaim-phase2-1127 分期4, E22 记录复用 added by
+ * record-reuse-1209 — 事件集 = EVENTS 单源, 本 spec 动态遍历) must be fully covered by explicit
  * transfer/forbid/na entries — a missing cell fails HERE (测试期炸), never
  * at runtime. Also pins the guard vocabulary: every G1–G6 id is referenced
  * by the table.

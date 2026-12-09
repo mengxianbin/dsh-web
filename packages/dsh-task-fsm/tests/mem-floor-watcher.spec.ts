@@ -405,7 +405,8 @@ describe('反例机检（spawn 子进程读内存 / 新增 E 事件 → 打回�
   })
 
   it('E event set matches the design doc §事件集 exactly (diff = 0)', () => {
-    // pure-worker-design-1123 §事件集，核验过事件已退役（freeze-reclaim-phase2-1127 分期4，裁定 #19）→ 20 事件
+    // pure-worker-design-1123 §事件集，核验过事件已退役（freeze-reclaim-phase2-1127 分期4，裁定 #19）→ 20 事件；
+    // +E22 记录复用（常设锚, record-reuse-1209 立单回执 2026-12-09）→ 21 事件，设计文档同步补录
     const DESIGN_EVENT_SET: readonly (readonly [string, string])[] = [
       ['E1', '派发'], ['E3', '开工核验拦'], ['E4', '步进'],
       ['E5', '缺前置发现'], ['E6', '前置终态到达'], ['E7', '配额空到达'], ['E8', '验收过'],
@@ -413,6 +414,7 @@ describe('反例机检（spawn 子进程读内存 / 新增 E 事件 → 打回�
       ['E13', '断链（心跳死）'], ['E14', '机械重派'], ['E15', '人中止'], ['E16', 'scope 取消'],
       ['E17', '收口 save'], ['E18', '终态通知人'], ['E19', '人查收回执'],
       ['E20', '等待开始（不驻留）'], ['E21', '黄灯人裁完'],
+      ['E22', '记录复用（常设锚）'],
     ]
     expect(EVENTS).toEqual(DESIGN_EVENT_SET.map(([id]) => id))
     expect(EVENT_LABELS).toEqual(Object.fromEntries(DESIGN_EVENT_SET))

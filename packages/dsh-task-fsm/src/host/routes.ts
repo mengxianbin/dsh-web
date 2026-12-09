@@ -8,7 +8,7 @@
  *   GET  /api/task-fsm/archive-plan?taskRef= — §5 archive layering verdict
  *   POST /api/task-fsm/scope            — human-opened scope declaration (§8.2)
  *   POST /api/task-fsm/create           — pre-establish a task record (E1 预立)
- *   POST /api/task-fsm/transition       — apply the E set (E1, E3–E21) through the guard table（E7/E4/E6 退役 → 409 kind=retired — 人冻腿在 /freeze、置活腿在 /wake, 分期 3）
+ *   POST /api/task-fsm/transition       — apply the E set (E1, E3–E22) through the guard table（E7/E4/E6 退役 → 409 kind=retired — 人冻腿在 /freeze、置活腿在 /wake, 分期 3）
  *   POST /api/task-fsm/wake             — the two wake triggers (§3.3; 会话侧置活腿, 零 E4/E6 发射, 分期 3)
  *   POST /api/task-fsm/freeze           — 人冻腿 (freeze-exit-fsm-1203 分期 3): 会话侧冻结单源写 + 记录零 history 镜像（老 E7 整腿迁此, body {taskRef, reason?}）
  *   POST /api/task-fsm/ack              — E19 human receipt

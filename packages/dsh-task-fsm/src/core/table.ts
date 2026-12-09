@@ -23,7 +23,10 @@ export const STATES: readonly State[] = [
 ]
 
 /**
- * Event set (E) — design §2.3, E1, E3–E21 (20 events). The former 开工核验过
+ * Event set (E) — design §2.3, E1, E3–E21 (20 events) + E22 (21st; added by
+ * record-reuse-1209 under ask 回执 id=`record-reuse`「立单，并原地施工」
+ * 2026-12-09 = design §2.3 deviation, board row is the design source).
+ * The former 开工核验过
  * event was deleted by freeze-reclaim-phase2-1127 分期4 (裁定 #19: 核验前置
  * 到派发 → 失去存在前提, 设计 §6.5); legacy history entries of it are
  * tolerated on the read face only (schema `RETIRED_EVENTS`) and the event
@@ -32,11 +35,13 @@ export const STATES: readonly State[] = [
 export type EventId =
   | 'E1' | 'E3' | 'E4' | 'E5' | 'E6' | 'E7' | 'E8' | 'E9' | 'E10' | 'E11'
   | 'E12' | 'E13' | 'E14' | 'E15' | 'E16' | 'E17' | 'E18' | 'E19' | 'E20' | 'E21'
+  | 'E22'
 
 /** Every event in numeric order (completeness iteration order). */
 export const EVENTS: readonly EventId[] = [
   'E1', 'E3', 'E4', 'E5', 'E6', 'E7', 'E8', 'E9', 'E10', 'E11',
   'E12', 'E13', 'E14', 'E15', 'E16', 'E17', 'E18', 'E19', 'E20', 'E21',
+  'E22',
 ]
 
 /** Human labels for the events (docs + hover copy anchors). */
@@ -46,6 +51,7 @@ export const EVENT_LABELS: Readonly<Record<EventId, string>> = {
   E10: '修 N 轮熔断', E11: '判据争议', E12: '不可逆损害', E13: '断链（心跳死）',
   E14: '机械重派', E15: '人中止', E16: 'scope 取消', E17: '收口 save',
   E18: '终态通知人', E19: '人查收回执', E20: '等待开始（不驻留）', E21: '黄灯人裁完',
+  E22: '记录复用（常设锚）',
 }
 
 /** Guard ids from §2.4 (G1–G6) plus two cell-local precondition tokens. */
@@ -146,6 +152,7 @@ export const MATRIX: Readonly<Record<State, StateCells>> = {
       E19: { kind: 'na', why: '查收回执只对已通知终态' },
       E20: { kind: 'na', why: '等待开始由 E5/E7 落地' },
       E21: { kind: 'na', why: '黄灯人裁只对 [/] ⛔' },
+      E22: { kind: 'na', why: '复用只对终态 done（record-reuse-1209）' },
     },
   },
   active: {
@@ -222,6 +229,7 @@ export const MATRIX: Readonly<Record<State, StateCells>> = {
       E17: { kind: 'na', why: '收口 save 只对终态；进行中落盘不走 E17' },
       E20: { kind: 'na', why: '等待开始由 E5/E7 落地' },
       E21: { kind: 'na', why: '黄灯人裁只对 [/] ⛔' },
+      E22: { kind: 'na', why: '复用只对终态 done（record-reuse-1209）' },
     },
   },
   deferred: {
@@ -274,6 +282,7 @@ export const MATRIX: Readonly<Record<State, StateCells>> = {
       E18: { kind: 'na', why: '终态通知只对根终态 [x]' },
       E19: { kind: 'na', why: '查收回执只对已通知终态' },
       E21: { kind: 'na', why: '黄灯人裁只对 [/] ⛔' },
+      E22: { kind: 'na', why: '复用只对终态 done（record-reuse-1209）' },
     },
   },
   blocked: {
@@ -330,6 +339,7 @@ export const MATRIX: Readonly<Record<State, StateCells>> = {
       E18: { kind: 'na', why: '终态通知只对根终态 [x]' },
       E19: { kind: 'na', why: '查收回执只对已通知终态' },
       E20: { kind: 'na', why: '等待开始归 deferred' },
+      E22: { kind: 'na', why: '阻塞中走 E14 重派；复用只对 done（record-reuse-1209）' },
     },
   },
   done: {
@@ -347,6 +357,11 @@ export const MATRIX: Readonly<Record<State, StateCells>> = {
         kind: 'transfer', to: 'done', guards: ['G6', 'ack-pending'],
         note: '人回执 → 清子注、入队清（§2.3 设计行）；随后走 §5 归档分层',
         effects: { pendingAck: false, clearCause: true },
+      },
+      E22: {
+        kind: 'transfer', to: 'backlog', guards: ['G2'],
+        note: '常设锚终态记录复用（record-reuse-1209，ask 回执「立单，并原地施工」2026-12-09）：done 开回队列续派；G2 = 无活会话才可复用（防双跑纵深）；熔断计数不动 = 跨代继承 fail-safe；不走 G6（E22 是离开终态不是写终态，授权面 = dispatch reuse 显式标志 + loopback fence）',
+        effects: { releaseSession: true, pendingAck: false, clearCause: true },
       },
     },
     forbid: {
@@ -376,6 +391,7 @@ export const MATRIX: Readonly<Record<State, StateCells>> = {
       E1: { kind: 'forbid', why: '终态已定；taskRef 409 防双跑（G2）' },
       E15: { kind: 'forbid', why: '已取消' },
       E16: { kind: 'forbid', why: '已取消' },
+      E22: { kind: 'forbid', why: '人撤销的行不自动复活；复用只开 done（record-reuse-1209）' },
     },
     na: {
       E3: { kind: 'na', why: '非施工态' },

@@ -2,7 +2,7 @@
  * E2 retirement fixture (freeze-reclaim-phase2-1127 分期4, 裁定 #19): the
  * transition-table deletion AND the ledger migration must be green together.
  *
- * ① Event set: 20 events (E1, E3–E21); no cell, no label, no pin carries the
+ * ① Event set: 21 events (E1, E3–E22); no cell, no label, no pin carries the
  *    former 开工核验过 event — `cellFor` answers undefined for it.
  * ② Migration (the load-bearing half): real ledgers still carry its history
  *    entries (8 in the live file at dispatch time) and `parseFsmFile`
@@ -77,12 +77,13 @@ function legacyFile(): FsmFile {
 }
 
 describe('E2 退役 · 事件面（表 / 标签 / 单元格全数摘除）', () => {
-  it('the event set is exactly 20 events (E1, E3–E21) with no label entry', () => {
-    expect(EVENTS).toHaveLength(20)
+  it('the event set is exactly 21 events (E1, E3–E22) with no label entry', () => {
+    expect(EVENTS).toHaveLength(21)
     expect(EVENTS).not.toContain('E2' as EventId)
     expect(EVENTS[0]).toBe('E1')
     expect(EVENTS[1]).toBe('E3') // numeric order with the hole closed
-    expect(Object.keys(EVENT_LABELS)).toHaveLength(20)
+    expect(EVENTS.at(-1)).toBe('E22') // 记录复用（常设锚, record-reuse-1209）
+    expect(Object.keys(EVENT_LABELS)).toHaveLength(21)
     expect('E2' in EVENT_LABELS).toBe(false)
   })
 

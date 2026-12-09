@@ -85,7 +85,7 @@ describe('parseFsmFile', () => {
   it('closed set holds after the whitelist grew: near-miss event names still reject the whole ledger', () => {
     // 红态回归（防扩集合变松）：白名单 +session-attach 不影响 fail-closed——
     // 任何白名单外名字（含形近变体）仍整账拒。
-    for (const invented of ['session-attach-2', 'session_attach', 'attach', 'E22']) {
+    for (const invented of ['session-attach-2', 'session_attach', 'attach', 'E23']) {
       const bad = sample()
       bad.tasks['content/tech/ai/dsh/tasks.md#demo'].history.push(
         // @ts-expect-error deliberately invalid event id
