@@ -19,7 +19,7 @@ import { AddressInfo } from 'node:net'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService } from '../src/host/janitor.ts'
-import { createFakeHost, fakeContext, fixtureSources, type FakeHost } from './fixtures.ts'
+import { createFakeHost, fakeContext, fixtureSources, greenHandoffReader, type FakeHost } from './fixtures.ts'
 
 function startServer(routes: WebRoute[]): Promise<{ server: Server; url: string }> {
   return new Promise((resolve) => {
@@ -92,7 +92,7 @@ function gateSources(): ReturnType<typeof fixtureSources> {
 }
 
 function gateService(host: FakeHost): ArchiveService {
-  return new ArchiveService(fakeContext(host) as never, { dshHome: host.home, verdictSources: gateSources() })
+  return new ArchiveService(fakeContext(host) as never, { dshHome: host.home, verdictSources: gateSources(), handoffReader: greenHandoffReader })
 }
 
 describe('POST /seal-check (contract C1) — four-tuple rows', () => {
@@ -332,7 +332,7 @@ function cGateService(host: FakeHost, activity: readonly { kind: string }[] | Er
   ctx.waterfall = waterfall
   ctx.parallel = parallel
   ctx.logger = { warn: () => {} }
-  return { service: new ArchiveService(ctx as never, { dshHome: host.home, verdictSources: gateSources() }), waterfall, parallel }
+  return { service: new ArchiveService(ctx as never, { dshHome: host.home, verdictSources: gateSources(), handoffReader: greenHandoffReader }), waterfall, parallel }
 }
 
 describe("C′ 归档即停轮 at the archive gate (加固A/B, 2026-11-19 裁定)", () => {

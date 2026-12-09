@@ -26,7 +26,7 @@ import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService } from '../src/host/janitor.ts'
 import { defaultManagedMode, deserializeManaged, managedPath, readFreezeControls, readManaged, resolveManaged, writeManaged } from '../src/host/managed-store.ts'
 import { deserializeLedger } from '../src/host/ledger.ts'
-import { createFakeHost, fakeContext, fixtureSources } from './fixtures.ts'
+import { createFakeHost, fakeContext, fixtureSources, greenHandoffReader } from './fixtures.ts'
 
 function startServer(routes: WebRoute[]): Promise<{ server: Server; url: string }> {
   return new Promise((resolve) => {
@@ -64,6 +64,7 @@ function greenService(host: ReturnType<typeof createFakeHost>): ArchiveService {
   return new ArchiveService(fakeContext(host) as never, {
     dshHome: host.home,
     verdictSources: fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } } }),
+    handoffReader: greenHandoffReader,
   })
 }
 
@@ -204,6 +205,7 @@ describe('B-⑧ managedOnly archive gate', () => {
     const service = new ArchiveService(fakeContext(host) as never, {
       dshHome: host.home,
       verdictSources: fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } }, fsm: { [REF]: { state: 'active', history: [] } } }),
+      handoffReader: greenHandoffReader,
     })
     const { server, url } = await startServer(makeArchiveRoutes(service))
     servers.push(server)

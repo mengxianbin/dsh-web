@@ -666,14 +666,31 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
           // （archive-reliable-managed-1128 B-⑧⑨：归档面 = 记录终态的会话自己，
           // 带 managedOnly 由托管档逐 id 放行——`[/]` 非终态永不触发，根/子一视同仁，
           // 父归子与 E19 二阶验收两条旧腿退役；写盘后 fire-and-forget，失败留痕不回滚）。
+          // ② 的时点由 archive-abort-save-1202 ③ 改判：落 done 只**登记**，POST 押后
+          // 到 E17（收口 save）那一笔 —— 见下方 ARCHIVE-HELD / E17 分支。
           if (next.state === 'done' && record.state !== 'done' && services.leg !== undefined) {
             const isRoot = next.root === true || next.parent === undefined
             if (isRoot && next.pendingAck !== true) {
               const notice = applyTransition(next, 'E18', depsFor(services, file, next, {}), {})
               if (notice.ok) next = notice.record
             }
+            // ③ E8 落库与自动归档解耦 (archive-abort-save-1202): 通知面 E18 照发，
+            // 归档 POST 押后到 save 背书（E17）那一笔 —— 落 done 就 POST = 四起实证
+            // 的病灶（E8→E18→ArchiveLeg <10s 打断 push/merge，代码困死 worktree）。
+            // history 已含 E17（先 save 后落 done 的路径）才当场放行；否则留给下面
+            // 的 E17 分支，E17 缺席由归档侧轮 end 网底补归（janitor `releaseDeferred`
+            // 的 managed 腿，同样过串行闸判据）。留痕 = ARCHIVE-HELD warn，⛔ 不静默。
             const own = next.session?.id
-            ownArchiveIds = typeof own === 'string' && own !== '' ? [own] : []
+            if (typeof own === 'string' && own !== '') {
+              if (next.history.some((entry) => entry.event === 'E17')) ownArchiveIds = [own]
+              else console.warn(`[task-fsm] ARCHIVE-HELD taskRef=${taskRef} session=${own} reason=no-E17-yet（save 未背书，归档押后到 E17；轮 end 网底兜底）`)
+            }
+          } else if (event === 'E17' && next.state === 'done' && services.leg !== undefined) {
+            // ③ 放行腿: E17（收口 save）落在已 done 的记录上 → 这一笔才交归档腿。
+            // E17 只对终态有效（table §终态 transfer），故本分支与上面的落 done 分支
+            // 互斥；重复 E17 幂等（归档侧 `already-archived` 跳过）。
+            const own = next.session?.id
+            if (typeof own === 'string' && own !== '') ownArchiveIds = [own]
           }
           file.tasks[taskRef] = next
           return { status: 200 as const, record: next }

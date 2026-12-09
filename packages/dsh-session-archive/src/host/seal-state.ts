@@ -128,6 +128,14 @@ export interface SealStateOptions {
    * synchronous fake to drive the scheduling deterministically.
    */
   readonly compute?: (id: string, dir: string | undefined) => SealCheckResult | Promise<SealCheckResult>
+  /**
+   * 串行归档放行缝（archive-abort-save-1202 ①）：每次 `turn/end` 带回一次会话 id。
+   * 挂在本模块**既有**的 `session/event` 订阅上 = 零新增订阅、零新增定时器/轮询
+   * （可用性四问①②）；deferred 归档在这一刻放行 —— 轮已结束 = save 与收尾都完成，
+   * 归档严格排在面A（死前落盘）之后（handoff-design-1202 §4 时序不变式①）。
+   * 回调异常自吞：放行失败不得打断 seal 投影的排队（janitor 侧自带留痕）。
+   */
+  readonly onTurnEnd?: (sessionId: string) => void
 }
 
 /** The lifecycle handle the archive service owns. */
@@ -391,6 +399,12 @@ export function createSealStateSync(ctx: Context, options: SealStateOptions): Se
 
   const onSessionEvent = (session: Session, event: SessionEvent): void => {
     if (event.type !== 'turn/end') return
+    // 串行归档放行（archive-abort-save-1202 ①）：deferred 归档在此刻放行。
+    try {
+      options.onTurnEnd?.(String(session.id))
+    } catch {
+      // 放行回调异常自吞：不得打断 seal 投影排队（janitor 侧自带留痕）。
+    }
     pending.add(session)
     pump()
   }

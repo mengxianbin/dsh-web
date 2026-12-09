@@ -161,10 +161,24 @@ export interface ArchiveGate {
    * (foldFourTuple 语义零改).
    */
   readonly handoffEnforce?: boolean
+  /**
+   * 串行放行专用（archive-abort-save-1202 ①）：`true` = 本次归档**永不** order
+   * `stopActivity`。deferred 归档在轮 end 重放时带上它 —— 放行那一刻可能已有新轮
+   * 起跑，串行语义要求「归档绝不打断轮」；语义零改（四元组 / stopTurn 判据本体不动，
+   * 只在派生处与本位与运算）。缺省 = 原行为。
+   */
+  readonly noStopTurn?: boolean
 }
 
 /** The actionable receipt for a handoff-red refusal (执行面, archive-handoff-gate-1206); UNKNOWN carries no remedy (查不清不是动作能修的), same doctrine as the four-tuple receipt. */
 const HANDOFF_REMEDY = '交接会话级读数红（S1–S4 五清/ctx/交接块/转录任一 fail）：按弹窗 criteria 逐维补齐交接后重试；确需强归走 force+reason。'
+
+/**
+ * 串行放行的 actor（archive-abort-save-1202 ①）：`serial-release` 是渠道名
+ * （identity.ts:60 渠道名分支 → `human` 级授权），与 archive-leg 的 `fsm-host` 同款。
+ * 只在 deferred 重放的原 actor 缺席、或 FSM 终态网底补归时使用。
+ */
+const SERIAL_ACTOR = 'serial-release'
 
 /**
  * The `seal-required` receipt for a refusal the handoff verdict decided
@@ -395,6 +409,13 @@ export class ArchiveService {
   /** The turn-end seal sync, alive exactly while this service is mounted. */
   private sealState: SealStateSync | undefined
   /**
+   * 串行闸的待归账（archive-abort-save-1202 ①）：本批被推迟的会话 → 原请求的
+   * `source`/`actor`，轮 end 时按**原样**重放（source 决定 managed/identity 闸走哪条，
+   * 不能改写）。进程内存态：重启丢失 = 该会话回到「等下一次归档触发/人工 force」，
+   * 方向 = 宁晚归不误杀；每次登记与放行都 `console.warn` 留痕（不静默）。
+   */
+  private readonly deferredArchive = new Map<string, { readonly source: 'manual' | 'auto' | 'managed'; readonly actor?: string; readonly at: number }>()
+  /**
    * Disposer for the harness `workspace/session-archived` /
    * `workspace/session-unarchiving` subscriptions (分期② 止血,
    * archive-inventory-refresh-1129). Armed by {@link start}, released by
@@ -507,6 +528,11 @@ export class ArchiveService {
       // C1 pull leg and the archive gate do — one source, both legs, so the
       // lamp can never disagree with the gate (seal-lamp-consistency-1114).
       compute: this.sealCompute ?? ((id) => this.sessionVerdict(id)),
+      // 串行归档放行（archive-abort-save-1202 ①）：deferred 归档在轮 end 重放 ——
+      // 挂 seal-state 既有 `session/event` 订阅 = 零新增订阅、零新增定时器。
+      onTurnEnd: (sessionId) => {
+        void this.releaseDeferred(sessionId)
+      },
     })
     this.sealState.start()
     // External-change visibility (分期② 止血, archive-inventory-refresh-1129):
@@ -1347,6 +1373,61 @@ export class ArchiveService {
   }
 
   /**
+   * 串行闸判据（archive-abort-save-1202 ①）：这一刻该不该**推迟**这次归档。
+   * 两条任一命中即延后（延后 = 不 abort + 登记待归 + 留痕，⛔ 不是拒绝）：
+   *  ① **活轮在跑** —— 归档 abort 掉正在 save 收尾的轮 = 四起实证的病灶本体
+   *     （`E8→E18→ArchiveLeg` <10s 打断 push/merge，代码困死 worktree）。全 source
+   *     通吃、零 spawn：时序问题只看活轮，与判据无关。
+   *  ② **交接两层判据非 GREEN** —— 判据单源 = 交接双层结构（用户 2026-12-09 裁定
+   *     「可归档判据 = 最新的交接双层结构」），读取走 `readHandoffFor` 既有 seam
+   *     （⛔ 不新造 spawn 点、⛔ 不改四元组判据、⛔ 不翻 `handoffEnforce` 全局闸
+   *     —— 那个默认位是 T2 归用户的翻闸位，本单只借它的读取缝）。
+   *     **全 source 通吃（裁定点 = 用户 2026-12-09 选丙）**：判据不分触发源，
+   *     人工点按 / 自动 / 托管一视同仁；`force` 仍旁路（人已给真理由 = 老会话、
+   *     无交接块的归档通道）。读取**只在四元组绿档之后**（非绿档照旧出
+   *     `seal-required` 旧回执，且不付 spawn = 可用性②「红档不重复付费」）。
+   * fail-closed：判据读不到 → `UNKNOWN` → 同样延后（宁晚归不误杀）。
+   * @param id - canonical session id.
+   * @param running - 该会话此刻是否有活轮（feed 读数）。
+   * @param memo - 四元组 per-request 去重（与 seal gate 同一 memo，不重复现算）。
+   * @returns 延后因（`undefined` = 放行继续走 seal gate）。
+   */
+  private async serialDeferReason(
+    id: string,
+    running: boolean,
+    memo: VerdictMemo | undefined,
+  ): Promise<string | undefined> {
+    if (running) return 'turn-running（活轮在跑：归档排到轮 end，不 abort）'
+    const seal = await this.sessionVerdict(id, memo)
+    if (!isGreenSeal(seal.verdict)) return undefined
+    const handoff = await this.handoffReading(seal, 'block', memo)
+    const verdict = sessionVerdictOf(handoff)
+    if (verdict !== 'GREEN') return `handoff-${verdict}（交接两层判据非 GREEN：排到轮 end 重算）`
+    return undefined
+  }
+
+  /**
+   * One id's handoff reading, paid ONCE per request: the serial gate and the
+   * enforce leg (archive-handoff-gate-1206) fold the SAME answer out of the
+   * per-request `VerdictMemo`, so a green row under `handoffEnforce: ON`
+   * spawns the reader once, not twice (可用性②: spawn 只在即将放行的判定点、
+   * 一次请求一付费；⛔ 不新造 spawn 点 —— 读取仍走 `readHandoffFor` 原缝)。
+   * @param seal - the four-tuple row the reading is anchored to.
+   * @param mode - the report/block switch the row is asked under.
+   * @param memo - the caller's per-request memo (`undefined` = compute once, no cache).
+   * @returns the merged handoff reading.
+   */
+  private async handoffReading(seal: ArchiveVerdict, mode: HandoffMode, memo: VerdictMemo | undefined): Promise<HandoffReading> {
+    if (memo === undefined) return this.readHandoffFor(seal, mode)
+    const key = `handoff:${mode}:${seal.id}`
+    const cached = memo.get(key)
+    if (cached !== undefined) return cached as Promise<HandoffReading>
+    const pending = this.readHandoffFor(seal, mode)
+    memo.set(key, pending)
+    return pending
+  }
+
+  /**
    * The archive seal gate for ONE id — THE single fold behind every gated
    * caller (contract C2: the manual `POST /archive` leg, the managed legs,
    * and — since session-row-build-1202 §九③ 补门接口化 — the janitor sweep's
@@ -1394,12 +1475,14 @@ export class ArchiveService {
       // untouched. The four-tuple verdict stays the read-only source below
       // for stopTurn, the ledger marker and the行灯 — foldFourTuple 语义零改.
       if ((gate.handoffEnforce ?? HANDOFF_ENFORCE_DEFAULT) === true) {
-        const handoff = await this.readHandoffFor(seal, 'block')
+        const handoff = await this.handoffReading(seal, 'block', memo)
         const sessionVerdict = sessionVerdictOf(handoff)
         if (sessionVerdict !== 'GREEN') return { refused: true, seal: handoffRefOf(sessionVerdict) }
       }
       // Green tier: archives exactly as before — no seal field.
-      return { refused: false, forced: false, stopTurn: seal.verdict === 'DONE' || seal.verdict === 'N_A' }
+      // 串行放行（archive-abort-save-1202 ①）：`noStopTurn` 只与本位 AND，判据本体零改。
+      const stopTurn = gate.noStopTurn !== true && (seal.verdict === 'DONE' || seal.verdict === 'N_A')
+      return { refused: false, forced: false, stopTurn }
     }
     if (isStaleSeal(seal)) {
       // Stale tier (裁定①): unreachable for four-tuple verdicts; the branch
@@ -1410,6 +1493,40 @@ export class ArchiveService {
     // receipt names the failing dimension (§8.4 缺因归因), and an unreadable
     // source is never fixed by an action (no remedy).
     return { refused: true, seal: fourTupleRefOf(seal) }
+  }
+
+  /**
+   * 串行放行（archive-abort-save-1202 ①）：轮 end 时把 deferred 归档按**原样**重放。
+   * 这就是「完全串行」的落点 —— 轮已结束 = save 与收尾都完成（面A 死前落盘完成，
+   * handoff-design-1202 §4 时序不变式①），归档此刻才可能执行；重放带 `noStopTurn`，
+   * 即便此刻已有新起的轮也**绝不** order stop。
+   * 网底（③「源头不发」的补归口）：无待归登记、但该会话 FSM 记录已终态 → 按
+   * `managed` 补一次（E17 缺席被 hold 住没 POST 的那条路走这里）；非托管会话由
+   * managed 闸 `not-managed` 静默跳过（不进 noteworthy、不刷屏）。
+   * 全程自带 try：放行失败只留痕，绝不打断轮尾 seal 投影。
+   * @param id - 会话 id（`session/event` 原样带回的拼写，内部归一 canonical）。
+   */
+  private async releaseDeferred(id: string): Promise<void> {
+    if (this.disposed) return
+    const canonical = canonicalSessionId(id)
+    try {
+      const rec = this.deferredArchive.get(canonical) ?? this.deferredArchive.get(id)
+      if (rec !== undefined) {
+        this.deferredArchive.delete(canonical)
+        this.deferredArchive.delete(id)
+        const response = await this.archive([canonical], rec.source, undefined, rec.actor ?? SERIAL_ACTOR, { noStopTurn: true })
+        console.warn(`[dsh-session-archive] SERIAL-RELEASE id=${canonical} source=${rec.source} → ${JSON.stringify(response.results)}`)
+        return
+      }
+      if (this.ledger.entries[canonical] !== undefined || this.ledger.entries[id] !== undefined) return
+      const scan = await readFsmDoneRows(fsmStatePath(this.dshHome))
+      if (!scan.rows.some((row) => row.sessionId === canonical)) return
+      const response = await this.archive([canonical], 'managed', undefined, SERIAL_ACTOR, { noStopTurn: true })
+      const noteworthy = response.results.filter((row) => row.reason !== 'not-managed')
+      if (noteworthy.length > 0) console.warn(`[dsh-session-archive] SERIAL-NET id=${canonical} → ${JSON.stringify(noteworthy)}`)
+    } catch (error) {
+      console.warn(`[dsh-session-archive] SERIAL-RELEASE-FAILED id=${canonical} ${error instanceof Error ? error.message.slice(0, 200) : String(error)}`)
+    }
   }
 
   /**
@@ -1602,6 +1719,20 @@ export class ArchiveService {
           const reading = resolveManaged(managedDoc, id, identity.get(id), freezeControls)
           if (reading.mode !== 'managed') {
             results.push({ id, status: 'skipped', reason: 'not-managed', detail: `effective mode ${reading.mode} (${reading.source})` })
+            continue
+          }
+        }
+        // 串行闸（archive-abort-save-1202 ①）：与 seal gate 同位、逐 id、
+        // manual/managed/auto 全 source 通吃 —— 裁定点 B：闸挂端点本身、不分触发源
+        // （实证 3/4 = 用户手点 `entry:archive`、实证 1 = managed 自动腿，只挂 E18
+        // 自动腿防不住手点）。force 旁路（人已给真理由，且 force 本就恒不 stopTurn
+        // = 不产生 abort）。延后 ≠ 拒绝：登记待归 + 留痕，轮 end 由 `onTurnEnd` 放行。
+        if (gate?.force === undefined) {
+          const deferReason = await this.serialDeferReason(id, state.running === true, gateMemo)
+          if (deferReason !== undefined) {
+            this.deferredArchive.set(id, { source, ...(actor !== undefined ? { actor } : {}), at: Date.now() })
+            results.push({ id, status: 'skipped', reason: 'deferred', detail: deferReason })
+            console.warn(`[dsh-session-archive] SERIAL-DEFER id=${id} source=${source} ${deferReason}（登记待归，轮 end 放行）`)
             continue
           }
         }
@@ -2093,11 +2224,28 @@ export class ArchiveService {
     // runs the SAME ArchiveGate fold the manual/managed legs pass — one
     // `sealGateVerdict`, red/UNKNOWN refuses THIS id only (批内不连坐).
     const gateMemo: VerdictMemo | undefined = gate === undefined ? undefined : new Map()
+    // 串行闸（archive-abort-save-1202 ①）: the sweep's automatic leg folds the
+    // SAME gate as `archive()` — the candidate snapshot is built OUTSIDE the
+    // lock, so a turn that started after the pass must not be aborted here
+    // either (四起实证的病灶腿之一 = 自动归档打断 save 收尾). The live feed
+    // answer is read once per cycle, only when the gate can actually defer.
+    const serialStates = gate !== undefined && gate.force === undefined ? await this.targetStates(ids) : undefined
     for (const id of ids) {
       let entrySource: LedgerSource = source
       let entryReason: string | undefined
       let entrySeal: string | undefined
       let stopTurn = false
+      // 串行闸同位（延后 ≠ 拒绝：登记待归 + 留痕，轮 end 由 `onTurnEnd` 放行）。
+      if (gate !== undefined && gate.force === undefined) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- 与 archive() 同款逐 id 顺序折叠：每条延后各自留痕。
+        const deferReason = await this.serialDeferReason(id, serialStates?.get(id)?.running === true, gateMemo)
+        if (deferReason !== undefined) {
+          this.deferredArchive.set(id, { source, at: Date.now() })
+          results.push({ id, status: 'skipped', reason: 'deferred', detail: deferReason })
+          console.warn(`[dsh-session-archive] SERIAL-DEFER id=${id} source=${source} ${deferReason}（登记待归，轮 end 放行）`)
+          continue
+        }
+      }
       if (gate !== undefined) {
         // oxlint-disable-next-line eslint/no-await-in-loop -- the same sequential per-id fold as archive(): each refusal must name its first red.
         const outcome = await this.sealGateVerdict(id, gate, gateMemo)

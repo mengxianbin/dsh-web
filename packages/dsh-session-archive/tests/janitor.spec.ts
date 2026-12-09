@@ -5,11 +5,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ArchiveService, BusyError, PlanMismatchError, type ArchiveServiceOptions } from '../src/host/janitor.ts'
 import { writeJsonAtomic } from '../src/host/ledger.ts'
-import { fakeContext, fixtureSources, writeProjcache, writeProjcacheSessionFile, type FakeHost } from './fixtures.ts'
+import { fakeContext, fixtureSources, greenHandoffReader, redHandoffReader, writeProjcache, writeProjcacheSessionFile, type FakeHost } from './fixtures.ts'
 import { createFakeHost } from './fixtures.ts'
 
 function makeService(host: FakeHost, config: Record<string, unknown> = {}, options: ArchiveServiceOptions = {}): ArchiveService {
-  const service = new ArchiveService(fakeContext(host) as never, { dshHome: host.home, ...options })
+  // handoffReader 在 spread 之前：丙裁定下归档腿必读交接两层判据（archive-abort-save-1202），
+  // 夹具给 GREEN 让非交接主题的用例照旧走通；单测要覆盖非 GREEN 分支时显式覆盖它。
+  const service = new ArchiveService(fakeContext(host) as never, { dshHome: host.home, handoffReader: greenHandoffReader, ...options })
   service.applyConfig({ enabled: true, ...config })
   return service
 }
@@ -403,6 +405,43 @@ describe('automatic cycles', () => {
       expect(service.ledgerSnapshot().entries['session-green']?.source).toBe('auto')
       expect(service.ledgerSnapshot().entries['session-red']).toBeUndefined()
     } finally {
+      service.stop()
+    }
+  })
+
+  it('sweep auto 腿同过串行闸（archive-abort-save-1202 ① 丙）：交接非 GREEN → deferred 跳过 + SERIAL-DEFER 留痕', async () => {
+    // 验收②「save 未完成 → 自动归档跳过且留痕」的 auto 面：archiveInternal 也读
+    // 交接两层判据；非 GREEN = 押后到轮 end 重算（⛔ 不是 seal-required 拒收、
+    // 不落台账、registry 零归档），且 console.warn 必出 SERIAL-DEFER 留痕。
+    const host = createFakeHost({
+      feedItems: [{ sessionId: 'session-stale', updatedAt: Date.now() - 40 * DAY }],
+      persistedIds: ['session-stale'],
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const service = await settledService(
+      host,
+      { autoArchiveEnabled: true, autoArchiveDays: 7 },
+      // 四元组先给绿（无绑定 = 非任务 → 绿），红只来自交接两层判据：
+      // 这样 deferred 才是串行闸的读数，而不是四元组 seal gate 的回执。
+      { handoffReader: redHandoffReader, verdictSources: fixtureSources({ bindings: {}, fsm: {} }) },
+    )
+    try {
+      const stats = await service.runAutoCycle('archive', undefined)
+      expect(stats.ok).toBe(0)
+      expect(stats.skipped).toBe(1)
+      expect(stats.entries.find((entry) => entry.id === 'session-stale')).toMatchObject({
+        status: 'skipped',
+        reason: 'deferred',
+        detail: expect.stringContaining('handoff-RED'),
+      })
+      expect(host.registry.archivedSessionIds).toEqual([])
+      expect(service.ledgerSnapshot().entries['session-stale']).toBeUndefined()
+      const deferLogs = warn.mock.calls.map((args) => String(args[0])).filter((line) => line.includes('SERIAL-DEFER'))
+      expect(deferLogs).toEqual([
+        expect.stringContaining('id=session-stale source=auto handoff-RED（交接两层判据非 GREEN：排到轮 end 重算）'),
+      ])
+    } finally {
+      warn.mockRestore()
       service.stop()
     }
   })

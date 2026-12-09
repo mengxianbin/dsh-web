@@ -24,6 +24,9 @@ export type OpReason =
   | 'missing-seam'
   | 'busy'
   | 'seal-required'
+  // 串行闸（archive-abort-save-1202 ①）：活轮在跑 / 交接两层判据非 GREEN →
+  // 不 abort、登记待归，归档排到该会话下一个轮 end 再放行（detail 带具体因）。
+  | 'deferred'
   | 'identity-denied'
   | 'not-managed'
   | 'managed-state-unreadable'
