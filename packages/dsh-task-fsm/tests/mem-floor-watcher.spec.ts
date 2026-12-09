@@ -94,7 +94,6 @@ function makeWatcher(overrides: Partial<ConstructorParameters<typeof MemFloorWat
     dshHome: dir,
     maxRedisp: 3,
     freezeSide,
-    floorRatio: 0.1,
     readFreeMem: () => free,
     readTotalMem: () => TOTAL,
     now: () => now,

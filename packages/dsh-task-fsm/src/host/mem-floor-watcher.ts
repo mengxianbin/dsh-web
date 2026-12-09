@@ -16,9 +16,13 @@
  *     since 分期 3 (E4 零发射).
  * The 800M gap between the lines IS the hysteresis (进场与唤醒不来回抖,
  * 空间轴为主); the 30s hold is the anti-jitter auxiliary (时间轴为辅).
- * The old single line floor (total×10% = 1611M) no longer triggers anything —
- * it is still *reported* on every tick (地板值零改: the value itself and the
- * dispatch-side gate built on it are untouched).
+ * The old single line floor (total×10% = 1611M) is RETIRED (2026-12-09, date
+ * 实读): it no longer triggers anything and is no longer reported either —
+ * the ratio constant, the tick field and the config key went with it as
+ * single-line residue (#floor-watcher-1611-retire-1209). The dispatch-side
+ * gate on the same ratio lives outside dsh-web and is retired too (m-note
+ * #heavyio-floor-retire-1207, 2026-12-07 地板检下岗) — readers no longer
+ * need a cross-repo check to tell whether the old floor is alive.
  *
  * 三态 (§6.4, 裁定 #16): the control state is read from the SESSION-side
  * single source — `freezeSide.controlOf(sid)`（freeze-exit-fsm-1203 分期 3
@@ -43,7 +47,9 @@
  * Frequency is bounded by construction (period clamped to
  * ≥ `MIN_WATCH_PERIOD_MS`) and every read is held to `READ_BUDGET_MS`; an
  * over-budget or failing read makes the tick fail OPEN (no freeze, no wake)
- * — the dispatch-side floor reading stays the backstop (板行失败形态④).
+ * — there is no floor reading left to fall back on: fail-open simply means
+ * this tick acts on nothing (板行失败形态④; the dispatch-side gate that once
+ * backstopped this retired with it, m-note #heavyio-floor-retire-1207).
  *
  * Two Phase-1 seams (freeze-reclaim-design-1127 分期4):
  *   · **§6.2 权限表** — the E7 pass selects rows through `isFreezeEligible`
@@ -94,11 +100,6 @@ export const MIN_WATCH_PERIOD_MS = 10_000
 export const DEFAULT_WATCH_PERIOD_MS = 10_000
 /** Single-read budget (板行判据③ 单次亚毫秒): over budget = fail-open tick. */
 export const READ_BUDGET_MS = 1
-/**
- * 地板读数 = 10% 空闲（地板值零改 — 裁定边界⛔）。只上报不再触发：§6.4 起
- * 触发线 = 进场/唤醒双阈值（本档头注）；派发侧同口径的 1611MB 闸在 dsh-web 之外，本单零接触。
- */
-export const DEFAULT_FLOOR_RATIO = 0.1
 /** §6.4 新会话进场线（裁定 #17）：free < this → 冻结区. 800 MiB. */
 export const ENTER_LINE_BYTES = 800 * 1024 * 1024
 /** §6.4 旧会话唤醒线（裁定 #17）：free ≥ this → 唤醒区. 1600 MiB. */
@@ -137,11 +138,6 @@ export interface MemFloorTickInfo {
   free: number
   /** Total bytes read this tick (0 on anomaly). */
   total: number
-  /**
-   * Floor bytes = total × floorRatio — reported reading only (地板值零改;
-   * §6.4 起不再作触发线，触发 = 下方 verdict 的双阈值分区).
-   */
-  floor: number
   /** What the tick decided: the §6.4 spatial zone, or anomaly (fail-open). */
   verdict: MemFloorZone | 'anomaly'
   /**
@@ -168,8 +164,6 @@ export interface MemFloorWatcherOptions {
   dshHome: string
   /** G5 redisp breaker cap (wiring parity with `makeTaskFsmRoutes`). */
   maxRedisp: number
-  /** Free/total ratio floor (reported reading only, 地板值零改); clamped into [0, 1]. Default 0.10. */
-  floorRatio?: number
   /** Tick period ms; clamped to ≥ `MIN_WATCH_PERIOD_MS`. Default 10s (D1 拍频). */
   periodMs?: number
   /** §6.4 时间轴: a zone must hold ≥ this before the tick acts. Default 30s (裁定 #17). */
@@ -230,10 +224,6 @@ export interface MemFloorWatcherOptions {
 
 const MB = 1024 * 1024
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value))
-}
-
 /**
  * The host-side memory floor watcher. One bounded timer; every tick is a
  * cheap read + at most one state-machine pass (E7 freeze below the enter
@@ -245,7 +235,6 @@ export class MemFloorWatcher {
   readonly periodMs: number
   /** §6.4 时间轴 ms (anti-jitter hold, 裁定 #17). */
   readonly timeAxisMs: number
-  readonly floorRatio: number
 
   /** Duration of the last completed memory read (ms, 判据③ sub-ms assertion). */
   lastReadMs = 0
@@ -314,7 +303,6 @@ export class MemFloorWatcher {
     // 频率有界 (判据③ + D1): the period can never be configured below 10s.
     this.periodMs = Math.max(MIN_WATCH_PERIOD_MS, Math.floor(options.periodMs ?? DEFAULT_WATCH_PERIOD_MS))
     this.timeAxisMs = Math.max(0, Math.floor(options.timeAxisMs ?? DEFAULT_TIME_AXIS_MS))
-    this.floorRatio = clamp(options.floorRatio ?? DEFAULT_FLOOR_RATIO, 0, 1)
   }
 
   /** Start the bounded timer (unref'd — never keeps the host alive). */
@@ -364,7 +352,7 @@ export class MemFloorWatcher {
   tick(): MemFloorTickInfo {
     const at = this.now()
     const base = {
-      at, free: 0, total: 0, floor: 0, readMs: 0, zoneHeldMs: 0,
+      at, free: 0, total: 0, readMs: 0, zoneHeldMs: 0,
       frozen: [] as string[], woken: [] as string[], signals: this.readSignalsSafe(),
     }
 
@@ -396,16 +384,13 @@ export class MemFloorWatcher {
         detail: `non-finite memory reading (fail-open, no freeze): free=${String(free)} total=${String(total)}`,
       })
     }
-    // 地板读数（地板值零改）：只上报，不再是触发线（§6.4 双阈值接管）。
-    const floor = Math.floor(total * this.floorRatio)
-
     // ——— 机器权威读（损坏 = fail-open，绝不在 watcher 里静默重建）———
     let file: FsmFile
     try {
       file = this.store.load()
     } catch (error) {
       return this.emit({
-        ...base, free, total, floor, verdict: 'anomaly', readMs,
+        ...base, free, total, verdict: 'anomaly', readMs,
         detail: `task-fsm store unreadable (fail-open, no freeze): ${error instanceof Error ? error.message : String(error)}`,
       })
     }
@@ -444,14 +429,14 @@ export class MemFloorWatcher {
 
     // 中带 800–1600M = 死区：新照常、旧排队 —— 两向都不动作（滞回的另一半）。
     if (zone === 'mid-band') {
-      return this.emit({ ...base, free, total, floor, readMs, zoneHeldMs, verdict: 'mid-band' })
+      return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: 'mid-band' })
     }
     // 深线阀 (D5 纯水位零状态): free < 400M → 当拍全冻，时间轴旁路——
     // 阀不写任何状态（判据 = 本拍水位本身），只存在这一处比较里。
     const deepValve = free < DEEP_LINE_BYTES
     // 时间轴为辅：水位越线持续 ≥30s 才动作；未满只报数、零写盘（深线阀除外）。
     if (!deepValve && zoneHeldMs < this.timeAxisMs) {
-      return this.emit({ ...base, free, total, floor, readMs, zoneHeldMs, verdict: zone })
+      return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: zone })
     }
 
     if (zone === 'below-enter') {
@@ -512,7 +497,7 @@ export class MemFloorWatcher {
         killAuditPath: resolveKillAuditPath(),
       })
       this.killState = kill.state
-      return this.emit({ ...base, free, total, floor, readMs, zoneHeldMs, verdict: 'below-enter', frozen })
+      return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: 'below-enter', frozen })
     }
 
     // ——— ④ 唤醒线之上（持续满轴）→ 会话侧置醒（⛔ E4 零发射；只放 quota-wait 冻结行、非人工冻结锁行）———
@@ -545,7 +530,7 @@ export class MemFloorWatcher {
       woken.push(taskRef)
     }
     if (woken.length > 0) this.store.save(file)
-    return this.emit({ ...base, free, total, floor, readMs, zoneHeldMs, verdict: 'above-wake', woken })
+    return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: 'above-wake', woken })
   }
 
   /**
