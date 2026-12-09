@@ -798,12 +798,23 @@ async function postFsmAction(
  * that does not fit the record's state, and that refusal comes back loud
  * here). fsm-action-falsefail-1201: an unobservable POST outcome is verified
  * by one session read-back (`view.frozen` 键缺席 = 没冻着 → the wake landed).
+ *
+ * 人解单写 (session-write-serialize-1209): `options.control: 'human-thaw'`
+ * folds the gear into THIS POST — the host lands frozen→null +
+ * control→human-thaw + audit in one freeze-side record, replacing the old
+ * client-first freeze-control leg whose mid-chain failure left 档位已人解、
+ * 会话仍冻着 half-open. Absent = legacy body byte-identical (gear untouched).
  * @param taskRef - the record (or session-form key) to wake.
  * @param trigger - which of the two §3.3 wake triggers to fire.
+ * @param options - `{ control: 'human-thaw', actor }` → single-write thaw.
  * @returns the action verdict (ok / loud error).
  */
-export function wakeFsmSession(taskRef: string, trigger: 'prereq-terminal' | 'quota-free'): Promise<FsmActionResult> {
-  return postFsmAction('/api/task-fsm/wake', { taskRef, trigger }, 'wake', {
+export function wakeFsmSession(
+  taskRef: string,
+  trigger: 'prereq-terminal' | 'quota-free',
+  options?: { control?: 'human-thaw'; actor?: string },
+): Promise<FsmActionResult> {
+  return postFsmAction('/api/task-fsm/wake', { taskRef, trigger, ...options }, 'wake', {
     taskRef,
     // 分期 3 权威单源: 判会话侧 `frozen`（键缺席/null = 没冻着 = 醒了），
     // ⛔ 不再回落记录 session.mode（那是本波展示镜像）。

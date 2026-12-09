@@ -12,10 +12,10 @@
  *     unchanged). The caret ▾ and its data-tri-caret hot-zone are gone; the
  *     click stops propagation so the row root's onOpen never fires under it
  *     (层次即交互: 档位钮点击不顺带打开会话).
- *   · **唤醒 (wake, 解冻永可用 §6.2) 走两条既有路** — 菜单「人解」项 (同一条
- *     human-thaw 链: `freeze-control human-thaw` FIRST, then wake with the
- *     record's own trigger — E6 `prereq-terminal` / E4 `quota-free`, 调用顺序
- *     与语义零改 ⛔ 冻结语义零改) 或行首 ❄/🔒 角标的一键解冻. The old
+ *   · **唤醒 (wake, 解冻永可用 §6.2)** — 菜单「人解」项 = ONE `POST /wake` 带
+ *     `control:'human-thaw'`（session-write-serialize-1209 单写: 服务端一记同落
+ *     frozen→null + 档位 + 审计; trigger = 记录自带 E6 `prereq-terminal` /
+ *     E4 `quota-free`）或行首 ❄/🔒 角标的一键解冻. The old
  *     glyph-half wake is retired with the split hot zones.
  *
  * Glyphs per §九④ 拍板: ☀ 人解 / ⚙ 托管 / 🔒 人冻 — 托管 now WEARS ⚙ (this
@@ -35,7 +35,8 @@
  *    a 409 格判 / 403 总闸 / 404 查无 answers before anything is written:
  *    档位与冻结态要么同落、要么同不落, never the half-open 「档位写了、没冻」
  *    the old client-first `freeze-control` leg produced. The human-thaw chain
- *    keeps its deliberate bit-first order (§6.2 豁免先生效, ⛔ 零改).
+ *    folded the same way (session-write-serialize-1209): ONE wake carrying
+ *    `control:'human-thaw'` — the bit-first order retired with it.
  *  · **② 失败可见** — a refusal stays loud INSIDE the open menu and, once the
  *    menu closes, as a body-portal bubble pinned to this button: the failure
  *    no longer dies with the dropdown (可截图取证).
@@ -232,7 +233,8 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   }
 
   /**
-   * ① human-thaw bit FIRST: exemption live before the thaw (§6.2).
+   * ① human-thaw bit —— **只服务没冻着的行**（档位面单写, 无解冻可配对）。
+   * 冻着的行走 {@link wakeNow} 单写（session-write-serialize-1209）。
    * `actor` = 分期④ 审计留痕 的调用面 — this button's only write face is the
    * dropdown menu (整钮下拉, 2026-12-03); the row-head badge wake is a face
    * of its own.
@@ -243,10 +245,16 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
     return true
   }
 
-  /** ② wake with the record's own trigger — E6 prereq-terminal / E4 quota-free (轴封闭, unchanged). */
-  async function wakeNow(): Promise<boolean> {
+  /**
+   * ② 人解单写 (session-write-serialize-1209): 冻着的行 ONE wake 带档
+   * (`control:'human-thaw'`) —— 服务端一记同落 frozen→null + 档位 + 审计。
+   * 旧「先发 freeze-control 再 wake」两写链退役: 其半程失败正是报障原话
+   * 档位已人解、会话仍冻着 的镜像半开态。trigger = 记录自带的
+   * E6 prereq-terminal / E4 quota-free (轴封闭, unchanged)。
+   */
+  async function wakeNow(actor = 'row-menu'): Promise<boolean> {
     const trigger = state === 'deferred' ? 'prereq-terminal' : 'quota-free'
-    const woke = await wakeFsmSession(taskRef, trigger)
+    const woke = await wakeFsmSession(taskRef, trigger, { control: 'human-thaw', actor })
     if (!woke.ok) { fail(woke.error); return false }
     return true
   }
@@ -267,10 +275,15 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
     dropError()
     try {
       if (next === 'human-thaw') {
-        // Bit first: the exemption is live before the thaw, so no watcher tick
-        // can re-freeze the row between the two calls. ⛔ 零改 (§6.2 原设计意图).
-        if (!await writeThawBit('row-menu')) return
-        if (frozen && !await wakeNow()) return
+        // 人解单写 (session-write-serialize-1209): 冻着 → ONE wake 带档
+        // （服务端一记同落 frozen→null + control='human-thaw' + 审计）——
+        // 退役的 bit-first 先行腿正是让 wake 半程失败留下 档位已人解、
+        // 会话仍冻着 半开态的那条缝。没冻着 → 只写位（档位面, 无解冻可配对）。
+        if (frozen) {
+          if (!await wakeNow()) return
+        } else {
+          if (!await writeThawBit('row-menu')) return
+        }
       } else if (next === 'human-freeze') {
         if (frozen) {
           // Already 真冻着: only the gear is missing — ONE write, nothing to pair.
