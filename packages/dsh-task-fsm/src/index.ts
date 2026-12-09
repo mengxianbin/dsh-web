@@ -18,7 +18,7 @@ import { makeTaskFsmRoutes } from './host/routes.ts'
 import { ArchiveLeg } from './host/archive-leg.ts'
 import { applyLegacyStrip, createFreezeSide } from './host/freeze-side.ts'
 import {
-  DEFAULT_FLOOR_RATIO, DEFAULT_TIME_AXIS_MS, DEFAULT_WATCH_PERIOD_MS,
+  DEFAULT_TIME_AXIS_MS, DEFAULT_WATCH_PERIOD_MS,
   MemFloorWatcher,
 } from './host/mem-floor-watcher.ts'
 import { buildPidSessionTable, fetchShellEntries } from './host/pid-session-map.ts'
@@ -54,8 +54,6 @@ export interface Config {
    * all three land together (攒窗).
    */
   sessionFreezeEnabled?: boolean
-  /** Free-memory floor as a ratio of total (default 0.10, 地板值零改 — reported reading only since §6.4). */
-  memFloorRatio?: number
   /** Watcher period ms — clamped to ≥10s regardless of config (判据③ + D1 拍频 10s). */
   memFloorPeriodMs?: number
   /** §6.4 时间轴 ms — a zone must hold before the watcher acts (default 30s, 裁定 #17). */
@@ -68,7 +66,6 @@ export const Config: z<Config> = z.object({
   enabled: z.boolean().default(true),
   maxRedisp: z.number().default(3),
   sessionFreezeEnabled: z.boolean().default(true),
-  memFloorRatio: z.number().default(DEFAULT_FLOOR_RATIO),
   memFloorPeriodMs: z.number().default(DEFAULT_WATCH_PERIOD_MS),
   memFloorTimeAxisMs: z.number().default(DEFAULT_TIME_AXIS_MS),
   archiveLeg: z.boolean().default(true),
@@ -138,7 +135,6 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
       // 分期 3 写/读面单源（freeze-exit-fsm-1203）: 两腿写会话侧 +
       // 三态读口 controlOf 都走同一个 face（⛔ watcher 内不自立缺省）。
       freezeSide,
-      floorRatio: parsed.memFloorRatio,
       periodMs: parsed.memFloorPeriodMs,
       timeAxisMs: parsed.memFloorTimeAxisMs,
       // D15 表: the shells introspection route (loopback origin read per
