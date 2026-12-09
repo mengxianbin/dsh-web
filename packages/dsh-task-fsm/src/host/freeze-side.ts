@@ -84,6 +84,7 @@
  *   setControl(id, control, actor): Promise<FreezeWriteResult>
  *   setFrozen(id, frozen | null): Promise<FreezeWriteResult>
  *   freeze(id, reason, control?, actor?): Promise<FreezeWriteResult>   // 人冻 = frozen+control 同落 (one record)
+ *   wake(id, actor): Promise<FreezeWriteResult>                        // 人解 = frozen→null + control→human-thaw 同落 (one record)
  *   controlOf(id): FreezeControl               // concrete; default 分档 applied
  *   frozenOf(id): FrozenState | null
  *   frozenIds(): Set<string>
@@ -535,6 +536,15 @@ export interface FreezeSide {
   setFrozen(sessionId: string, frozen: FrozenState | null): Promise<FreezeWriteResult>
   /** 人冻: frozen + optional control land in ONE record (动作即置态 §6.4). */
   freeze(sessionId: string, reason: string, control?: FreezeControl, actor?: string): Promise<FreezeWriteResult>
+  /**
+   * 人解: clearing the frozen dim + landing `control='human-thaw'` in ONE
+   * record — the mirror of `freeze` (§6.4 动作即置态). One write is what keeps
+   * the gear face and the frozen dim from half-splitting: the client no longer
+   * sends a separate freeze-control bit before waking (single-writer fix,
+   * session-write-serialize-1209). Idempotent — already-thawed + gear already
+   * `human-thaw` appends nothing.
+   */
+  wake(sessionId: string, actor?: string): Promise<FreezeWriteResult>
   /** The effective control — concrete; never `undefined` (default 分档 applied). */
   controlOf(sessionId: string): FreezeControl
   /** The frozen dim; `null` = not frozen (fail-open: unreadable = 没冻着). */
@@ -773,6 +783,21 @@ export function createFreezeSide(
         const entry: FreezeAuditEntry = { who: actor, when: new Date().toISOString(), from: current.control ?? 'auto', to: control }
         const audit = [...current.audit, entry]
         next = { ...next, control, audit: audit.length > AUDIT_CAP ? audit.slice(-AUDIT_CAP) : audit }
+      }
+      return next
+    })
+
+  // 人解 = `freeze` 的镜像：清冻结维 + 落 `control='human-thaw'`，同一条记录。
+  // 单写（session-write-serialize-1209）取代客户端「先发 freeze-control 再 wake」
+  // 两写链——半程失败不再留下 档位已人解、会话仍冻着 的镜像半开态。
+  const wake = (sessionId: string, actor = 'web-ui'): Promise<FreezeWriteResult> =>
+    writeState(sessionId, (current) => {
+      let next = current
+      if (current.frozen !== null) next = { ...next, frozen: null }
+      if (current.control !== 'human-thaw') {
+        const entry: FreezeAuditEntry = { who: actor, when: new Date().toISOString(), from: current.control ?? 'auto', to: 'human-thaw' }
+        const audit = [...current.audit, entry]
+        next = { ...next, control: 'human-thaw', audit: audit.length > AUDIT_CAP ? audit.slice(-AUDIT_CAP) : audit }
       }
       return next
     })
@@ -1094,6 +1119,7 @@ export function createFreezeSide(
     setControl,
     setFrozen,
     freeze,
+    wake,
     controlOf,
     frozenOf,
     frozenIds,

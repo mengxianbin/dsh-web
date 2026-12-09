@@ -41,7 +41,9 @@ export interface FakeFreezeSide extends FreezeSide {
   readonly setControlCalls: { key: string; control: FreezeControl; actor: string }[]
   readonly setFrozenCalls: { sessionId: string; frozen: FrozenState | null }[]
   readonly freezeCalls: { sessionId: string; reason: string; control?: FreezeControl; actor?: string }[]
-  /** Flip to make the NEXT setControl/setFrozen/freeze write fail loud. */
+  /** 人解单写 (session-write-serialize-1209): every `wake` the route issued. */
+  readonly wakeCalls: { sessionId: string; actor: string }[]
+  /** Flip to make the NEXT setControl/setFrozen/freeze/wake write fail loud. */
   failNext: string | undefined
 }
 
@@ -57,6 +59,7 @@ export function makeFakeFreezeSide(): FakeFreezeSide {
   const setControlCalls: { key: string; control: FreezeControl; actor: string }[] = []
   const setFrozenCalls: { sessionId: string; frozen: FrozenState | null }[] = []
   const freezeCalls: { sessionId: string; reason: string; control?: FreezeControl; actor?: string }[] = []
+  const wakeCalls: { sessionId: string; actor: string }[] = []
   const holder = { failNext: undefined as string | undefined }
 
   const entry = (sessionId: string): FakeFreezeState =>
@@ -68,6 +71,7 @@ export function makeFakeFreezeSide(): FakeFreezeSide {
     setControlCalls,
     setFrozenCalls,
     freezeCalls,
+    wakeCalls,
     get failNext() { return holder.failNext },
     set failNext(value: string | undefined) { holder.failNext = value },
     async mount() { /* fixture context serves no cordis surface */ },
@@ -121,6 +125,33 @@ export function makeFakeFreezeSide(): FakeFreezeSide {
       }
       state.set(sessionId, next)
       return { ok: true, changed: true }
+    },
+    // 人解单写 (session-write-serialize-1209): 与 freeze 对称 —— 一记同落
+    // frozen→null + control='human-thaw' + 审计。
+    async wake(sessionId, actor): Promise<FreezeWriteResult> {
+      const who = actor ?? 'web-ui' // 接口 actor 可选（真身带缺省）, 与 freeze 同口径
+      wakeCalls.push({ sessionId, actor: who })
+      if (holder.failNext !== undefined) {
+        const reason = holder.failNext
+        holder.failNext = undefined
+        return { ok: false, reason }
+      }
+      const current = entry(sessionId)
+      let changed = false
+      const next: FakeFreezeState = { ...current }
+      if (current.frozen !== null) {
+        next.frozen = null
+        changed = true
+      }
+      if (current.control !== 'human-thaw') {
+        const from = current.control ?? 'auto'
+        const audit = [...(audits.get(sessionId) ?? []), { who, when: new Date().toISOString(), from, to: 'human-thaw' as const }]
+        audits.set(sessionId, audit.length > 100 ? audit.slice(-100) : audit)
+        next.control = 'human-thaw'
+        changed = true
+      }
+      if (changed) state.set(sessionId, next)
+      return { ok: true, changed }
     },
     controlOf(sessionId): FreezeControl {
       return entry(sessionId).control ?? defaultFreezeControl(undefined)

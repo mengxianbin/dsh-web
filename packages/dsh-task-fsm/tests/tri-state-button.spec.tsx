@@ -12,10 +12,10 @@
  *    the click stops propagation, so the row root's onOpen never fires under
  *    the control (层次即交互). The caret ▾ / data-tri-caret hot-zone retires
  *    with the split halves, and the box narrows to its glyph.
- *  · 唤醒 (wake, 解冻永可用 §6.2) 走菜单「人解」— the SAME human-thaw chain:
- *    freeze-control `human-thaw` FIRST (exemption live before the thaw), then
- *    wake with the record's own trigger; call order and semantics untouched
- *    (⛔ 冻结语义零改). 行首 ❄/🔒 角标 remains the one-tap wake face.
+ *  · 唤醒 (wake, 解冻永可用 §6.2) 走菜单「人解」— ONE `POST /wake` 带
+ *    `control:'human-thaw'`（session-write-serialize-1209 单写: 服务端一记同落
+ *    frozen→null + 档位 + 审计, trigger = 记录自带的两个 §3.3 触发）; 行首
+ *    ❄/🔒 角标 remains the one-tap wake face.
  *
  * Glyphs per §九④: ☀ 人解 / ⚙ 托管 / 🔒 人冻 — 托管 now wears ⚙ (the
  * 「托管不放图标」 quiet-absence rule is overturned on this seat). Failures
@@ -28,8 +28,9 @@
  * row is ONE `POST /api/task-fsm/freeze` — the host lands `freezeControl` +
  * `frozen` in a single freeze-side write, so the old client-first
  * `freeze-control` leg (which could land the gear ALONE and leave 半开态) is
- * gone from this face. The human-thaw chain keeps its deliberate bit-first
- * order (⛔ 冻结语义零改).
+ * gone from this face. The human-thaw chain folded the same way
+ * (session-write-serialize-1209): ONE wake carrying `control:'human-thaw'`,
+ * the bit-first order retired with it.
  *
  * 判据 2（**2026-12-05 放行改判**, 用户原话「无 FSM 记录 → 按钮不渲染」是
  * 旧规已过时 + 「依赖记录 = 旧判据」+「原地施工修」）: a session with NO FSM
@@ -484,7 +485,7 @@ describe('menu (清晰度放菜单、不放按钮)', () => {
 })
 
 describe('动作即置态 (a pick IS the state switch)', () => {
-  it('人解 on a deferred frozen row: freeze-control human-thaw FIRST, then wake prereq-terminal', async () => {
+  it('人解 on a deferred frozen row: ONE wake with human-thaw folded in (单写 session-write-serialize-1209)', async () => {
     routeFetch({ control: 'auto', mode: 'frozen', state: 'deferred' })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
@@ -493,25 +494,22 @@ describe('动作即置态 (a pick IS the state switch)', () => {
       fireEvent.click(items[0] as HTMLElement) // 人解
     })
     const seen = urls()
-    const bit = seen.indexOf('/api/task-fsm/freeze-control')
-    const wake = seen.indexOf('/api/task-fsm/wake')
-    expect(bit).toBeGreaterThan(-1)
-    expect(wake).toBeGreaterThan(bit) // exemption live BEFORE the thaw
-    expect(bodyOf('/api/task-fsm/freeze-control')).toEqual({
-      taskRef: 'content/tech/ai/dsh/tasks.md#demo',
-      control: 'human-thaw',
-      actor: 'row-menu', // 分期④ 审计留痕: who = 调用面
-    })
+    // 单写: the retired client-first freeze-control leg never fires — the gear
+    // rides THIS wake (半程失败不再留下 档位已人解、会话仍冻着 的镜像半开态).
+    expect(seen).not.toContain('/api/task-fsm/freeze-control')
+    expect(seen).toContain('/api/task-fsm/wake')
     expect(bodyOf('/api/task-fsm/wake')).toEqual({
       taskRef: 'content/tech/ai/dsh/tasks.md#demo',
       trigger: 'prereq-terminal',
+      control: 'human-thaw',
+      actor: 'row-menu',
     })
     // Success closes the menu and refreshes the row view.
     expect(screen.queryByRole('menu')).toBeNull()
     expect(seen.filter((u) => u.startsWith('/api/task-fsm/session?id='))).toHaveLength(2)
   })
 
-  it('人解 on an E7-frozen active-state row: wake quota-free (E4)', async () => {
+  it('人解 on an E7-frozen active-state row: wake quota-free (E4) with the gear folded in', async () => {
     routeFetch({ control: 'auto', mode: 'frozen', state: 'active' })
     render(<FsmTriStateButton sessionId="session-1" />)
     await flush()
@@ -519,7 +517,12 @@ describe('动作即置态 (a pick IS the state switch)', () => {
     await act(async () => {
       fireEvent.click(items[0] as HTMLElement)
     })
-    expect(bodyOf('/api/task-fsm/wake')).toMatchObject({ trigger: 'quota-free' })
+    expect(bodyOf('/api/task-fsm/wake')).toMatchObject({
+      trigger: 'quota-free',
+      control: 'human-thaw',
+      actor: 'row-menu',
+    })
+    expect(urls()).not.toContain('/api/task-fsm/freeze-control')
   })
 
   it('人解 on an awake row: writes the bit only, never wakes (active行只写位)', async () => {
@@ -661,13 +664,14 @@ describe('失败必须响亮 (loud in the open menu) + 行上持久位 (freeze-h
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
-  it('a refused freeze-control on the 人解 chain still surfaces LOUD (bit-first path untouched)', async () => {
+  it('a busy wake (写柄占用) on the 人解 chain surfaces LOUD — single write, zero bit-first residue', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     fetchMock.mockImplementation(async (url: unknown) => {
       const u = String(url)
       if (u.startsWith('/api/task-fsm/session')) return jsonOk(viewBody({ control: 'auto', mode: 'frozen', state: 'deferred' }))
-      if (u === '/api/task-fsm/freeze-control') {
-        return { ok: false, status: 409, json: async () => ({ ok: false, detail: 'unknown taskRef' }) } as Response
+      if (u === '/api/task-fsm/wake') {
+        // 服务端 wakeErrorText 译过的存储层写柄占用句（原报障 error 面）。
+        return { ok: false, status: 500, json: async () => ({ ok: false, error: '会话正被其他写入方占用，请稍后重试' }) } as Response
       }
       return jsonOk({ ok: false })
     })
@@ -675,15 +679,15 @@ describe('失败必须响亮 (loud in the open menu) + 行上持久位 (freeze-h
     await flush()
     const items = await openMenu()
     await act(async () => {
-      fireEvent.click(items[0] as HTMLElement) // 人解 — bit FIRST (§6.2, ⛔ 零改)
+      fireEvent.click(items[0] as HTMLElement) // 人解 — ONE wake (单写)
     })
     const alert = screen.getByRole('alert')
     expect(alert.textContent).toContain('操作失败')
-    expect(alert.textContent).toContain('unknown taskRef')
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('freeze-control REFUSED status=409'))
+    expect(alert.textContent).toContain('会话正被其他写入方占用')
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('wake REFUSED status=500'))
     expect(screen.queryByRole('menu')).not.toBeNull()
-    // The chain stopped at the refused bit: no wake, no transition.
-    expect(urls()).not.toContain('/api/task-fsm/wake')
+    // 单写: the retired bit-first leg never fires, and a refusal stops everything.
+    expect(urls()).not.toContain('/api/task-fsm/freeze-control')
     expect(urls()).not.toContain('/api/task-fsm/transition')
   })
 

@@ -312,6 +312,18 @@ export function attachVerdictOf(
   return undefined
 }
 
+/**
+ * 人解错误面中文化 (session-write-serialize-1209): wake 的失败给 UI 一句中文
+ * —— 存储层原始英文句（写柄占用 / 查无 / 写面缺席）译出, 未知错误原样透传。
+ * 日志侧恒 console.warn 原始句（诊断零丢失）; 只改呈现, 不改状态码。
+ */
+const wakeErrorText = (raw: string): string => {
+  if (raw.includes('already owned by an active write handle')) return '会话正被其他写入方占用，请稍后重试'
+  if (raw.includes('session-not-found')) return '会话不存在或已被清理'
+  if (raw.includes('no session write surface')) return '会话写面不可用（sessionPersistence 缺席）'
+  return raw
+}
+
 export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
   const { store } = services
   /** 会话侧冻结面（分期 3 单源）：读 fail-open，写响亮（NULL 面语义见 freeze-side 头注）。 */
@@ -740,8 +752,23 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
       }
       const taskRef = typeof body?.taskRef === 'string' ? body.taskRef : ''
       const trigger = body?.trigger
-      if (body === undefined || taskRef === '' || (trigger !== 'prereq-terminal' && trigger !== 'quota-free')) {
-        writeJson(res, 400, { ok: false, error: 'body needs { taskRef, trigger: prereq-terminal|quota-free }' }); return
+      // 人解单写 (session-write-serialize-1209): 可选 `control: 'human-thaw'` 把
+      // 档位折进**这一记** —— 服务端 freezeSide.wake 一记同落 frozen→null +
+      // control→human-thaw + 审计（/freeze 的镜像, §6.4 动作即置态）。缺席 =
+      // 旧语义逐字不变（只清 frozen 维, 档位不动 —— badge/旧调用面零破坏）。
+      // actor 规则与 /freeze 同: 缺省 `web-ui`; 在场但非法（非串/空白/>64）=
+      // 400 fail-closed, 不静默改写。
+      const rawControl: unknown = body?.control
+      if (rawControl !== undefined && rawControl !== 'human-thaw') {
+        writeJson(res, 400, { ok: false, error: "body.control must be 'human-thaw' when present" }); return
+      }
+      const control = rawControl === 'human-thaw' ? 'human-thaw' as const : undefined
+      const rawActor: unknown = body?.actor
+      const actor = rawActor === undefined ? 'web-ui'
+        : typeof rawActor === 'string' && rawActor.trim() !== '' && rawActor.length <= 64 ? rawActor.trim()
+        : undefined
+      if (body === undefined || taskRef === '' || actor === undefined || (trigger !== 'prereq-terminal' && trigger !== 'quota-free')) {
+        writeJson(res, 400, { ok: false, error: 'body needs { taskRef, trigger: prereq-terminal|quota-free, control? human-thaw, actor? non-blank ≤64 }' }); return
       }
       try {
         // 分期 3 (freeze-exit-fsm-1203): 置活单源在会话侧 —— ⛔ 不再 applyTransition
@@ -766,10 +793,14 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
               writeJson(res, 409, { ok: false, error: 'not frozen (nothing to wake)' })
               return
             }
-            const thawed = await freezeSide.setFrozen(taskRef, null)
+            // 单写 (session-write-serialize-1209): human-thaw 一记同落 frozen→null
+            // + 档位 + 审计; 旧 wake（不带 control）只清 frozen 维（档位面零改）。
+            const thawed = control !== undefined
+              ? await freezeSide.wake(taskRef, actor)
+              : await freezeSide.setFrozen(taskRef, null)
             if (!thawed.ok) {
               console.warn(`[task-fsm] wake freeze-side write FAILED taskRef=${taskRef} sessionId=${taskRef} reason=${thawed.reason}`)
-              writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${thawed.reason}` })
+              writeJson(res, 500, { ok: false, error: wakeErrorText(`freeze-side write failed: ${thawed.reason}`) })
               return
             }
             writeJson(res, 200, { ok: true, woke: true, sessionId: taskRef, record: null })
@@ -791,10 +822,14 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         // 醒的全部准入就是上面那一问「冻着才许醒」; 有记录与无记录自此同一问。
         // 记录镜像 ⛔ 不再改写 record.state（生命周期归任务事件面）。
         // 会话侧置活（权威写, 一记整值清 frozen 维度；幂等零写也算成功）。
-        const thawed = await freezeSide.setFrozen(sessionId, null)
+        // 单写 (session-write-serialize-1209): human-thaw 一记同落 frozen→null +
+        // 档位 + 审计（旧 wake 不带 control = 只清 frozen 维, 档位面零改）。
+        const thawed = control !== undefined
+          ? await freezeSide.wake(sessionId, actor)
+          : await freezeSide.setFrozen(sessionId, null)
         if (!thawed.ok) {
           console.warn(`[task-fsm] wake freeze-side write FAILED taskRef=${taskRef} sessionId=${sessionId} reason=${thawed.reason}`)
-          writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${thawed.reason}` })
+          writeJson(res, 500, { ok: false, error: wakeErrorText(`freeze-side write failed: ${thawed.reason}`) })
           return
         }
         // 记录镜像（零 history, Wave 2 退役）: 只镜像 session 面 —— session
@@ -817,7 +852,12 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         }
         writeJson(res, 200, { ok: true, woke: true, sessionId, record: mirrored })
       } catch (error) {
-        writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        // 错误面 (session-write-serialize-1209): 原始抛错（如存储层写柄占用
+        // `already owned by an active write handle`）过去原样透传 = 用户看到
+        // 裸英文 + 路由零日志。现在: 日志恒留痕（原始句）+ UI 一句中文。
+        const raw = error instanceof Error ? error.message : String(error)
+        console.warn(`[task-fsm] wake FAILED taskRef=${taskRef}: ${raw}`)
+        writeJson(res, 500, { ok: false, error: wakeErrorText(raw) })
       }
     },
   }
