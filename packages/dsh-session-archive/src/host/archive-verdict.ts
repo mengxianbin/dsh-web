@@ -78,10 +78,12 @@
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { Worker } from 'node:worker_threads'
+import { fileURLToPath } from 'node:url'
 import type { SealCheckResult, SealRef, SealVerdict } from '../core/types.ts'
-import { decodeBuffer, latestTranscriptPath } from './seal.ts'
+import { latestTranscriptPath } from './seal.ts'
 import { canonicalSessionId } from './session-files.ts'
 
 /** Machine state of one dimension. */
@@ -236,8 +238,10 @@ const SRC_THIRD = 'transcript+git-log taskRef grep'
  * markdown heading anchors with CJK text out; ASCII headings can still match,
  * which errs toward 宁误拦不误放 (a false task hit only walks the four dims).
  * Non-global: `exec` always searches from the start, first match wins.
+ * Exported for {@link transcript-taskref-worker} so the off-loop decode leg
+ * greps with this exact pattern (one source, both legs — 口径不变).
  */
-const TASK_REF_RE = /[A-Za-z0-9_.][A-Za-z0-9_.:/\\-]*\.md#[A-Za-z0-9][A-Za-z0-9_-]*/
+export const TASK_REF_RE = /[A-Za-z0-9_.][A-Za-z0-9_.:/\\-]*\.md#[A-Za-z0-9][A-Za-z0-9_-]*/
 
 /**
  * The save line's declared `hashes=` list — the debt dim's commit axis
@@ -335,6 +339,13 @@ export async function computeFourTuple(
   sources: VerdictSources,
   memo?: VerdictMemo,
 ): Promise<ArchiveVerdict> {
+  // The FSM state fetch starts together with the binding lookup
+  // (archive-stall-fix-1209 追加, the optional parallel leg): both are
+  // loopback GETs, the per-request memo still dedups this promise to one
+  // fetch per request, and the binding-authority branch and the e8 dim both
+  // reuse the exact promise below. A row that reaches neither (binding
+  // unreadable) pays one discarded fetch at most.
+  const fsmPromise = guarded(() => memoized(memo, 'fsm', () => sources.fsmTasks()))
   // -- dim 1: 回合约态 — binding record → FSM authority → non-task 分流 ----
   // (activity legs stay external; the two误拦分流 land here, see module doc)
   let binding: BindingOutcome | null
@@ -359,7 +370,7 @@ export async function computeFourTuple(
     // No quick-ledger record: the bindings file is half-retired
     // (#bindings-retire-1126, EPERM append misses), so absence proves
     // nothing — the FSM is the binding authority and decides next.
-    const tasks = await guarded(() => memoized(memo, 'fsm', () => sources.fsmTasks()))
+    const tasks = await fsmPromise
     const hit = tasks === null ? undefined : sessionRecordOf(tasks, id)
     if (tasks === null) {
       // Can't prove non-task without the authority: fail-closed UNKNOWN.
@@ -385,27 +396,43 @@ export async function computeFourTuple(
       // only both legs read clean AND empty ⇒ definitive non-task (pure
       // query/test chat, never dispatched) — vacuous pass, never a sentinel
       // demand it can never produce (子任务A ③, 机检 A-3).
-      const transcript = await guarded(() =>
+      // The git leg's root resolves FIRST (its try/catch face unchanged: any
+      // throw → `undefined` = the git leg cannot run), so both legs can start
+      // together.
+      let thirdRoot: string | undefined
+      try {
+        const owner = sources.workspaceOf(id)
+        thirdRoot = owner === undefined || owner === null ? undefined : sources.workspaceRoot(owner)
+      } catch {
+        thirdRoot = undefined
+      }
+      // Both legs start before either is awaited (archive-stall-fix-1209
+      // 追加): the transcript decode ∥ the `git log` full-history dump
+      // (1.876s / 2.4MB / 61k lines measured on m-note). A transcript hit
+      // never waits for git — the dropped promise is a spawned child that
+      // runs white without touching the event loop or this request; a clean
+      // transcript awaits it and every judgement after is byte-identical;
+      // either leg unreadable still folds fail-closed. Only the START moved:
+      // no `--grep` prefilter, no memo across requests (门=现算).
+      const transcriptPromise = guarded(() =>
         memoized(memo, `taskref-transcript:${id}`, () => sources.transcriptTaskRef(id)))
+      const commitsPromise = thirdRoot === undefined
+        ? null
+        : guarded(() => memoized(memo, `taskref-commits:${thirdRoot as string}`, () => sources.commitTaskRef(thirdRoot as string)))
+      const transcript = await transcriptPromise
       let evidence: { readonly taskRef: string; readonly note: string } | undefined
       let unreadable = transcript === null
       if (transcript !== null && transcript.kind === 'found') {
         evidence = { taskRef: transcript.taskRef, note: 'transcript-taskref' }
+        // `commitsPromise` (started above) is dropped here on purpose: a hit
+        // on the first leg decides, the un-awaited git run costs nothing.
       } else if (transcript !== null) {
         // Transcript leg read clean with no hit: the git-commit leg decides.
-        let thirdRoot: string | undefined
-        try {
-          const owner = sources.workspaceOf(id)
-          thirdRoot = owner === undefined || owner === null ? undefined : sources.workspaceRoot(owner)
-        } catch {
-          thirdRoot = undefined
-        }
-        if (thirdRoot === undefined) {
+        if (commitsPromise === null) {
           // No root = the git leg cannot run: absence is unprovable.
           unreadable = true
         } else {
-          const commits = await guarded(() =>
-            memoized(memo, `taskref-commits:${thirdRoot as string}`, () => sources.commitTaskRef(thirdRoot as string)))
+          const commits = await commitsPromise
           if (commits === null) unreadable = true
           else if (commits.kind === 'found') evidence = { taskRef: commits.taskRef, note: 'commit-taskref' }
         }
@@ -442,7 +469,7 @@ export async function computeFourTuple(
   if (taskRef === undefined) {
     e8 = dim('unreadable', SRC_FSM, 'no-taskref')
   } else {
-    const tasks = await guarded(() => memoized(memo, 'fsm', () => sources.fsmTasks()))
+    const tasks = await fsmPromise
     if (tasks === null) {
       e8 = dim('unreadable', SRC_FSM, 'fsm-unreadable')
     } else {
@@ -661,6 +688,78 @@ async function fetchJson(url: string): Promise<unknown | null> {
   }
 }
 
+/** Worker budget for one transcript decode: far above the measured 0.3–0.7s, short enough to fail visible. */
+const TRANSCRIPT_WORKER_TIMEOUT_MS = 15_000
+
+/** Candidates for the worker script, first existing wins: source tree (vitest) vs built lib layouts (same shape as seal-state's list). */
+const TASKREF_WORKER_CANDIDATES = [
+  './transcript-taskref-worker.ts',
+  './transcript-taskref-worker.js',
+  './host/transcript-taskref-worker.js',
+  './host/transcript-taskref-worker.ts',
+] as const
+
+/**
+ * Grep one transcript file's first taskRef on a worker thread
+ * (archive-stall-fix-1209 ②): the multi-frame zstd decode plus the 7–24MB
+ * string build ran inline here and measured 0.3–0.7s of event-loop stall
+ * (dump frame `decodeBuffer → transcriptTaskRef`), so the CPU half moved into
+ * the same isolation cell form as `computeSealInWorker` (seal-light-host-
+ * state-1109 护栏 ②; why this is a sibling worker file rather than that cell
+ * is documented in {@link transcript-taskref-worker}).
+ *
+ * The three answers stay byte-identical to the old sync path: a decoded text
+ * without a hit → `{ kind: 'none' }`, a hit → `{ kind: 'found', taskRef }`,
+ * an unreadable file → `null` (fail-closed). Every INFRA failure (worker
+ * script missing, timeout, crash, malformed answer) folds to that same
+ * `null` — the gate cannot tell it apart from an unreadable transcript, and
+ * both read `third-source-unreadable` → UNKNOWN, never a pass.
+ * @param file - absolute path of the transcript `latestTranscriptPath` resolved.
+ * @returns the evidence, or `null` when the leg could not be read (fail-closed).
+ */
+function transcriptTaskRefInWorker(file: string): Promise<TaskRefEvidence | null> {
+  const base = new URL('.', import.meta.url)
+  const entry = TASKREF_WORKER_CANDIDATES.map((candidate) => new URL(candidate, base))
+    .find((url) => existsSync(fileURLToPath(url)))
+  if (entry === undefined) {
+    // Infra absence answers exactly what a read failure answers: `null`.
+    return Promise.resolve(null)
+  }
+  const worker = new Worker(entry)
+  return new Promise<TaskRefEvidence | null>((resolve) => {
+    let settled = false
+    const settle = (answer: TaskRefEvidence | null): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(answer)
+      void worker.terminate()
+    }
+    const timer = setTimeout(() => settle(null), TRANSCRIPT_WORKER_TIMEOUT_MS)
+    worker.once('message', (message: unknown) => {
+      const result = (message as { result?: unknown } | null)?.result
+      if (result !== null && typeof result === 'object') {
+        const kind = (result as { kind?: unknown }).kind
+        if (kind === 'none') {
+          settle({ kind: 'none' })
+          return
+        }
+        const taskRef = (result as { taskRef?: unknown }).taskRef
+        if (kind === 'found' && typeof taskRef === 'string') {
+          settle({ kind: 'found', taskRef })
+          return
+        }
+      }
+      // `null` result (unreadable file) and any malformed answer both fold
+      // fail-closed — never a silent wait, never a green light.
+      settle(null)
+    })
+    worker.once('error', () => settle(null))
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Worker postMessage has no window targetOrigin.
+    worker.postMessage({ file })
+  })
+}
+
 /**
  * The production {@link VerdictSources}: loopback fetches for the binding
  * and FSM legs, the workspace registry for the script roots, and two python
@@ -732,14 +831,11 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       if (dir === undefined) return { kind: 'none' }
       const file = latestTranscriptPath(dir)
       if (file === undefined) return { kind: 'none' }
-      let text: string
-      try {
-        text = decodeBuffer(file, readFileSync(file))
-      } catch {
-        return null
-      }
-      const hit = TASK_REF_RE.exec(text)
-      return hit === null ? { kind: 'none' } : { kind: 'found', taskRef: hit[0] }
+      // The dir/file resolution stays here (cheap, and the `none` answers
+      // never spawn anything); the CPU-heavy read + decode + grep runs on
+      // the worker (archive-stall-fix-1209 ②) and answers the same three
+      // values the inline `decodeBuffer(file, readFileSync(file))` did.
+      return transcriptTaskRefInWorker(file)
     },
 
     // -- third source, leg 2: the workspace's git commit messages (裁定 C) --
