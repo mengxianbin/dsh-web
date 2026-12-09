@@ -92,8 +92,29 @@ describe('sessionClassProjection fold', () => {
 
 /** Structural context double: service probes plus an immediate `inject`. */
 function fakeCtx(services: Record<string, unknown>, projections?: Record<string, unknown>): Context {
+  // 单写者门面 fixture (session-write-serialize-1209): mirrors the Host
+  // `sessionWriteLane` shape the production probe expects — live-first, cold
+  // opens through the bag's persistence. Fixtures never race, so the wait/
+  // retry leg belongs to the harness lane's own spec, not here.
+  const lane = {
+    withSessionWrite: async <T>(
+      sessionId: string,
+      ops: {
+        live(session: unknown): T | Promise<T>
+        cold(open: (access?: 'read' | 'write') => Promise<unknown>): Promise<T>
+      },
+    ): Promise<T> => {
+      const sessions = services['sessions'] as { get(id: string): unknown } | undefined
+      const live = sessionId !== '' ? sessions?.get(sessionId) : undefined
+      if (live !== undefined) return await ops.live(live)
+      const persistence = services['sessionPersistence'] as { open(id: string, access: 'read' | 'write'): Promise<unknown> } | undefined
+      if (persistence === undefined) throw new Error('fixture lane: no sessionPersistence')
+      return await ops.cold((access: 'read' | 'write' = 'write') => persistence.open(sessionId, access))
+    },
+  }
+  const bag: Record<string, unknown> = { sessionWriteLane: lane, ...services }
   return {
-    get: (name: string) => services[name],
+    get: (name: string) => bag[name],
     inject: (_deps: unknown, callback: (ctx: unknown) => unknown) => {
       const cleanup = callback({ sessionProjections: projections })
       return {

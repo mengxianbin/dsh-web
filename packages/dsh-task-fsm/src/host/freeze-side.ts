@@ -445,6 +445,22 @@ interface SessionStoreFace {
   list?(): readonly Session[]
 }
 
+/**
+ * Structural port of the Host's `sessionWriteLane` service
+ * (session-write-serialize-1209 单写+串行写): dsh-web consumes harness
+ * services by string probe — no cross-repo import — and the fixture hosts in
+ * `tests/freeze-side-fixture.ts` mirror this exact shape.
+ */
+interface WriteLaneFace {
+  withSessionWrite<T>(
+    sessionId: string,
+    ops: {
+      live(session: Session): T | Promise<T>
+      cold(open: (access?: 'read' | 'write') => Promise<PersistenceHandleFace>): Promise<T>
+    },
+  ): Promise<T>
+}
+
 /** One record's payload behind a structural read of an own event. */
 function ownPayload(data: unknown): FreezeRecordPayload | undefined {
   const parsed = freezeRecordSchema.safeParse(data)
@@ -634,6 +650,14 @@ export function createFreezeSide(
       : undefined
   }
 
+  const writeLane = (): WriteLaneFace | undefined => {
+    const service = probe('sessionWriteLane')
+    return typeof service === 'object' && service !== null
+      && typeof (service as WriteLaneFace).withSessionWrite === 'function'
+      ? service as WriteLaneFace
+      : undefined
+  }
+
   /**
    * The current state of one session: a live Session refreshes both dims from
    * the fold (the authoritative whole-value read), everything else falls to
@@ -678,8 +702,9 @@ export function createFreezeSide(
     onApplied?: (current: FreezeCurrent, changed: boolean) => void,
   ): Promise<FreezeWriteResult> => {
     if (disposed) return { ok: false, reason: 'freeze-side disposed' }
-    const live = sessionStore()?.get?.(sessionId)
-    if (live !== undefined) {
+
+    /** The live channel: fold-fresh read → whole-value cross-copy append. */
+    const applyLiveWrite = (live: Session): FreezeWriteResult => {
       const current = readCurrent(sessionId)
       const next = mutate(current)
       const changed = !sameCurrent(current, next)
@@ -703,53 +728,84 @@ export function createFreezeSide(
       onApplied?.(index.get(sessionId) ?? next, true)
       return { ok: true, changed: true }
     }
-    // Cold path (or no surface at all): the live index answers whether
-    // anything moved BEFORE any surface is probed — an unchanged target is an
-    // idempotent success even with zero write surface (NULL face:
-    // `setFrozen(id, null)` succeeds as a no-op, `setControl` still fails loud
-    // because its target genuinely moves). `mutate` is pure, so the log-read
-    // below recomputes it against the authoritative whole-value state.
-    const pre = readCurrent(sessionId)
-    if (sameCurrent(pre, mutate(pre))) {
-      onApplied?.(pre, false)
-      return { ok: true, changed: false }
-    }
-    const store = persistence()
-    const projectionCache = cache()
-    if (store === undefined || projectionCache === undefined) {
+
+    const lane = writeLane()
+    if (lane === undefined) {
+      // 单写 (session-write-serialize-1209): the lane mounts WITH the
+      // persistence backend, so absent = no cold write surface exists at all
+      // (nothing cold can run to race it) — keep the legacy live append and
+      // refuse any cold attempt with the same loud surface reason. The no-op
+      // pre-check stays here too: the NULL face's `setFrozen(id, null)`
+      // zero-write must answer success with zero surface (`setControl` still
+      // fails loud because its target genuinely moves). `mutate` is pure, so
+      // the log-read inside the cold op recomputes it against the
+      // authoritative whole-value state.
+      const pre = readCurrent(sessionId)
+      if (sameCurrent(pre, mutate(pre))) {
+        onApplied?.(pre, false)
+        return { ok: true, changed: false }
+      }
+      const live = sessionStore()?.get?.(sessionId)
+      if (live !== undefined) return applyLiveWrite(live)
       return { ok: false, reason: 'no session write surface (sessionPersistence/sessionProjectionCache absent)' }
     }
-    const snapshot = await store.stat(sessionId)
-    // Never materialized / already gone (janitor): nothing to own. The
-    // migration treats this as a skip; a route write answers loud.
-    if (snapshot === undefined) return { ok: false, reason: 'session-not-found' }
-    const header = snapshot.header
-    const handle = await store.open(sessionId, 'write')
-    try {
-      const { events } = await handle.read()
-      const current = currentFromEvents(events)
-      const next = mutate(current)
-      const changed = !sameCurrent(current, next)
-      let complete: readonly SessionEvent[] = events
-      if (changed) {
-        const tail = events.length > 0 ? events[events.length - 1].seq + 1 : 0
-        const envelope = freezeEnvelope(payloadOf(next), tail)
-        await handle.append([envelope])
-        // Durability before the checkpoint: the cache may lag the log, never lead it.
-        await handle.flush()
-        complete = [...events, envelope]
-      }
-      // Refresh the checkpoint in BOTH branches — an absent key never cues
-      // the controller's cold repair, so this write-back is what makes the
-      // value listable at all (class-projection backfill lesson).
-      projectionCache.coldSnapshot(header, handle.inheritedEventCount, complete)
-      const merged: FreezeCurrent = { ...next, class: next.class ?? index.get(sessionId)?.class ?? null }
-      index.set(sessionId, merged)
-      onApplied?.(merged, changed)
-      return { ok: true, changed }
-    } finally {
-      await handle.close()
-    }
+
+    // 单写+串行写 (session-write-serialize-1209): BOTH channels run inside the
+    // lane (FIFO per id). The store probe moves off the critical path — an
+    // attach window that lands mid-wait switches this write to the live path
+    // instead of tripping the raw `SessionAlreadyOwnedError` (the 2026-12-09
+    // 报障原话的根源), and this read-modify-write can no longer interleave
+    // with any other lane writer.
+    return lane.withSessionWrite<FreezeWriteResult>(sessionId, {
+      live: applyLiveWrite,
+      cold: async (open) => {
+        // Idempotent zero-write INSIDE the serialized section: every writer
+        // rides the lane, so the index it refreshes on success is current
+        // here — an unchanged target never touches the surface (原 pre-check
+        // 语义, now race-free).
+        const pre = readCurrent(sessionId)
+        if (sameCurrent(pre, mutate(pre))) {
+          onApplied?.(pre, false)
+          return { ok: true, changed: false }
+        }
+        const store = persistence()
+        const projectionCache = cache()
+        if (store === undefined || projectionCache === undefined) {
+          return { ok: false, reason: 'no session write surface (sessionPersistence/sessionProjectionCache absent)' }
+        }
+        const snapshot = await store.stat(sessionId)
+        // Never materialized / already gone (janitor): nothing to own. The
+        // migration treats this as a skip; a route write answers loud.
+        if (snapshot === undefined) return { ok: false, reason: 'session-not-found' }
+        const header = snapshot.header
+        const handle = await open('write')
+        try {
+          const { events } = await handle.read()
+          const current = currentFromEvents(events)
+          const next = mutate(current)
+          const changed = !sameCurrent(current, next)
+          let complete: readonly SessionEvent[] = events
+          if (changed) {
+            const tail = events.length > 0 ? events[events.length - 1].seq + 1 : 0
+            const envelope = freezeEnvelope(payloadOf(next), tail)
+            await handle.append([envelope])
+            // Durability before the checkpoint: the cache may lag the log, never lead it.
+            await handle.flush()
+            complete = [...events, envelope]
+          }
+          // Refresh the checkpoint in BOTH branches — an absent key never cues
+          // the controller's cold repair, so this write-back is what makes the
+          // value listable at all (class-projection backfill lesson).
+          projectionCache.coldSnapshot(header, handle.inheritedEventCount, complete)
+          const merged: FreezeCurrent = { ...next, class: next.class ?? index.get(sessionId)?.class ?? null }
+          index.set(sessionId, merged)
+          onApplied?.(merged, changed)
+          return { ok: true, changed }
+        } finally {
+          await handle.close()
+        }
+      },
+    })
   }
 
   const setControl = (sessionId: string, control: FreezeControl, actor: string): Promise<FreezeWriteResult> =>

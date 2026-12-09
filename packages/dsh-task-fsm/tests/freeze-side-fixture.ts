@@ -310,6 +310,27 @@ export function makeFakeHost(options: FakeHostOptions = {}): FakeHost {
   const attachWriteSurface = (): void => {
     services.sessionPersistence = persistenceFace
     services.sessionProjectionCache = cacheFace
+    // 单写者门面 fixture (session-write-serialize-1209): mirrors the Host
+    // `sessionWriteLane` shape the production probe expects — live-first,
+    // cold opens through the attached persistence. Fixtures never race, so
+    // the wait/retry leg belongs to the harness lane's own spec, not here.
+    services.sessionWriteLane = {
+      withSessionWrite: async <T>(
+        sessionId: string,
+        ops: {
+          live(session: unknown): T | Promise<T>
+          cold(open: (access?: 'read' | 'write') => Promise<unknown>): Promise<T>
+        },
+      ): Promise<T> => {
+        const liveSession = services['sessions'] === undefined
+          ? undefined
+          : (services['sessions'] as { get(id: string): unknown }).get(sessionId)
+        if (liveSession !== undefined) return await ops.live(liveSession)
+        const persistence = services['sessionPersistence'] as { open(id: string, access: 'read' | 'write'): Promise<unknown> } | undefined
+        if (persistence === undefined) throw new Error('fixture lane: no sessionPersistence')
+        return await ops.cold((access: 'read' | 'write' = 'write') => persistence.open(sessionId, access))
+      },
+    }
   }
   const timing = options.writeSurface ?? 'ready'
   if (timing === 'ready') attachWriteSurface()
