@@ -313,11 +313,12 @@ export function attachVerdictOf(
 }
 
 /**
- * 人解错误面中文化 (session-write-serialize-1209): wake 的失败给 UI 一句中文
- * —— 存储层原始英文句（写柄占用 / 查无 / 写面缺席）译出, 未知错误原样透传。
- * 日志侧恒 console.warn 原始句（诊断零丢失）; 只改呈现, 不改状态码。
+ * 人面写错误中文化 (session-write-serialize-1209, 批3): wake / freeze /
+ * freeze-control 的失败给 UI 一句中文 —— 存储层原始英文句（写柄占用 / 查无 /
+ * 写面缺席）译出, 未知错误原样透传。日志侧恒 console.warn 原始句（诊断零
+ * 丢失）; 只改呈现, 不改状态码。
  */
-const wakeErrorText = (raw: string): string => {
+const writeErrorText = (raw: string): string => {
   if (raw.includes('already owned by an active write handle')) return '会话正被其他写入方占用，请稍后重试'
   if (raw.includes('session-not-found')) return '会话不存在或已被清理'
   if (raw.includes('no session write surface')) return '会话写面不可用（sessionPersistence 缺席）'
@@ -800,7 +801,7 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
               : await freezeSide.setFrozen(taskRef, null)
             if (!thawed.ok) {
               console.warn(`[task-fsm] wake freeze-side write FAILED taskRef=${taskRef} sessionId=${taskRef} reason=${thawed.reason}`)
-              writeJson(res, 500, { ok: false, error: wakeErrorText(`freeze-side write failed: ${thawed.reason}`) })
+              writeJson(res, 500, { ok: false, error: writeErrorText(`freeze-side write failed: ${thawed.reason}`) })
               return
             }
             writeJson(res, 200, { ok: true, woke: true, sessionId: taskRef, record: null })
@@ -829,7 +830,7 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
           : await freezeSide.setFrozen(sessionId, null)
         if (!thawed.ok) {
           console.warn(`[task-fsm] wake freeze-side write FAILED taskRef=${taskRef} sessionId=${sessionId} reason=${thawed.reason}`)
-          writeJson(res, 500, { ok: false, error: wakeErrorText(`freeze-side write failed: ${thawed.reason}`) })
+          writeJson(res, 500, { ok: false, error: writeErrorText(`freeze-side write failed: ${thawed.reason}`) })
           return
         }
         // 记录镜像（零 history, Wave 2 退役）: 只镜像 session 面 —— session
@@ -857,7 +858,7 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         // 裸英文 + 路由零日志。现在: 日志恒留痕（原始句）+ UI 一句中文。
         const raw = error instanceof Error ? error.message : String(error)
         console.warn(`[task-fsm] wake FAILED taskRef=${taskRef}: ${raw}`)
-        writeJson(res, 500, { ok: false, error: wakeErrorText(raw) })
+        writeJson(res, 500, { ok: false, error: writeErrorText(raw) })
       }
     },
   }
@@ -992,7 +993,11 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         }
         writeJson(res, 200, { ok: true, record: mirrored, queue: deriveQueue(mirrored) })
       } catch (error) {
-        writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        // 错误面批3 (session-write-serialize-1209): raw throws (写柄占用 busy
+        // 抛错正落此) — log the original, translate for the UI.
+        const raw = error instanceof Error ? error.message : String(error)
+        console.warn(`[task-fsm] freeze FAILED taskRef=${taskRef}: ${raw}`)
+        writeJson(res, 500, { ok: false, error: writeErrorText(raw) })
       }
     },
   }
@@ -1272,7 +1277,11 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         }
         writeJson(res, 200, { ok: true, record: resolvedRecord })
       } catch (error) {
-        writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        // 错误面批3 (session-write-serialize-1209): raw throws (写柄占用 busy
+        // 抛错正落此) — log the original, translate for the UI.
+        const raw = error instanceof Error ? error.message : String(error)
+        console.warn(`[task-fsm] freeze-control FAILED taskRef=${taskRef}: ${raw}`)
+        writeJson(res, 500, { ok: false, error: writeErrorText(raw) })
       }
     },
   }

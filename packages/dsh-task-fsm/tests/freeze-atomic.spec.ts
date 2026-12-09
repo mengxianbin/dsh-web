@@ -427,4 +427,33 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
       h.cleanup()
     }
   })
+
+  it('/freeze busy (写柄占用原样抛错) → 500 一句中文 + 路由响亮留痕（错误面批3 session-write-serialize-1209）', async () => {
+    const h = serve()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await seedDone(h.store)
+      h.side.state.set(SID, { control: 'auto', frozen: null })
+      // 存储层原样抛错的形态（attach 期写柄占用窗）。
+      h.side.freeze = () => Promise.reject(new Error(`session "${SID}" is already owned by an active write handle`))
+
+      const response = await fetchMock('/api/task-fsm/freeze', {
+        method: 'POST',
+        body: JSON.stringify({ taskRef: REF, reason: FREEZE_REASON, actor: 'row-menu' }),
+      }) as unknown as Response
+
+      expect(response.status).toBe(500)
+      const payload = await response.json() as { ok: boolean; error?: string }
+      expect(payload.ok).toBe(false)
+      // UI 一句中文（writeErrorText）, 不再是裸英文 storage 句。
+      expect(payload.error).toBe('会话正被其他写入方占用，请稍后重试')
+      // 日志恒留痕（原始英文句, 诊断零丢失）——旧路由 catch 是零日志。
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('freeze FAILED taskRef='))
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('already owned by an active write handle'))
+      // 抛错发生在写之前: 冻结态零残留。
+      expect(h.side.frozenOf(SID)).toBeNull()
+    } finally {
+      h.cleanup()
+    }
+  })
 })
