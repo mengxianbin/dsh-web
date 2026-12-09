@@ -6,9 +6,10 @@
  * One low-frequency tick reads system free memory with `os.freemem()` — a
  * cheap synchronous syscall, **no child process is ever started** (reading
  * memory by spawning a subprocess is the availability gate's anti-pattern):
- *   · free < 进场线 800M, held ≥ 时间轴 30s  →  the freeze leg (the E7 cell's
- *     record-face effects: D 轴 frozen mark, cause `quota-wait`), written
- *     session-side by `freezeSide.freeze` since 分期 3 (E7 零发射);
+ *   · free < 进场线 800M, held ≥ 时间轴 30s  →  the freeze leg (record-face
+ *     mirror: D 轴 frozen mark, cause `quota-wait`), written session-side by
+ *     `freezeSide.freeze` since 分期 3 (E7 零发射; 记录生命周期格判已退役 =
+ *     freeze-gate-retire-1209 — 准入只剩绑定会话 + §6.2 豁免);
  *   · 800M–1600M 中带 (dead band)  →  no action at all (新照常、旧排队);
  *   · free ≥ 唤醒线 1600M, held ≥ 30s  →  the wake leg (`quota-free`, §3.3
  *     唤醒两触发), written session-side by `freezeSide.setFrozen(id, null)`
@@ -68,7 +69,6 @@
 import { performance } from 'node:perf_hooks'
 import { freemem, totalmem } from 'node:os'
 import { deriveQueue } from '../core/queue.ts'
-import { cellFor } from '../core/table.ts'
 import type { FsmFile, FreezeControl } from '../core/schema.ts'
 import type { FsmStore } from './store.ts'
 import { readAttentionTable, type AttentionTable } from './freeze-permission.ts'
@@ -473,10 +473,10 @@ export class MemFloorWatcher {
       for (const taskRef of take) {
         const record = file.tasks[taskRef]
         const sessionId = record.session?.id ?? ''
-        // 格判 byte-parity（老 E7 经状态机转移的同一格拒）——表留、发射停：
-        // cell 不是 transfer = 这行这拍不冻（与旧行为逐字同）。
-        const cell = cellFor(record.state, 'E7')
-        if (sessionId === '' || cell === undefined || cell.kind !== 'transfer') continue
+        // 格判退役 (freeze-gate-retire-1209, 判据源 = ask `retire-e7-gate`「全退」):
+        // 记录生命周期（老 E7 `cellFor` + isFreezeEligible 的 state 资格）不再挡
+        // 自动冻 —— 准入只剩「有绑定会话」+ §6.2 权限表/档位豁免（豁免恒前置不变）。
+        if (sessionId === '') continue
         const reason = `内存让路：FreeMB ${Math.round(free / MB)} < 进场线 ${Math.round(ENTER_LINE_BYTES / MB)}M（mem-floor watcher${deepValve ? '·深线阀' : ''}）`
         // 冻结态单源 = 会话侧（一记整值；机冻不带档位参数 ⇒ 不动三态）。
         // tick 是同步面 ⇒ 写面 fire-and-forget，失败响亮留痕、下拍再判。
@@ -484,10 +484,9 @@ export class MemFloorWatcher {
           `freeze taskRef=${taskRef} sessionId=${sessionId}`,
           this.freezeSide.freeze(sessionId, reason, undefined, 'mem-reclaim'),
         )
-        // 记录镜像（零 history 结构镜像，badge/composer 等现读者靠它活，Wave 2 后退役）：
-        // 老 E7 的记录面效果 —— session.mode frozen + cause quota-wait + 队列重算 ——
-        // 除 history 行外逐字保留（⛔ 无 history 行）。
-        if (cell.to !== 'dynamic') record.state = cell.to
+        // 记录镜像（零 history 结构镜像，badge/composer 等现读者靠它活，Wave 2 后退役）:
+        // 只镜像 session 面 —— session.mode frozen + cause quota-wait + 队列重算；
+        // ⛔ 不再改写 record.state（格判退役同批：冻结与任务生命周期解耦）。
         record.session = { id: sessionId, mode: 'frozen', reason }
         record.cause = 'quota-wait'
         record.queue = deriveQueue(record).tier
@@ -529,15 +528,16 @@ export class MemFloorWatcher {
     for (const taskRef of orderedWake.slice(0, 1)) {
       const record = file.tasks[taskRef]
       const sessionId = record.session?.id ?? ''
-      // 格判 byte-parity（老 E4 经状态机转移的同一格拒）：表留、发射停。
-      const cell = cellFor(record.state, 'E4')
-      if (sessionId === '' || cell === undefined || cell.kind !== 'transfer') continue
-      // 置醒单源 = 会话侧清冻（幂等）；记录镜像同拍清两处（mode → active、reason 清空）。
+      // 格判退役 (freeze-gate-retire-1209, 判据源 = ask `retire-e7-gate`「全退」):
+      // 老 E4 `cellFor` 撤除 —— 醒的准入就是上面 wakeTargets 的会话侧三问
+      // （cause quota-wait ∧ mode frozen/locked ∧ 非 human-freeze），与任务生命周期
+      // 解耦；⛔ 记录镜像不再改写 record.state（与冻腿对称，防「冻得进醒不出」）。
+      if (sessionId === '') continue
+      // 置醒单源 = 会话侧清冻（幂等）；记录镜像同拍只清 session 面（mode → active、reason 清空）。
       this.writeFreezeSide(
         `wake taskRef=${taskRef} sessionId=${sessionId}`,
         this.freezeSide.setFrozen(sessionId, null),
       )
-      if (cell.to !== 'dynamic') record.state = cell.to
       record.session = { id: sessionId, mode: 'active', reason: '' }
       // 老 E4 只清冻结标，不动 cause（`quota-free` 保留配额因、`prereq` 归 E6 腿）。
       record.queue = deriveQueue(record).tier

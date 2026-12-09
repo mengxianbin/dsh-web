@@ -37,11 +37,12 @@ export type AttentionTable = Readonly<Record<string, SessionClass>>
 /**
  * §6.2 选行判据: may the machine auto-freeze this record right now?
  *
- * Pure — no file, no clock, no event. The E7 loop calls it per candidate
- * row AFTER its own state/session checks; a `false` answer means the row
- * keeps its current state (no history, no write).
- * @param record - the candidate task record (caller already checked
- *   `state === 'active'` and an active bound session).
+ * Pure — no file, no clock, no event. The freeze pass calls it per candidate
+ * row AFTER its own session checks; a `false` answer means the row keeps its
+ * current state (no history, no write).
+ * @param record - the candidate task record (caller already checked an
+ *   active bound session; record lifecycle state no longer gates —
+ *   freeze-gate-retire-1209).
  * @param attention - the session-class table for this tick.
  * @param declaredScopes - keys of `file.scopes` (人开 scope 声明).
  * @returns true only for a bot-class session inside a declared scope.

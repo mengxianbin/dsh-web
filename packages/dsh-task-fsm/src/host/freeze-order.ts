@@ -91,7 +91,9 @@ export function isFreezeEligible(
   declaredScopes: ReadonlySet<string>,
   ctx: FreezeOrderContext,
 ): boolean {
-  if (record.state !== 'active') return false // E7 only applies from active (table 三分)
+  // 记录生命周期资格退役 (freeze-gate-retire-1209): `state !== 'active' → false`
+  // （老 E7 只从 active 转移）撤除 —— 自动冻准入只看会话侧与 §6.2 豁免，
+  // 任务记到哪一格与这个进程占不占内存无关。
   if (record.session?.mode !== 'active' || record.session.id === '') return false // already frozen/locked or session-less
   const control = ctx.sessionControl?.(record.session?.id)
   if (control === 'human-thaw') return false // §6.4 三态: 豁免期不入自动冻列（A案单源读口）

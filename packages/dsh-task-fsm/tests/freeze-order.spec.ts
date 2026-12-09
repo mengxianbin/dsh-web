@@ -69,7 +69,7 @@ afterEach(() => {
 })
 
 describe('冻结序 freezeOrder（§6.6.3 D14：持闸者 → 运行中 → 空闲，组内足迹降序）', () => {
-  it('豁免恒前置于排序：human / human-thaw / grace / 非 active 行先被滤掉', () => {
+  it('豁免恒前置于排序：human / human-thaw / grace 先被滤掉（生命周期状态不再挡 — freeze-gate-retire-1209）', () => {
     const rows: FreezeRow[] = [
       row('t-human', 'session-human'),
       row('t-thaw', 'session-a'),
@@ -83,7 +83,8 @@ describe('冻结序 freezeOrder（§6.6.3 D14：持闸者 → 运行中 → 空�
       // 三态档位单源 = 会话侧读口（记录侧残值兜底已随 Wave 2 下岗 = 偏离④）。
       sessionControl: (sid) => (sid === 'session-a' ? 'human-thaw' : undefined),
     }))
-    expect(order).toEqual(['t-ok']) // 足迹再大，豁免行也进不了排序
+    // t-backlog 只是任务记在 backlog，会话活着就照常入列（格判退役）；豁免三行仍进不了排序。
+    expect(order).toEqual(['t-backlog', 't-ok'])
   })
 
   it('持闸者排头 → 运行中按足迹降序 → 空闲按足迹降序；taskRef 定序兜底', () => {
@@ -115,6 +116,10 @@ describe('冻结序 freezeOrder（§6.6.3 D14：持闸者 → 运行中 → 空�
     expect(isFreezeEligible(record('t-x', 'session-a'), ATTENTION, SCOPES, ctx({ sessionControl: () => 'human-freeze' }))).toBe(true) // human-freeze 只挡唤醒，不挡冻结（读口单源）
     // 残值兜底已下岗（裁决：偏离④）：record.freezeControl 不再参与豁免判定。
     expect(isFreezeEligible(record('t-x', 'session-a', { freezeControl: 'human-thaw' }), ATTENTION, SCOPES, ctx())).toBe(true)
+    // 格判退役 (freeze-gate-retire-1209): 记录生命周期不再挡自动冻资格；无会话仍出局。
+    expect(isFreezeEligible(record('t-x', 'session-a', { state: 'done' }), ATTENTION, SCOPES, ctx())).toBe(true)
+    expect(isFreezeEligible(record('t-x', 'session-a', { state: 'backlog' }), ATTENTION, SCOPES, ctx())).toBe(true)
+    expect(isFreezeEligible(record('t-x', 'session-a', { state: 'done', session: undefined }), ATTENTION, SCOPES, ctx())).toBe(false)
   })
 })
 

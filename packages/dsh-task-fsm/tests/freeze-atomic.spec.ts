@@ -16,6 +16,12 @@
  * pins the exact path `tests/freeze-atomic.spec.ts` — a `.tsx` rename would
  * break the acceptance command itself.
  *
+ * freeze-gate-retire-1209 (格判退役) re-judged three cases below: the `done`
+ * record's 人冻 now SUCCEEDS (the route no longer consults the retired E7
+ * cell — 判据源 = ask `retire-e7-gate`「全退」), the half-open retry lands, and
+ * the persistent-failure face is sampled through the remaining loud refusal
+ * (409 already-frozen on the session-side single source).
+ *
  * test-standards-allow: dsh-task-fsm machine-behavior fixture — no user role
  * exists for a loopback route contract (bdd-title would be fiction).
  */
@@ -121,8 +127,9 @@ async function seedActive(): Promise<void> {
 
 /**
  * seedActive → E8 with all-green readings through the acceptance-gate writer:
- * the record lands `done` — the reported half-open incident's state, whose E7
- * cell is `na『非排队态』` (⛔ 格判零改, this fixture only exercises it).
+ * the record lands `done` — the reported incident's state. Its E7 cell in the
+ * table is still `na『非排队态』`, but freeze-gate-retire-1209 retired that gate
+ * in the routes: this fixture now exercises the PASS face (判据①).
  */
 async function seedDone(store: FsmStore): Promise<void> {
   await seedActive()
@@ -184,16 +191,15 @@ afterEach(() => {
 })
 
 describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / 同不落', () => {
-  it('done 记录点人冻 → 409 格判落在任何一写之前: control 与 frozen 同不落, 失败零残留', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  it('done 记录点人冻 → 200 同落 control + frozen, 镜像不改 state（判据① 格判退役 freeze-gate-retire-1209）', async () => {
     const h = serve()
     try {
-      // Given a `done` record bound to `SID`, its E7 cell is `na『非排队态』`.
+      // Given a `done` record bound to `SID` — table cell still `na『非排队态』`,
+      // but the route no longer consults it (格判退役).
       await seedDone(h.store)
       installSummary({ [SID]: { freezeControl: 'auto', frozen: null, freezeEnabled: true } })
       render(createElement(FsmTriStateButton, { sessionId: SID }))
       await flush()
-      const ledgerBefore = readFileSync(h.statePath, 'utf8')
 
       // When the row's 人冻 pick fires
       const items = await openMenu()
@@ -202,18 +208,28 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
       })
       await flush()
 
-      // Then the refusal is loud and NO write of any kind happened.
-      const alert = onlyAlert()
-      expect(alert.textContent).toContain('操作失败')
-      expect(alert.textContent).toContain('非排队态')
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('freeze REFUSED status=409'))
+      // Then ONE freeze-side write carries both dims — no failure face at all.
+      expect(bodyOf('/api/task-fsm/freeze')).toEqual({
+        taskRef: REF,
+        reason: FREEZE_REASON,
+        actor: 'row-menu', // 分期④ 审计留痕的调用面随本体走
+      })
       expect(urls()).not.toContain('/api/task-fsm/freeze-control') // ① 客户端先行档位写已撤除
-      expect(h.side.setControlCalls).toEqual([]) // 档位不得单独落地
-      expect(h.side.freezeCalls).toEqual([]) // 冻结本体也没落（格判在写之前）
-      expect(h.side.state.get(SID)?.control ?? null).toBeNull()
-      expect(h.side.state.get(SID)?.frozen ?? null).toBeNull()
-      expect(readFileSync(h.statePath, 'utf8')).toBe(ledgerBefore) // FSM 账本零写
-      expect(screen.getAllByRole('menu')).toHaveLength(1) // 菜单保持开, 可重试
+      expect(h.side.setControlCalls).toEqual([])
+      expect(h.side.freezeCalls).toHaveLength(1)
+      expect(h.side.freezeCalls[0]).toMatchObject({ sessionId: SID, control: 'human-freeze', actor: 'row-menu' })
+      expect(h.side.state.get(SID)?.control).toBe('human-freeze')
+      expect(h.side.state.get(SID)?.frozen).toEqual({ mode: 'frozen', reason: FREEZE_REASON })
+      expect(screen.queryByRole('alert')).toBeNull() // 成功 = 无失败提示
+      expect(screen.queryByRole('menu')).toBeNull() // 成功关菜单
+      // Raw-ledger proof: mirror landed session-side AND `state` stayed `done`
+      // (⛔ 不再被 cell.to 改写 — 生命周期与冻结解耦).
+      const ledger = JSON.parse(readFileSync(h.statePath, 'utf8')) as {
+        tasks: Record<string, { state: string; session?: { mode?: string }; cause?: string }>
+      }
+      expect(ledger.tasks[REF]?.state).toBe('done')
+      expect(ledger.tasks[REF]?.session?.mode).toBe('frozen')
+      expect(ledger.tasks[REF]?.cause).toBe('quota-wait')
     } finally {
       h.cleanup()
     }
@@ -222,7 +238,7 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
   it('active 记录点人冻 → 一记写同落 control + frozen (setControlCalls 零调用)', async () => {
     const h = serve()
     try {
-      // Given an `active` record — the only E7 transfer cell (⛔ 格判零改).
+      // Given an `active` record — same pass face as `done` since 格判退役.
       await seedActive()
       installSummary({ [SID]: { freezeControl: 'auto', frozen: null, freezeEnabled: true } })
       render(createElement(FsmTriStateButton, { sessionId: SID }))
@@ -254,11 +270,11 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
     }
   })
 
-  it('半开态（档位 human-freeze 已落、没冻着）点人冻不再静默 no-op — 照样打 POST /freeze 并响亮', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  it('半开态（档位 human-freeze 已落、没冻着）点人冻不再静默 no-op — 照样打 POST /freeze 并成功同落', async () => {
     const h = serve()
     try {
-      // Given the reported incident's shape: gear says 人冻, session is NOT frozen.
+      // Given the reported incident's shape: gear says 人冻, session is NOT
+      // frozen, record is `done` (the shape that used to 409 on the retired gate).
       await seedDone(h.store)
       installSummary({ [SID]: { freezeControl: 'human-freeze', frozen: null, freezeEnabled: true } })
       render(createElement(FsmTriStateButton, { sessionId: SID }))
@@ -272,14 +288,15 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
       })
       await flush()
 
-      // Then the pick RETRIES the freeze and answers loudly instead of doing nothing.
+      // Then the pick RETRIES the freeze and LANDS it (格判退役: done 不再 409).
       expect(urls().filter((u) => u === '/api/task-fsm/freeze')).toHaveLength(1)
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('freeze REFUSED status=409'))
-      expect(onlyAlert().textContent).toContain('非排队态')
-      expect(h.side.freezeCalls).toEqual([]) // 仍然零写（格判在写之前）
-      // 半开态是夹具造的**读面**（summary 那一格）；服务端这一侧本次一写未落。
-      expect(h.side.state.get(SID)?.control ?? null).toBeNull()
-      expect(h.side.state.get(SID)?.frozen ?? null).toBeNull()
+      expect(h.side.freezeCalls).toHaveLength(1)
+      expect(h.side.freezeCalls[0]).toMatchObject({ sessionId: SID, control: 'human-freeze', actor: 'row-menu' })
+      expect(h.side.state.get(SID)?.control).toBe('human-freeze')
+      expect(h.side.state.get(SID)?.frozen).toEqual({ mode: 'frozen', reason: FREEZE_REASON })
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(h.store.load().tasks[REF]?.state).toBe('done') // 生命周期 state 不动
     } finally {
       h.cleanup()
     }
@@ -290,6 +307,9 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
     const h = serve()
     try {
       await seedDone(h.store)
+      // 格判退役后这条链上剩下的响亮拒绝 = 会话侧已冻再冻（409 already frozen）:
+      // 服务端真冻着、读面却说没冻 —— 取样口换源, 失败可见判据②不变。
+      h.side.state.set(SID, { control: null, frozen: { mode: 'frozen', reason: '夹具预冻' } })
       installSummary({ [SID]: { freezeControl: 'auto', frozen: null, freezeEnabled: true } })
       render(createElement(FsmTriStateButton, { sessionId: SID }))
       await flush()
@@ -301,7 +321,8 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
       })
       await flush()
       expect(screen.getAllByRole('menu')).toHaveLength(1)
-      expect(onlyAlert().textContent).toContain('非排队态')
+      expect(onlyAlert().textContent).toContain('操作失败')
+      expect(onlyAlert().textContent).toContain('already frozen')
 
       // When the dropdown closes (outside press), Then the SAME line persists on the row.
       fireEvent.mouseDown(document.body)
@@ -309,7 +330,7 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
       expect(screen.queryByRole('menu')).toBeNull()
       const kept = onlyAlert()
       expect(kept.textContent).toContain('操作失败')
-      expect(kept.textContent).toContain('非排队态')
+      expect(kept.textContent).toContain('already frozen')
       expect(kept.closest('[role="menu"]')).toBeNull() // 不在菜单里 = 菜单外持久文案
 
       // And when the user reopens the menu to retry, the stale line clears.
@@ -317,6 +338,34 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
       await flush()
       expect(screen.getAllByRole('menu')).toHaveLength(1)
       expect(screen.queryByRole('alert')).toBeNull()
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('/wake: done 记录冻着 → 200 且 record.state 逐字不变（判据② 格判退役 freeze-gate-retire-1209）', async () => {
+    const h = serve()
+    try {
+      await seedDone(h.store)
+      const before = h.store.load().tasks[REF]
+      expect(before?.state).toBe('done')
+      const historyBefore = before?.history.length ?? -1
+      // 会话侧已冻（冻腿落的单源形态）。
+      h.side.state.set(SID, { control: 'human-freeze', frozen: { mode: 'frozen', reason: FREEZE_REASON } })
+
+      const response = await fetchMock('/api/task-fsm/wake', {
+        method: 'POST',
+        body: JSON.stringify({ taskRef: REF, trigger: 'quota-free' }),
+      }) as unknown as Response
+
+      // Then the wake answers on the session-side question alone (冻着才许醒).
+      expect(response.status).toBe(200)
+      expect(h.side.setFrozenCalls).toEqual([{ sessionId: SID, frozen: null }])
+      expect(h.side.frozenOf(SID)).toBeNull()
+      const after = h.store.load().tasks[REF]
+      expect(after?.state).toBe('done') // ⛔ 逐字不变（cell.to 回写随格判退役撤除）
+      expect(after?.session?.mode).toBe('active') // 镜像只清 session 面
+      expect(after?.history).toHaveLength(historyBefore) // 零 history 追加（零 E 发射）
     } finally {
       h.cleanup()
     }

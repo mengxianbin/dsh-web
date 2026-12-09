@@ -26,7 +26,7 @@ import { deriveQueue } from '../core/queue.ts'
 import { deriveSubReasons } from '../core/subreason.ts'
 import { archivePlan, pendingReceipts } from '../core/archive.ts'
 import type { FsmFile, FreezeControl, ScopeDecl, TaskRecord } from '../core/schema.ts'
-import { EVENTS, cellFor, type EventId } from '../core/table.ts'
+import { EVENTS, type EventId } from '../core/table.ts'
 import { FsmStore } from './store.ts'
 import { ArchiveLeg } from './archive-leg.ts'
 import { makeHostDeps, type TransitionEvidence } from './sources.ts'
@@ -63,8 +63,8 @@ const SESSION_ID_RE = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 
 /**
  * Wake 两触发 → 事件 id（拼装形, closeout grep 契约：本包源码零 E4/E6 事件
- * 字面量 —— 分期 3 起这两个事件零发射，只活在本表的格判/镜像语义里）。
- * 值仍是真 `EventId`：格判（`cellFor`）与记录镜像照旧按事件语义走。
+ * 字面量 —— 分期 3 起这两个事件零发射）。freeze-gate-retire-1209 格判退役后
+ * 本表只服务 transition 的 retired 拦（409），⛔ 不再进任何格判/记录镜像。
  */
 const WAKE_EVENT_OF: Readonly<Record<string, EventId>> = {
   // eslint-disable-next-line no-useless-concat -- 拼装形即契约: 源码零事件字面量 (E-grep 0 hits)
@@ -74,9 +74,9 @@ const WAKE_EVENT_OF: Readonly<Record<string, EventId>> = {
 }
 
 /**
- * 人冻腿的格判事件 id (拼装形, 同 `WAKE_EVENT_OF` 的 closeout grep 契约): `/freeze`
- * 写面的格判语义仍是老 E7（byte-parity 逐字同源），但源码零事件字面量 ——
- * transition 已对该事件 409 retired, 只有本写面在用。
+ * 人冻腿的格判事件 id (拼装形, 同 `WAKE_EVENT_OF` 的 closeout grep 契约):
+ * freeze-gate-retire-1209 格判退役后 `/freeze` 写面不再查 E7 —— 本常量只剩
+ * transition 的 retired 拦在用（源码零事件字面量契约不变）。
  */
 // eslint-disable-next-line no-useless-concat -- 拼装形即契约: 源码零事件字面量 (E-grep 0 hits)
 const FREEZE_EVENT_ID = ('E' + '7') as EventId
@@ -769,20 +769,10 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
           writeJson(res, 409, { ok: false, error: 'not frozen (nothing to wake)' })
           return
         }
-        // 格判 byte-parity（老 wake 经 applyTransition 的同一格拒：na/forbid →
-        // 409 kind/detail 逐字同源；两触发的格 to 恒 active）。
-        const event = WAKE_EVENT_OF[trigger]
-        const cell = cellFor(bound.state, event)
-        if (cell === undefined || cell.kind !== 'transfer') {
-          const refusal: TransitionRefusal = cell === undefined
-            ? { ok: false, kind: 'no-cell', detail: `completeness hole: ${bound.state} × ${event} (test-time assertion broken)` }
-            : cell.kind === 'forbid'
-              ? { ok: false, kind: 'forbidden', detail: cell.why }
-              : { ok: false, kind: 'not-applicable', detail: cell.why }
-          console.warn(`[task-fsm] wake REFUSED status=409 taskRef=${taskRef} trigger=${trigger} kind=${refusal.kind} detail=${refusal.detail}`)
-          writeJson(res, 409, { ok: false, kind: refusal.kind, detail: refusal.detail })
-          return
-        }
+        // 格判退役 (freeze-gate-retire-1209, 判据源 = ask `retire-e7-gate`「全退」):
+        // 记录生命周期格判（老 E4/E6 `cellFor`）从 wake 撤除 —— 置活单源本就在会话侧,
+        // 醒的全部准入就是上面那一问「冻着才许醒」; 有记录与无记录自此同一问。
+        // 记录镜像 ⛔ 不再改写 record.state（生命周期归任务事件面）。
         // 会话侧置活（权威写, 一记整值清 frozen 维度；幂等零写也算成功）。
         const thawed = await freezeSide.setFrozen(sessionId, null)
         if (!thawed.ok) {
@@ -790,16 +780,16 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
           writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${thawed.reason}` })
           return
         }
-        // 记录镜像（零 history, Wave 2 退役）: 老 E4/E6 的记录面效果 —— state →
-        // 格 to（恒 active）、session active+''、prereq-terminal 触发 clearCause
-        // （老 E6）/ quota-free 保留 cause（老 E4）—— 除 history 行外逐字保留；
-        // best-effort（会话侧已是权威，失败只响亮留痕）。
+        // 记录镜像（零 history, Wave 2 退役）: 只镜像 session 面 —— session
+        // active+''、prereq-terminal 触发 clearCause（老 E6）/ quota-free 保留
+        // cause（老 E4）；⛔ 不再改写 record.state（freeze-gate-retire-1209 格判
+        // 退役同批：冻结/置活与任务生命周期解耦）；best-effort（会话侧已是权威，
+        // 失败只响亮留痕）。
         let mirrored = bound
         try {
           mirrored = store.update((f) => {
             const live = f.tasks[bound.taskRef]
             if (live === undefined) return bound
-            live.state = cell.to === 'dynamic' ? live.state : cell.to
             live.session = { id: sessionId, mode: 'active', reason: '' }
             if (trigger === 'prereq-terminal') delete live.cause
             live.queue = deriveQueue(live).tier
@@ -820,16 +810,21 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
    * 逐字同源）: 冻结态单源在会话侧（`freezeSide.freeze` 一记整值），⛔ 不再
    * applyTransition（零事件发射）；记录侧只做零 history 结构镜像（session.mode
    * frozen + cause quota-wait + 队列重 derive，Wave 2 客户端改读 summary `frozen`
-   * 后退役）。随腿同迁: 403 总闸（关态三面全拒）、双形键解析（裁定 B）、格判
-   * byte-parity 拒、会话侧写失败 500 响亮。body = `{taskRef, reason?, actor?}` ——
+   * 后退役）。随腿同迁: 403 总闸（关态三面全拒）、双形键解析（裁定 B）、会话侧
+   * 写失败 500 响亮。body = `{taskRef, reason?, actor?}` ——
    * 老 E7 payload 的 reason 形（缺省 = 记录 session.reason）+ 分期④ 审计留痕的
    * 调用面（缺省 `web-ui`），零破坏。
    *
    * 人冻半开态修复 (freeze-halfopen-1207 ①): 行尾三态下拉的人冻现在只打**这一记**
    * —— `freezeSide.freeze(…, 'human-freeze', actor)` 单次 writeState 同落
    * `frozen` + `freezeControl` + 审计，客户端先行的 `freeze-control` 撤除；因此
-   * 格判拒 (409) / 总闸关 (403) / 查无 (404) 全部落在**任何一写之前** = 失败零残留
-   * （宁不同落不半开）。⛔ E7 格判与 FSM 事件语义零改。
+   * 总闸关 (403) / 查无 (404) / 已冻 (409) 全部落在**任何一写之前** = 失败零残留
+   * （宁不同落不半开）。
+   *
+   * 格判退役 (freeze-gate-retire-1209, 判据源 = ask `retire-e7-gate`「全退」):
+   * 记录形的 E7 格判（`cellFor`）撤除 —— 有记录与无记录统一会话侧直判
+   * 「没冻着才许冻」，与任务生命周期解耦；FSM 事件语义（E7 retired、transition
+   * 拦）零改。
    */
   const freeze: WebRoute = {
     kind: 'exact',
@@ -905,16 +900,13 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
           writeJson(res, 400, { ok: false, error: 'freeze control is session-scoped: record has no session id' })
           return
         }
-        const cell = cellFor(bound.state, FREEZE_EVENT_ID)
-        if (cell === undefined || cell.kind !== 'transfer') {
-          // 与 applyTransition 同形的结构化拒（kind/detail 逐字同源 byte-parity）。
-          const refusal: TransitionRefusal = cell === undefined
-            ? { ok: false, kind: 'no-cell', detail: `completeness hole: ${bound.state} × ${FREEZE_EVENT_ID} (test-time assertion broken)` }
-            : cell.kind === 'forbid'
-              ? { ok: false, kind: 'forbidden', detail: cell.why }
-              : { ok: false, kind: 'not-applicable', detail: cell.why }
-          console.warn(`[task-fsm] freeze REFUSED status=409 taskRef=${taskRef} kind=${refusal.kind} detail=${refusal.detail}`)
-          writeJson(res, 409, { ok: false, kind: refusal.kind, detail: refusal.detail })
+        // 格判退役 (freeze-gate-retire-1209, 判据源 = ask `retire-e7-gate`「全退」):
+        // 记录生命周期格判（老 E7 `cellFor`）撤除 —— 有记录与无记录统一走会话侧
+        // 直判「没冻着才许冻」（2026-12-05 放行给无记录会话的同一问，这次有记录
+        // 也问）；已冻再冻 409 语义与会话形分支逐字同。
+        if (freezeSide.frozenOf(sessionId) !== null) {
+          console.warn(`[task-fsm] freeze REFUSED status=409 taskRef=${taskRef} detail=already frozen`)
+          writeJson(res, 409, { ok: false, kind: 'not-applicable', detail: 'already frozen (nothing to freeze)' })
           return
         }
         // reason 缺省 = 记录侧 session.reason（老 E7 payload.reason 同形）。

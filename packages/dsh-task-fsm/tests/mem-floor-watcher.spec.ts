@@ -223,7 +223,7 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
     expect(store.load().tasks['t-freeze'].history).toHaveLength(0)
   })
 
-  it('only active session-bearing rows freeze; backlog/deferred/blocked/terminal stay untouched', () => {
+  it('生命周期状态不再挡自动冻；已冻/无会话行仍出局 (freeze-gate-retire-1209)', () => {
     seed([
       record('t-backlog', { state: 'backlog', session: { id: 's1', mode: 'active', reason: '' } }),
       record('t-deferred', { state: 'deferred', cause: 'prereq-unruled', session: { id: 's2', mode: 'frozen', reason: '等前置' } }),
@@ -232,22 +232,27 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
       record('t-nosession', { session: undefined }),
       record('t-active', { session: { id: 's5', mode: 'active', reason: '' } }),
     ])
-    free = BELOW
+    free = 300 * MB // 深线阀 = 当拍全冻（时间轴旁路，一拍看全集，免去逐拍取头）
 
-    const info = tickSustained(makeWatcher())
-    expect(info.frozen).toEqual(['t-active'])
+    const info = makeWatcher().tick() // 第一拍即动作（深线阀不需要满轴）
+    // 有绑定会话且没冻着的行全进 —— backlog/blocked/done 不再被记录状态挡
+    expect(info.frozen).toEqual(['t-active', 't-backlog', 't-blocked', 't-done'])
+    expect(freezeSide.freezeCalls.map((call) => call.sessionId).sort()).toEqual(['s1', 's3', 's4', 's5'])
     const file = store.load()
-    expect(file.tasks['t-backlog'].history).toHaveLength(0)
-    expect(file.tasks['t-deferred'].history).toHaveLength(0)
-    expect(file.tasks['t-blocked'].history).toHaveLength(0)
-    expect(file.tasks['t-done'].history).toHaveLength(0)
-    expect(file.tasks['t-nosession'].history).toHaveLength(0)
+    // 出局两行: 已冻（session.mode frozen，幂等跳过）与无会话
+    expect(file.tasks['t-deferred'].session?.mode).toBe('frozen') // 原样（本拍没碰它）
     expect(file.tasks['t-nosession'].session?.mode).not.toBe('frozen') // session-less rows never freeze
+    // 镜像⛔ 不改写 record.state（格判退役同批: 冻结与任务生命周期解耦）
+    expect(file.tasks['t-backlog'].state).toBe('backlog')
+    expect(file.tasks['t-blocked'].state).toBe('blocked')
+    expect(file.tasks['t-done'].state).toBe('done')
+    expect(file.tasks['t-active'].state).toBe('active')
+    expect(file.tasks['t-done'].history).toHaveLength(0) // 零 E 发射（事件集 diff = 0）
   })
 })
 
 describe('唤醒边界（⛔ 不动唤醒两触发语义）', () => {
-  it('quota recovery never wakes a prereq-frozen deferred row (E4 is na there)', () => {
+  it('quota recovery never wakes a prereq-frozen deferred row (cause 不是 quota-wait — 醒只看会话侧三问, 格判已退役)', () => {
     seed([
       record('t-prereq', { state: 'deferred', cause: 'prereq-unruled', session: { id: 's2', mode: 'frozen', reason: '等前置' } }),
       record('t-quota', { session: { id: 's1', mode: 'frozen', reason: '内存地板' }, cause: 'quota-wait' }),
@@ -388,11 +393,13 @@ describe('反例机检（spawn 子进程读内存 / 新增 E 事件 → 打回�
     expect(WATCHER_SRC).not.toMatch(/exec(?:Sync|File)?\s*\(/)
   })
 
-  it('the watcher only ever touches the existing E7 and E4 cells (zero emission)', () => {
+  it('the watcher consults NO E cell at all (zero emission; 格判退役 freeze-gate-retire-1209)', () => {
     const emitted = [...WATCHER_SRC.matchAll(/'(E\d+)'/g)].map((m) => m[1])
-    expect(new Set(emitted)).toEqual(new Set(['E7', 'E4']))
-    // 分期 3 (freeze-exit-fsm-1203) 停发门: 两腿⛔ 不再走状态机转移 —— 只做
-    // 格判 + 会话侧写面 + 零 history 结构镜像。
+    // 格判退役后源码零事件字面量 = 两腿连格判都不再查（比「只查不发」更强的零发射自证）。
+    expect(emitted).toEqual([])
+    expect(WATCHER_SRC).not.toMatch(/cellFor\s*\(/)
+    // 分期 3 (freeze-exit-fsm-1203) 停发门: 两腿⛔ 不走状态机转移 —— 只有
+    // 会话侧写面 + 零 history 结构镜像。
     expect(WATCHER_SRC).not.toMatch(/applyTransition\s*\(/)
     expect(WATCHER_SRC).not.toMatch(/from '\.\.\/core\/fsm\.ts'/)
   })
