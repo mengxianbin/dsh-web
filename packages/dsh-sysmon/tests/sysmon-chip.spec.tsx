@@ -48,6 +48,41 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
+/**
+ * jsdom has no layout, so the controlled Tooltip can neither size its bubble
+ * nor tell a mouse from a touch (2026-12-09 row C: every sysmon seat now rides
+ * `@deepseek-ai/dsh-client-ui-primitives` instead of a native `title`). Hand
+ * it a fixed bubble box and a hover-capable pointer, exactly as the primitives'
+ * own spec does.
+ */
+function stubTooltipGlobals(): void {
+  vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })))
+  vi.stubGlobal('ResizeObserver', class implements ResizeObserver {
+    constructor(private readonly callback: ResizeObserverCallback) {}
+    observe(target: Element): void {
+      const size: ResizeObserverSize = { inlineSize: 160, blockSize: 24 }
+      this.callback([{
+        target,
+        borderBoxSize: [size],
+        contentBoxSize: [size],
+        devicePixelContentBoxSize: [size],
+        contentRect: new DOMRect(0, 0, size.inlineSize, size.blockSize),
+      }], this)
+    }
+    unobserve(): void {}
+    disconnect(): void {}
+  })
+}
+
+/** Enter a hover the Tooltip reacts to AND the chip's freeze ref reacts to. */
+function hoverIn(element: Element): void {
+  fireEvent.mouseEnter(element)
+}
+
+function hoverOut(element: Element): void {
+  fireEvent.mouseLeave(element)
+}
+
 describe('SysmonChip', () => {
   it('renders the three rounded read-outs from the host payload', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({
@@ -155,10 +190,14 @@ describe('SysmonChip', () => {
     expect(screen.getByText('12%')).toBeTruthy()
   })
 
-  it('freezes the title while hovered so the 1s payload tick never flickers the tooltip', async () => {
+  it('freezes the chip tooltip while hovered so the 1s payload tick never flickers it', async () => {
     // Bug (2026-10-28): the native tooltip is dismissed whenever `title` is
     // rewritten under the pointer, so a per-second payload made it blink
-    // once a second. The snapshot must hold for the whole hover.
+    // once a second. Row C moved the chip onto a controlled Tooltip (no
+    // native `title` left to blink), but the frozen-snapshot contract that
+    // bug was fixed for is unchanged: the label holds for the whole hover and
+    // resumes from the latest payload on leave.
+    stubTooltipGlobals()
     let call = 0
     vi.stubGlobal('fetch', vi.fn(async () => {
       call += 1
@@ -167,16 +206,24 @@ describe('SysmonChip', () => {
     }))
     render(<SysmonChip t={makeTranslate()} />)
     const chip = await screen.findByLabelText(zh['chip.aria'])
-    await waitFor(() => expect(chip.getAttribute('title')).toContain('8.9'))
-    fireEvent.mouseEnter(chip)
+    // The native `title` is gone: the bubble is a portaled, controlled node.
+    expect(chip.getAttribute('title')).toBeNull()
+    await waitFor(() => expect(screen.getByText('12%')).toBeTruthy())
+    hoverIn(chip)
+    const bubble = await screen.findByRole('tooltip')
+    expect(bubble.parentElement).toBe(document.body)
+    await waitFor(() => expect(bubble.textContent).toContain('8.9'))
     // Poll tick #2 lands mid-hover (memDetail would change 8.9 → 9.3).
     await new Promise((resolve) => setTimeout(resolve, 1_100))
     expect(call).toBeGreaterThanOrEqual(2)
-    expect(chip.getAttribute('title')).toContain('8.9')
-    expect(chip.getAttribute('title')).not.toContain('9.3')
-    // Leave resumes the live title from the latest payload.
-    fireEvent.mouseLeave(chip)
-    expect(chip.getAttribute('title')).toContain('9.3')
+    expect(screen.getByRole('tooltip').textContent).toContain('8.9')
+    expect(screen.getByRole('tooltip').textContent).not.toContain('9.3')
+    // Leave resumes the live title from the latest payload: re-entering now
+    // reads 9.3, proving the snapshot was frozen rather than stale.
+    hoverOut(chip)
+    await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull())
+    hoverIn(chip)
+    await waitFor(() => expect(screen.getByRole('tooltip').textContent).toContain('9.3'))
   })
 })
 
@@ -256,17 +303,38 @@ describe('freshness (client-side age judgment)', () => {
 })
 
 describe('clock cell', () => {
-  it('renders the local MM-DD HH:MM read-out as the utilities clock', () => {
+  it('renders the local WED MM-DD HH:MM read-out as the utilities clock', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date(2026, 9, 29, 20, 33, 0))
     render(<SysmonClock t={makeTranslate()} />)
-    expect(screen.getByText('10-29 20:33')).toBeTruthy()
+    expect(screen.getByText('THU 10-29 20:33')).toBeTruthy()
     const clock = screen.getByLabelText(zh['clock.aria'])
     expect(clock.getAttribute('data-dsh-plugin')).toBe('sysmon')
     expect(clock.getAttribute('data-dsh-part')).toBe('clock')
-    // The clock cell carries no unit label: MM-DD HH:MM reads unambiguously
-    // and the cell keeps its width when the container query strips labels.
+    // The clock cell carries no unit label: WED MM-DD HH:MM reads
+    // unambiguously and the cell keeps its width when the container query
+    // strips labels.
     expect(clock.querySelector('span + span')).toBeNull()
+  })
+
+  it('keeps seconds off the body and puts them on the hover face (q34-clock)', async () => {
+    // 2026-12-09 ask `q34-clock`: 「时钟控件 hover + 星期 都做」. The body keeps
+    // the 2026-10-29 minute-precision no-motion ruling; the seconds a reader
+    // asks for live on the controlled bubble, which also resolves them while
+    // it is visible so a long hover never reads a frozen second.
+    stubTooltipGlobals()
+    render(<SysmonClock t={makeTranslate()} />)
+    const clock = await screen.findByLabelText(zh['clock.aria'])
+    expect(clock.textContent).toMatch(/^(?:SUN|MON|TUE|WED|THU|FRI|SAT) \d{2}-\d{2} \d{2}:\d{2}$/)
+    expect(clock.textContent).not.toMatch(/\d{2}:\d{2}:\d{2}/)
+    // No bubble at rest: the seat is a plain span until someone asks.
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    hoverIn(clock)
+    const bubble = await screen.findByRole('tooltip')
+    expect(bubble.parentElement).toBe(document.body)
+    expect(bubble.textContent).toMatch(/^\d{2}:\d{2}:\d{2}$/)
+    hoverOut(clock)
+    await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull())
   })
 
   it('never rides the dock copy: the primary chip renders no clock cell', async () => {
@@ -282,7 +350,7 @@ describe('clock cell', () => {
     expect(screen.getByText('12%')).toBeTruthy()
     // The utilities own the wall clock for an open Session: the dock copy
     // must not paint a second one.
-    expect(screen.queryByText(/^\d{2}-\d{2} \d{2}:\d{2}$/)).toBeNull()
+    expect(screen.queryByText(/^(?:SUN|MON|TUE|WED|THU|FRI|SAT) \d{2}-\d{2} \d{2}:\d{2}$/)).toBeNull()
     expect(screen.queryByLabelText(zh['clock.aria'])).toBeNull()
   })
 
@@ -295,9 +363,9 @@ describe('clock cell', () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('transport down') }))
     render(<SysmonFallbackChip t={makeTranslate()} />)
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
-    expect(screen.getByText('10-29 20:33')).toBeTruthy()
+    expect(screen.getByText('THU 10-29 20:33')).toBeTruthy()
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
-    expect(screen.getByText('10-29 20:34')).toBeTruthy()
+    expect(screen.getByText('THU 10-29 20:34')).toBeTruthy()
     // Payload read-outs stay degraded while the clock does not.
     expect(screen.getAllByText('—')).toHaveLength(4)
   })
@@ -309,23 +377,23 @@ describe('clock cell', () => {
     render(<SysmonFallbackChip t={makeTranslate()} />)
     await waitFor(() => expect(screen.queryByLabelText(zh['chip.aria'])).toBeNull())
     expect(screen.getByLabelText(zh['clock.aria'])).toBeTruthy()
-    expect(screen.getByText(/^\d{2}-\d{2} \d{2}:\d{2}$/)).toBeTruthy()
+    expect(screen.getByText(/^(?:SUN|MON|TUE|WED|THU|FRI|SAT) \d{2}-\d{2} \d{2}:\d{2}$/)).toBeTruthy()
   })
 
   it('re-syncs on the visibility edge so a backgrounded tab never paints a stale minute', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date(2026, 9, 29, 20, 33, 0))
     render(<SysmonClock t={makeTranslate()} />)
-    expect(screen.getByText('10-29 20:33')).toBeTruthy()
+    expect(screen.getByText('THU 10-29 20:33')).toBeTruthy()
     // Jump the wall clock while the tab is hidden: intervals do not run for a
     // hidden document, so only the visibility edge can catch this up.
     Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
     vi.setSystemTime(new Date(2026, 9, 29, 21, 5, 0))
     await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
-    expect(screen.getByText('10-29 20:33')).toBeTruthy()
+    expect(screen.getByText('THU 10-29 20:33')).toBeTruthy()
     Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
-    expect(screen.getByText('10-29 21:05')).toBeTruthy()
+    expect(screen.getByText('THU 10-29 21:05')).toBeTruthy()
   })
 })
 
@@ -410,8 +478,11 @@ describe('formatGB', () => {
 })
 
 describe('formatDayTime', () => {
-  it('formats a local timestamp as zero-padded MM-DD HH:MM', () => {
-    expect(formatDayTime(new Date(2026, 0, 5, 7, 4, 9).getTime())).toBe('01-05 07:04')
-    expect(formatDayTime(new Date(2026, 11, 31, 23, 59, 59).getTime())).toBe('12-31 23:59')
+  it('prefixes a fixed English weekday to the zero-padded MM-DD HH:MM', () => {
+    // 2026-12-09 ask `q34-clock`: one English three-letter form for every
+    // locale (no toLocaleDateString), so the cell's width never varies by
+    // system language and no locale key is needed.
+    expect(formatDayTime(new Date(2026, 0, 5, 7, 4, 9).getTime())).toBe('MON 01-05 07:04')
+    expect(formatDayTime(new Date(2026, 11, 31, 23, 59, 59).getTime())).toBe('THU 12-31 23:59')
   })
 })
