@@ -186,10 +186,18 @@ describe('fsm-route-perf-1202 performance baseline (synthetic production-scale l
     const median = percentile(sorted, 50)
     console.log(`[fsm-perf] WRITE runs (update = load hit + mutate + save incl. write-time validation): ${runs.map((r) => r.toFixed(1)).join(' / ')} ms`)
     console.log(`[fsm-perf] WRITE median=${median.toFixed(1)} ms  → dispatch 5000 ms budget margin=${(5000 - median).toFixed(0)} ms`)
+    console.log(`[fsm-perf] WRITE writeStats=${JSON.stringify(store.writeStats)}`)
 
     // §二.2 写面按实测定档: the seam's AbortSignal.timeout(5_000) holds with
     // the write-time validation inside save() included.
     expect(median).toBeLessThan(5_000)
+    // fsm-write-validate-1211 判据 2: 写更新链中位 **< 1000 ms**（降载目标；
+    // 同口径前值 = 2983–3045 ms median，2026-12-11 `.tmp/bench-write.ts` 三轮
+    // 实测）。5 s 预算断言保留在上面 —— 判据只收紧、不放松。
+    expect(median).toBeLessThan(1_000)
+    // 降载必须是自己跑出来的，不是别处变快：全程零回落到全量走查。
+    expect(store.writeStats.fallback).toBe(0)
+    expect(store.writeStats.fast).toBeGreaterThanOrEqual(3)
     // 判据 2 at scale: every read inside the write chain was a hit — the
     // only miss ever recorded is the cold first read of the seeded ledger.
     expect(store.stats.hit - hitsBeforeWrites).toBeGreaterThanOrEqual(3)

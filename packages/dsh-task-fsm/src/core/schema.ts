@@ -228,6 +228,11 @@ export const FsmFileSchema: z<FsmFileShape> = z.object({
   // schemastery 按未知键透传（实测），启动迁移读它、清它（见 freeze-side）。
 }) as z<FsmFileShape>
 
+/** Structural narrowing shared by both parse entry points. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
 /**
  * Semantic checks first (loud, specific messages), then the structural
  * schema: a record must live under its own taskRef key, its state must be
@@ -235,17 +240,17 @@ export const FsmFileSchema: z<FsmFileShape> = z.object({
  * and retired E2 — read-face tolerance, see `RETIRED_EVENTS`). The structural layer
  * is permissive about missing keys (schemastery object semantics), so this
  * layer carries the invariants the machine depends on.
- * @param raw - unknown JSON value.
- * @returns the validated file.
- * @throws Error / ValidationError when checks fail.
+ *
+ * This layer is **shared verbatim** by `parseFsmFile` and
+ * `parseFsmFileSegmented` (fsm-write-validate-1211) — the two entry points
+ * must never disagree about what fail-closed means.
+ * @param raw - a document already narrowed to a non-array object.
+ * @throws Error when a key/state/event invariant is violated.
  */
-export function parseFsmFile(raw: unknown): FsmFile {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    throw new Error('task-fsm-state: document must be an object')
-  }
-  const tasks = (raw as { tasks?: unknown }).tasks
-  if (typeof tasks === 'object' && tasks !== null && !Array.isArray(tasks)) {
-    for (const [key, value] of Object.entries(tasks as Record<string, unknown>)) {
+function checkTaskSemantics(raw: Record<string, unknown>): void {
+  const tasks = raw.tasks
+  if (isRecord(tasks)) {
+    for (const [key, value] of Object.entries(tasks)) {
       if (typeof value !== 'object' || value === null || Array.isArray(value)) {
         throw new Error(`task-fsm-state: task "${key}" is not an object`)
       }
@@ -271,9 +276,183 @@ export function parseFsmFile(raw: unknown): FsmFile {
       }
     }
   }
+}
+
+/**
+ * The authoritative full-document parse: loud semantic layer, then one
+ * recursive `FsmFileSchema` walk over the whole ledger.
+ * @param raw - unknown JSON value.
+ * @returns the validated file.
+ * @throws Error / ValidationError when checks fail.
+ */
+export function parseFsmFile(raw: unknown): FsmFile {
+  if (!isRecord(raw)) {
+    throw new Error('task-fsm-state: document must be an object')
+  }
+  checkTaskSemantics(raw)
   // Input cast: the schema still validates every field at runtime (its call
   // signature is the nameable FsmFileShape for declaration-emit portability).
-  return FsmFileSchema(raw as FsmFileShape) as FsmFile
+  return FsmFileSchema(raw as unknown as FsmFileShape) as FsmFile
+}
+
+/** One memoized segment: the exact input it was validated from. */
+interface SegmentEntry<T> {
+  /** `JSON.stringify` of the raw segment as last validated through its schema. */
+  id: string
+  /** The schema-normalized value for exactly that input. */
+  value: T
+}
+
+/**
+ * Per-segment validation memo for the **write path** (fsm-write-validate-1211).
+ *
+ * The write path re-validates the whole ledger on every `save()` — on the
+ * production document (965 kB / ~283 tasks) that recursive schemastery walk
+ * measured **2983–3045 ms median** (2026-12-11, `.tmp/bench-write.ts`) and was
+ * what the event-loop sampler kept catching as a ≥2000 ms dump. Almost none of
+ * the document changes on a transition (one record, one history append), so the
+ * memo keeps the previous generation's *normalized* result per task key / scope
+ * key and re-runs the schema only for the segments whose **content** changed.
+ *
+ * Keys are the document's own keys (`taskRef` / scope name), the identity is
+ * the segment's canonical JSON — so two different keys holding identical bytes
+ * still get their own object (no aliasing to mutate through), and a hit is
+ * exactly "this input validated to this output last time".
+ *
+ * The memo is **rebuilt on every successful parse** (fresh maps, carried-over
+ * values), so it is bounded by the current document and can never accumulate
+ * stale segments. Failures never reach it: the maps are assigned only after
+ * every segment validated.
+ *
+ * ⛔ This is *not* `ce7543517`'s file-fingerprint memo — that one keyed on
+ * dev/ino/size/mtimeNs/birthtimeNs and `save()`'s temp+rename changed the inode
+ * every write, so it never hit. This one keys on **content** and is fed by the
+ * write itself; there is no filesystem stat in the loop.
+ */
+export interface FsmSegmentMemo {
+  tasks: Map<string, SegmentEntry<TaskRecord>>
+  scopes: Map<string, SegmentEntry<ScopeDecl>>
+  /** Machine-checkable engagement counters (observability only). */
+  stats: { fast: number; fallback: number; revalidated: number }
+}
+
+/** A fresh, empty segment memo. */
+export function createFsmSegmentMemo(): FsmSegmentMemo {
+  return { tasks: new Map(), scopes: new Map(), stats: { fast: 0, fallback: 0, revalidated: 0 } }
+}
+
+// Schemastery schemas are callable; the object/dict wrappers type their input
+// as the output shape, which the write path cannot promise before validating.
+const validateRecord = RecordSchema as unknown as (value: unknown) => TaskRecord
+const validateScope = ScopeSchema as unknown as (value: unknown) => ScopeDecl
+
+/** `__proto__` would hit the setter on `Object.prototype` instead of becoming a key. */
+const UNSAFE_KEY = '__proto__'
+
+/**
+ * The segmented walk itself — same loud semantic layer, same per-segment
+ * schemas, but each record/scope is validated only when its content is not
+ * already memoized. Reproduces `FsmFileSchema`'s top-level shape by hand:
+ * `z.const(1)` on `version`, `z.dict(...).default({})` on `scopes`/`tasks`,
+ * unknown top-level keys passed through untouched (the retired gear key must
+ * stay readable — see the schema-retirement specs).
+ * @param raw - unknown JSON value.
+ * @param memo - segment memo to read from and (on success) replace.
+ * @returns the validated file.
+ * @throws on any violation — the caller falls back to the full walk.
+ */
+function segmentParse(raw: unknown, memo: FsmSegmentMemo): FsmFile {
+  if (!isRecord(raw)) {
+    throw new Error('task-fsm-state: document must be an object')
+  }
+  // `z.const(1)`: a missing or non-1 version is not ours to interpret.
+  if (raw.version !== 1) {
+    throw new Error(`task-fsm-state: version must be 1 (got ${String(raw.version)})`)
+  }
+  const scopesRaw = raw.scopes === undefined ? {} : raw.scopes
+  const tasksRaw = raw.tasks === undefined ? {} : raw.tasks
+  if (!isRecord(scopesRaw)) throw new Error('task-fsm-state: scopes must be an object')
+  if (!isRecord(tasksRaw)) throw new Error('task-fsm-state: tasks must be an object')
+
+  // Same order as parseFsmFile: loud messages first, schema second.
+  checkTaskSemantics(raw)
+
+  const prevScopes = memo.scopes
+  const prevTasks = memo.tasks
+  const nextScopes = new Map<string, SegmentEntry<ScopeDecl>>()
+  const nextTasks = new Map<string, SegmentEntry<TaskRecord>>()
+  const scopes: Record<string, ScopeDecl> = {}
+  const tasks: Record<string, TaskRecord> = {}
+  let revalidated = 0
+
+  for (const [key, value] of Object.entries(scopesRaw)) {
+    if (key === UNSAFE_KEY) throw new Error('task-fsm-state: unsupported scope key')
+    const id = JSON.stringify(value)
+    const hit = prevScopes.get(key)
+    const entry = hit !== undefined && hit.id === id
+      ? hit
+      : (revalidated += 1, { id, value: validateScope(value) })
+    nextScopes.set(key, entry)
+    scopes[key] = entry.value
+  }
+  for (const [key, value] of Object.entries(tasksRaw)) {
+    if (key === UNSAFE_KEY) throw new Error('task-fsm-state: unsupported task key')
+    const id = JSON.stringify(value)
+    const hit = prevTasks.get(key)
+    const entry = hit !== undefined && hit.id === id
+      ? hit
+      : (revalidated += 1, { id, value: validateRecord(value) })
+    nextTasks.set(key, entry)
+    tasks[key] = entry.value
+  }
+
+  // Unknown top-level keys pass through untouched (the retired gear key and
+  // any other legacy residue the boot migration still reads).
+  const out: Record<string, unknown> = { version: 1, scopes, tasks }
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === 'version' || key === 'scopes' || key === 'tasks') continue
+    if (key === UNSAFE_KEY) throw new Error('task-fsm-state: unsupported top-level key')
+    out[key] = value
+  }
+
+  // Publish only once everything validated: a throw anywhere above leaves the
+  // previous generation intact (fail-closed never caches a partial result).
+  memo.scopes = nextScopes
+  memo.tasks = nextTasks
+  memo.stats.revalidated += revalidated
+  return out as unknown as FsmFile
+}
+
+/**
+ * Write-path parse: the segmented walk, falling back to the authoritative
+ * full `parseFsmFile` whenever it cannot answer.
+ *
+ * The fallback is what keeps this strictly no worse than before:
+ * a genuine schema violation reproduces the **exact same throw** from the full
+ * walk (same message, fail-closed, on-disk ledger untouched), and anything the
+ * segmented walk cannot express is answered by the full walk instead of being
+ * guessed. The dangerous direction — the segmented walk accepting something the
+ * full walk would reject — is ruled out by construction: it runs the same
+ * semantic layer and the same `RecordSchema` / `ScopeSchema` per segment, and
+ * by the equivalence specs in `tests/store-write-validate.spec.ts`.
+ *
+ * `memo.stats.fast` / `.fallback` make "did the reduction actually engage"
+ * machine-checkable rather than a claim.
+ * @param raw - unknown JSON value (typically `JSON.parse` of the bytes to write).
+ * @param memo - segment memo owned by one store instance.
+ * @returns the validated file; **the task/scope objects inside it are memo
+ *   owned** — treat the result as immutable (every caller clones before use).
+ * @throws exactly what `parseFsmFile` would throw for the same input.
+ */
+export function parseFsmFileSegmented(raw: unknown, memo: FsmSegmentMemo): FsmFile {
+  try {
+    const file = segmentParse(raw, memo)
+    memo.stats.fast += 1
+    return file
+  } catch {
+    memo.stats.fallback += 1
+    return parseFsmFile(raw)
+  }
 }
 
 /**

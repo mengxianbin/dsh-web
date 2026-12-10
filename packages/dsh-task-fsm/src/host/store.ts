@@ -25,12 +25,29 @@
  * blow up on the next read), a corrupt ledger keeps throwing on every read,
  * and a hit always returns exactly what a cold re-validation of those bytes
  * would (`cachedFile === parseFsmFile(bytes)`).
+ *
+ * fsm-write-validate-1211: that write-time validation used to be a full
+ * recursive walk too — 2983–3045 ms median on the production ledger
+ * (2026-12-11, `.tmp/bench-write.ts`), long enough for the event-loop sampler
+ * to dump it as a ≥2000 ms stall on every save. `save()` now runs the
+ * **segmented** walk over a content-keyed per-record memo: unchanged segments
+ * come back from the previous generation, only what actually changed re-runs
+ * its schema, and anything the segmented walk cannot answer falls back to the
+ * full `parseFsmFile`. ⛔ Not `ce7543517`'s inode/birthtime fingerprint — that
+ * key was rewritten by `temp+rename` on every write and therefore never hit;
+ * this memo keys on segment **content** and is fed by the write itself.
  * @module @linxin666/dsh-task-fsm/host/store
  */
 
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { emptyFsmFile, parseFsmFile, type FsmFile } from '../core/schema.ts'
+import {
+  createFsmSegmentMemo,
+  emptyFsmFile,
+  parseFsmFileSegmented,
+  type FsmFile,
+  type FsmSegmentMemo,
+} from '../core/schema.ts'
 
 /** The state file lives flat under the DSH home (回执 state-file-name). */
 export function defaultFsmPath(dshHome: string): string {
@@ -69,6 +86,30 @@ export class FsmStore {
    * only: they never change what `load()` returns or throws.
    */
   readonly stats = { hit: 0, miss: 0 }
+
+  /**
+   * Write-path segmented-validation counters (fsm-write-validate-1211 机检钩子).
+   *
+   * `fast` = `save()` answered from the segment memo, `fallback` = it fell back
+   * to the full `parseFsmFile` walk, `revalidated` = segments that actually ran
+   * their schema (a single-record transition should read `fast` up, `fallback`
+   * flat at 0, `revalidated` ≈ 1–2 per save). Observability only — exactly like
+   * `stats`, these never change what `save()` returns or throws. Kept **off**
+   * `stats` on purpose: `stats`'s `{hit, miss}` shape is pinned by
+   * `store-cache.spec.ts` and is the read-path contract.
+   */
+  get writeStats(): FsmSegmentMemo['stats'] {
+    return this.memo.stats
+  }
+
+  /**
+   * Content-keyed per-record/scope validation memo that lets `save()` skip the
+   * full-document walk for every segment that did not change. Owned by this
+   * instance; read and rebuilt by `parseFsmFileSegmented`.
+   * ⛔ Not `ce7543517`'s inode/birthtime fingerprint (that one never hit —
+   * `temp+rename` changes them on every write); see `FsmSegmentMemo`.
+   */
+  private readonly memo: FsmSegmentMemo = createFsmSegmentMemo()
 
   /** Normalized document for the last fully validated read; never handed out. */
   private cachedFile: FsmFile | null = null
@@ -134,7 +175,12 @@ export class FsmStore {
     } catch (error) {
       throw new Error(`task-fsm-state.json: invalid JSON (${error instanceof Error ? error.message : String(error)})`, { cause: error })
     }
-    const file = parseFsmFile(parsed)
+    // A cold read is also the write path's **memo seeding** step
+    // (fsm-write-validate-1211): with an empty memo this costs exactly what
+    // `parseFsmFile` cost, and it leaves every segment keyed and normalized —
+    // without it the *first* `save()` after a restart would re-validate the
+    // whole ledger again (~3.4 s) and the sampler would still dump it.
+    const file = parseFsmFileSegmented(parsed, this.memo)
     // 分期 3：A案 load-time 搬迁（`migrateSessionScopedControls`）已退役 ——
     // 档位活值单源在会话侧，老账（顶层档位键 + 记录侧残值）由启动一次性迁移
     // `FreezeSide.migrateLegacyLedger` 处理（半败不半清，失败留文件下轮重试）。
@@ -152,7 +198,10 @@ export class FsmStore {
       }
     }
     this.stats.miss += 1
-    return file
+    // `file`'s task/scope objects are memo owned (they are shared with the
+    // write-path segment memo) — hand the caller its own copy, exactly as a
+    // hit does, so a mutating read can never reach through into the memo.
+    return structuredClone(file)
   }
 
   /**
@@ -160,12 +209,21 @@ export class FsmStore {
    *
    * The document is validated **once, here, before the bytes land**
    * (fsm-route-perf-1202): the write is what changes the ledger, so this is
-   * the one unavoidable full walk — paying it at the write is what lets the
+   * the one unavoidable validation — paying it at the write is what lets the
    * next `load()` hit instead of re-validating (the old `dropCache()` after
    * rename made every write invalidate → production hit rate → 0). A failed
    * validation throws **before** `writeFileSync`, so a bad document never
    * lands on the machine authority (fail-closed, tighter than before: it
    * used to land and blow up on the next read).
+   *
+   * fsm-write-validate-1211: that validation is now the **segmented** walk —
+   * only the task/scope segments whose content actually changed re-run their
+   * schema, so a one-record transition stops paying for all ~283 of them
+   * (full walk measured 2983–3045 ms median on the production ledger vs a
+   * target of <1000 ms). Semantics are unchanged: `parseFsmFileSegmented`
+   * falls back to the full `parseFsmFile` whenever it cannot answer, and the
+   * invariant `cachedFile === parseFsmFile(bytes)` still holds (pinned by
+   * `store-cache.spec.ts`).
    * @param file - the document to persist; callers hand in the document they
    *   just mutated out of `load()`/`update()`, i.e. a schema-valid baseline.
    * @throws when the document violates the schema or the semantic checks —
@@ -178,7 +236,7 @@ export class FsmStore {
     // Validate the very bytes about to be written, and keep the *normalized*
     // result: `cachedFile` must equal `parseFsmFile(bytes)` (the memoization
     // invariant), which is what a cold reader would get from these bytes.
-    const normalized = parseFsmFile(JSON.parse(str))
+    const normalized = parseFsmFileSegmented(JSON.parse(str), this.memo)
     const temp = `${this.path}.${process.pid}.${Date.now()}.tmp`
     writeFileSync(temp, str, 'utf8')
     renameSync(temp, this.path)
