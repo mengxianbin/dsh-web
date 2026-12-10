@@ -50,11 +50,9 @@ test('pre-existing build script text stays byte-identical (load-bearing key)', (
   assert.equal(scripts.build, 'node scripts/build-stamp.mjs run -- "pnpm -r build"')
 })
 
-test('test runs the memory-bounded stage chain (auto-build-check-split-1201 扩面④)', () => {
-  assert.equal(
-    scripts.test,
-    'pnpm run test:stage-rest && pnpm run test:stage-pack-1 && pnpm run test:stage-pack-2'
-      + ' && pnpm run test:stage-sidebar-1 && pnpm run test:stage-sidebar-2'
-      + ' && pnpm run test:stage-sidebar-3',
-  )
+test('test points at the gated stage chain (heavy-test-split-1202 接闸)', () => {
+  // 改指孪生：`test` 原为 6 段裸串链（auto-build-check-split-1201 扩面④ 的分批设计
+  // 不动），本单只把它接到既有 heavy:test 孪生上——每段仍各自持闸、逐段放锁重排，
+  // 分批设计与测试文件零改动。
+  assert.equal(scripts.test, 'pnpm run heavy:test')
 })
