@@ -186,6 +186,11 @@ async function fsmFetch(origin: string, path: string, init: RequestInit): Promis
     const response = await fetch(`${origin}/api/task-fsm/${path}`, {
       ...init,
       headers,
+      // 写面 5 s 预算定档（fsm-route-perf-1202 按实测定档, 2026-12-10 实测）:
+      // store 修后写路由 = load 命中 + save 写前校验，生产账本副本
+      // (965,989 B / 283 tasks) update 全链 median **3382 ms**（3 次
+      // 3382/3356/3680；冷首读 2827 ms 单列不进中位）→ 5000 ms 余量 ~1.6 s，
+      // 预算维持不动。超时后仍走 status 0 → 拒派（fail-closed 不变）。
       signal: AbortSignal.timeout(5_000),
     })
     return { status: response.status, json: await response.json().catch(() => ({})) as Record<string, unknown> }
