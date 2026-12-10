@@ -128,8 +128,11 @@ jobs:
       # instead of turning a pre-existing finding into a red lane. It sits after
       # the install because the binary comes from node_modules, and before
       # Typecheck because it is the cheaper of the two (155ms for the tree).
+      # Chunked since heavy-lint-split-1202 (2026-12-10, user ruling "CI 一视同仁
+      # 走分片"): same partition as the local gated path, one bounded oxlint
+      # process per chunk, no D:/ gate on the runner (CI=true would passthrough).
       - name: Lint (syntax only)
-        run: pnpm lint || true
+        run: node scripts/lint-chunks.mjs || true
 
       - name: Typecheck
         run: pnpm typecheck
