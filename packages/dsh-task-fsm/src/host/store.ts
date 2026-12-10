@@ -7,14 +7,24 @@
  * being silently rebuilt empty over the machine authority.
  *
  * The read path memoizes on byte identity (resolve-property-recursion-1202
- * 设计 §6): identical bytes ⇒ identical `parseFsmFile` result ⇒ the ~440 ms
+ * 设计 §6): identical bytes ⇒ identical `parseFsmFile` result ⇒ the full
  * schemastery walk is re-work. What is cached is the **normalized** document
  * (schema defaults filled, key order per schema) — `parseFsmFile` is not a pure
  * validator, and a hit hands every caller its own `structuredClone` so the
- * cache can never be mutated through a returned reference. Fail-closed is
- * untouched: a failed validation is never cached, so a corrupt ledger keeps
- * throwing on every read, and `save()`'s temp+rename always changes the
- * fingerprint.
+ * cache can never be mutated through a returned reference.
+ *
+ * The write path keeps that invariant alive across `save()`'s temp+rename
+ * (fsm-route-perf-1202): the rename always produces a fresh inode/birthtime,
+ * so the old code dropped the cache after every write — in production (a
+ * ledger rewritten on every FSM transition) the hit rate collapsed to zero
+ * and every read re-paid the full walk (measured 3045 ms median on the
+ * 965 kB / 283-task ledger, 2026-12-10). `save()` now validates the document
+ * **once, before the bytes land**, then writes the new fingerprint back with
+ * the normalized result, so the next `load()` hits. Fail-closed is untouched
+ * and tightened: a failed validation never lands on disk (it used to land and
+ * blow up on the next read), a corrupt ledger keeps throwing on every read,
+ * and a hit always returns exactly what a cold re-validation of those bytes
+ * would (`cachedFile === parseFsmFile(bytes)`).
  * @module @linxin666/dsh-task-fsm/host/store
  */
 
@@ -51,8 +61,11 @@ export class FsmStore {
 
   /**
    * Machine-checkable memoization counters (机检钩子, 先例 = `profileCacheStats`
-   * from `#usage-profile-cache-1201`). `miss` = full `parseFsmFile` runs,
-   * `hit` = reads served from byte-identical bytes. Counters are observability
+   * from `#usage-profile-cache-1201`). `miss` = full `parseFsmFile` runs on the
+   * read path, `hit` = reads served from byte-identical bytes. The write-path
+   * validation inside `save()` is deliberately **not** counted here: these
+   * counters answer "did this `load()` re-validate?", and `fsm-route-perf-1202`
+   * 判据 2 pins the post-save read as a `hit`. Counters are observability
    * only: they never change what `load()` returns or throws.
    */
   readonly stats = { hit: 0, miss: 0 }
@@ -142,17 +155,49 @@ export class FsmStore {
     return file
   }
 
-  /** Atomic full-document write (unique temp file + rename). */
+  /**
+   * Atomic full-document write (unique temp file + rename).
+   *
+   * The document is validated **once, here, before the bytes land**
+   * (fsm-route-perf-1202): the write is what changes the ledger, so this is
+   * the one unavoidable full walk — paying it at the write is what lets the
+   * next `load()` hit instead of re-validating (the old `dropCache()` after
+   * rename made every write invalidate → production hit rate → 0). A failed
+   * validation throws **before** `writeFileSync`, so a bad document never
+   * lands on the machine authority (fail-closed, tighter than before: it
+   * used to land and blow up on the next read).
+   * @param file - the document to persist; callers hand in the document they
+   *   just mutated out of `load()`/`update()`, i.e. a schema-valid baseline.
+   * @throws when the document violates the schema or the semantic checks —
+   *   loud, and the on-disk ledger stays exactly as it was.
+   */
   save(file: FsmFile): void {
     const dir = dirname(this.path)
     mkdirSync(dir, { recursive: true })
+    const str = JSON.stringify(file, null, 1)
+    // Validate the very bytes about to be written, and keep the *normalized*
+    // result: `cachedFile` must equal `parseFsmFile(bytes)` (the memoization
+    // invariant), which is what a cold reader would get from these bytes.
+    const normalized = parseFsmFile(JSON.parse(str))
     const temp = `${this.path}.${process.pid}.${Date.now()}.tmp`
-    writeFileSync(temp, JSON.stringify(file, null, 1), 'utf8')
+    writeFileSync(temp, str, 'utf8')
     renameSync(temp, this.path)
-    // The rename replaced the file (new inode + birthtime), so the next
-    // `load()` sees a different fingerprint and re-validates. Drop the stale
-    // bytes anyway: keeping them would only ever be dead weight.
-    this.dropCache()
+    // The rename produced a fresh inode + birthtime — write the new
+    // fingerprint back together with the just-validated document, so the next
+    // `load()` sees byte-identical-by-our-own-hand bytes and hits. If the
+    // post-rename stat is unavailable, drop the cache: the next read takes
+    // the strict path rather than guess.
+    const key = this.fingerprint()
+    if (key === null) {
+      this.dropCache()
+      return
+    }
+    try {
+      this.cachedFile = structuredClone(normalized)
+      this.cachedKey = key
+    } catch {
+      this.dropCache()
+    }
   }
 
   /**
