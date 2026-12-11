@@ -390,8 +390,12 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
     const chainPorts = createLoopbackChainPorts({ apiBase: `http://127.0.0.1:${ctx.webServer.port}` })
     // fsm-e14-redispatch-1205 发射腿挂载：同 loopback base（单写者 = transition
     // POST），live 才动作（与发 nudge 同门），救援窗口 = turnOpenMs 既有配置。
+    // redispatch-killswitch-1211 停损：腿再加一道独立开关且**默认关**——它的
+    // 「救不活」判据是裸计时器（rescue-window-elapsed），会把「卡 ask 等人」
+    // 判死并换新会话（2026-12-11 三代连换实证，判据修复 = T2 另裁后才开）。
+    // 关掉只撤这一条腿：stall 探针、nudge 账、E13/E14 转移面全部不动。
     redispatch = createRedispatchLeg(createLoopbackRedispatchPorts(`http://127.0.0.1:${ctx.webServer.port}`), {
-      enabled: resolved.mode === 'live',
+      enabled: resolved.mode === 'live' && resolved.redispatchEnabled,
       turnOpenMs: resolved.stall.turnOpenMs,
       log: (line) => {
         ctx.logger.info(`dsh-session-revive ${JSON.stringify({ mode: resolved.mode, ...line })}`)

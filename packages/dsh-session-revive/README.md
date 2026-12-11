@@ -169,6 +169,7 @@ live in one place in `src/config.ts`):
 | `staggerMs` | number | `10000` | Minimum spacing between planned revivals; anything below `10000` clamps up to `10000` with a warning |
 | `reviveCodes` | string[] | the ruled revive list (`TRANSPORT`, `TIMEOUT`, `content_filter`, `MALFORMED_RESPONSE`) | Replace the revive-class list wholesale; config moves where the list lives, changing values still requires a design §4.1 statistics re-run |
 | `wallCodes` | string[] | the ruled wall list (design enumeration plus its `AUTH` and model-configuration families) | Replace the wall-class list wholesale, with the same ruling obligation |
+| `redispatchEnabled` | boolean | `false` | Mounts the E13/E14 mechanical-redispatch leg (only in `live` mode). Off by default as the `redispatch-killswitch-1211` stop-loss: the leg judged "unrevivable" from a bare 30-minute rescue-window timer, so a session parked on an unsettled ask was replaced by a second live session; the criteria fix is a separate T2 ruling |
 
 The numeric ruled parameters are fixed by the design ruling and are not
 configurable: a 4 hour window with 4 revivals per chain (only revive-class

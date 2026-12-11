@@ -37,6 +37,22 @@ export interface Config {
   stallTurnOpenMs?: number
   /** Taskbot checkpoint path (default `~/.dsh/taskbot-state.json`). */
   stallHeartbeatPath?: string
+  /**
+   * E13/E14 机械重派腿开关 (redispatch-killswitch-1211 停损, default **false**).
+   *
+   * The leg judged "unrevivable" from a bare 30-minute rescue-window timer
+   * (`rescue-window-elapsed`), so a session parked on an unsettled ask — which
+   * the nudge gate deliberately defers as design-intended waiting
+   * (`ask-pending`, revive-askcard-skip-1127) — was chained into E13/E14 and
+   * replaced by a second live session (2026-12-11 three-generation incident,
+   * m-note `content/tech/ai/dsh/redispatch-liveness-criteria-1211.md` §一).
+   * `false` withdraws ONLY this leg: the stall probes, the nudge account and
+   * the E13/E14 transition API are untouched, and a human/event may still
+   * post those events directly. `true` restores the leg verbatim; the ruled
+   * "救不活" criteria fix (design §3) is a separate T2 change and must not be
+   * smuggled in through this switch. Only meaningful when `mode: 'live'`.
+   */
+  redispatchEnabled?: boolean
 }
 
 export const Config: z<Config> = z.object({
@@ -49,6 +65,7 @@ export const Config: z<Config> = z.object({
   stallHeartbeatGraceMs: z.number(),
   stallTurnOpenMs: z.number(),
   stallHeartbeatPath: z.string(),
+  redispatchEnabled: z.boolean(),
 })
 
 /**
@@ -73,6 +90,11 @@ export interface ResolvedConfig {
   conditionOverrides: string[]
   /** Stall-probe tunables (stall.ts carries the ruled defaults; see {@link Config}). */
   stall: ResolvedStall
+  /**
+   * E13/E14 机械重派腿 armed (default **false** = 停损, redispatch-killswitch-1211).
+   * Only `mode: 'live'` AND this flag mount the leg (see {@link Config}).
+   */
+  redispatchEnabled: boolean
 }
 
 /** Resolved stall-probe tunables (pure-worker-migration-1123 §三 缺项①②). */
@@ -321,6 +343,9 @@ export function resolveConfig(
     conditions,
     conditionOverrides,
     stall,
+    // 停损 (redispatch-killswitch-1211): absent config keeps the leg OFF —
+    // the liveness criteria it ran on were a bare timer (see {@link Config}).
+    redispatchEnabled: config.redispatchEnabled ?? false,
   }
 }
 

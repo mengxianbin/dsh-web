@@ -33,7 +33,18 @@ describe('resolveConfig', () => {
       conditions: { revive: REVIVE_CODES, wall: WALL_CODES },
       conditionOverrides: [],
       stall: DEFAULT_STALL,
+      redispatchEnabled: false,
     })
+  })
+
+  it('keeps the mechanical-redispatch leg OFF unless explicitly armed (redispatch-killswitch-1211)', () => {
+    // 停损默认关：live 模式本身不给腿供电——它的「救不活」判据是裸 30 分钟
+    // 计时器，会把卡在未结 ask 上的会话判死换新（2026-12-11 三代连换实证）。
+    expect(resolveConfig({ mode: 'live' }).redispatchEnabled).toBe(false)
+    expect(resolveConfig({}).redispatchEnabled).toBe(false)
+    expect(resolveConfig({ mode: 'live', redispatchEnabled: true }).redispatchEnabled).toBe(true)
+    // 只有显式开 + live 才可能挂腿（index.ts 缝 `mode === 'live' && redispatchEnabled`）。
+    expect(resolveConfig({ redispatchEnabled: true }).mode).toBe('shadow')
   })
 
   it('keeps an explicit switch and a compliant stagger without warning', () => {
@@ -45,6 +56,7 @@ describe('resolveConfig', () => {
       conditions: { revive: REVIVE_CODES, wall: WALL_CODES },
       conditionOverrides: [],
       stall: DEFAULT_STALL,
+      redispatchEnabled: false,
     })
     expect(warn).not.toHaveBeenCalled()
   })
