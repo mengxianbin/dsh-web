@@ -11,6 +11,7 @@ import {
   type FailureClass,
 } from './config.ts'
 import { SelfLearn, type SelfLearnEvent, type SelfLearnSnapshot } from './selflearn.ts'
+import type { PolicyPremise } from './release-recheck.ts'
 
 /** One detection of a `turn/end` error, always emitted. */
 export interface DetectRecord {
@@ -120,6 +121,15 @@ export const ROUTE_SWITCH_CODE = 'route-switch'
  * status counters/quota 零增).
  */
 export const BOOT_SWEEP_CODE = 'boot-sweep'
+
+/**
+ * The ruled stall crossing's decision code (`revive-child-rescue-1124` 件3 案
+ * A, ask `case3-pick`): the only decision origin whose premise is the stall
+ * itself. revive-recheck-1211 reads it to know when 第 16 条「停滞前提仍成立」
+ * applies — an error-death or boot-sweep decision has no stall to lose, so
+ * asserting the stall premise on those would void every one of them.
+ */
+export const STALL_CODE = 'turn-open-stall'
 
 /** Every structured line the policy or shell can produce. */
 export type PolicyRecord = DetectRecord | DecisionRecord | BreakerRecord | WaveRecord | StateRecord | LogRecord
@@ -443,7 +453,7 @@ export class RevivalPolicy {
    * @returns detect + wave + decision records (the ruled account verbatim).
    */
   onStall(input: { sessionId: string; at: number; origin?: string }): PolicyRecord[] {
-    const code = 'turn-open-stall'
+    const code = STALL_CODE
     this.counters.detected += 1
     this.counters.reviveClass += 1
     const records: PolicyRecord[] = [
@@ -653,6 +663,43 @@ export class RevivalPolicy {
       }
     }
     return records
+  }
+
+  /**
+   * 放行当刻的 policy 层只读重查 (revive-recheck-1211 ②): the externally
+   * flippable veto predicates re-read **live**, plus the breaker's
+   * decision-time snapshot — never the accounting side effects.
+   *
+   * 三类分治, spelled out because the distinction is the whole point:
+   *
+   * - **A 类（重放读实时值）** = `tripped` / `suspendedUntil` / `contextTokens`.
+   *   An outside actor can flip all three between the decision and the send,
+   *   so release re-reads them.
+   * - **B 类（决策时刻快照）** = `breaker-10min`. Its window comparison reads
+   *   `state.lastRevivalAt`, and the very decision being released **wrote that
+   *   field at approval** (`policy.ts:603` / `:902`). Replaying the comparison
+   *   at release reads back your own write: `40s < BREAKER_WINDOW_MS` →
+   *   `tripped = true` → the breaker kills the session it existed to protect
+   *   (前提③反例). The window is therefore judged **once, at decision time** —
+   *   that verdict is the snapshot — and release only re-reads its durable
+   *   residue `tripped`. Nothing here compares `lastRevivalAt` to `at`.
+   * - **C 类（绝不重放）** = `lastRevivalAt=` / `lastPlannedAt=` /
+   *   `stamps.push` / `counters.*` / `selfLearn.markRevived`. This method
+   *   reads `this.states.get` directly (never `stateOf`, which would mint a
+   *   state entry) and mutates nothing, so calling it a thousand times leaves
+   *   `counters` and `lastRevivalAt` byte-identical.
+   *
+   * @param sessionId - the session whose parked decision is being released.
+   * @returns the read-only veto slice; absent fields mean "no such hold".
+   */
+  releaseVeto(sessionId: string): PolicyPremise {
+    const state = this.states.get(sessionId)
+    if (state === undefined) return { tripped: false }
+    return {
+      tripped: state.tripped,
+      ...(state.suspendedUntil === undefined ? {} : { suspendedUntil: state.suspendedUntil }),
+      ...(state.contextTokens === undefined ? {} : { contextTokens: state.contextTokens }),
+    }
   }
 
   /** Drop everything held or remembered for a session that is gone. */

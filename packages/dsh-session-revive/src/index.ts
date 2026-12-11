@@ -38,8 +38,10 @@ import {
 } from './config.ts'
 import { MechanismHealth, readHostReviveHalted, removeReviveHealth } from './health-state.ts'
 import { mountOnce } from './mount-once.ts'
-import { RevivalPolicy, type PolicyRecord } from './policy.ts'
-import { makeListRows, runBootSweep, type SweepListApi } from './sweep.ts'
+import { RevivalPolicy, STALL_CODE, type PolicyRecord } from './policy.ts'
+import { makeListRows, runBootSweep, scanOpenTurn, type SweepListApi } from './sweep.ts'
+import { checkReleasePremise, type ReleasePremise, type ScanPremise } from './release-recheck.ts'
+import { planNudgeDelivery, reviveQueuedIds } from './queue-dedupe.ts'
 import { deliverChildPrompt, dispatchNudge, type ChildHeaderFacts } from './delivery.ts'
 import { StallTracker, makeHeartbeatReader, ruledStallDeaths, type StallRecord } from './stall.ts'
 import { makeStatusRoute } from './host/routes.ts'
@@ -52,7 +54,7 @@ import { createLoopbackChainPorts, runArchiveRelayChain } from './v2-chain.ts'
 import { createLoopbackRedispatchPorts, createRedispatchLeg, type RedispatchLeg, type RedispatchObserved } from './redispatch.ts'
 import { runTranscriptFirstGate } from './v2-transcript.ts'
 import { makeFrozenSetReader } from './fsm-frozen.ts'
-import { makeAskPendingReader } from './ask-pending.ts'
+import { makeAskPendingReader, type AskPendingState } from './ask-pending.ts'
 
 export const name = 'dsh-session-revive'
 export const inject = ['webServer', 'sessionController']
@@ -237,6 +239,14 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
     // route through the parent-authorized delivery seam instead of the fenced
     // generic prompt (围栏零改 — the fence itself is never touched).
     const childHeaders = new Map<string, ChildHeaderFacts>()
+    /**
+     * revive-recheck-1211 ④ ask-settle 观察面: the ask reader is a TTL-cached
+     * poll, so the settle itself has to be caught as a **transition** on the
+     * event stream (the only signal this plugin gets). Keyed only while a
+     * decision is parked; `undefined` → `clear` never disposes (there was
+     * nothing to settle against).
+     */
+    const askSeen = new Map<string, AskPendingState>()
     const noteHeader = (sessionId: string, header: ChildHeaderFacts): void => {
       if (header.origin === 'subagent' && !childHeaders.has(sessionId)) {
         childHeaders.set(sessionId, {
@@ -279,7 +289,21 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
       () => Date.now(),
     )
     const logStall = (records: readonly StallRecord[]): void => {
-      for (const record of records) log(record)
+      for (const record of records) {
+        log(record)
+        // revive-recheck-1211 ④: a cleared stall means the session moved
+        // again, so the parked decision is void. It used to be a log-only
+        // line while `releaseDue` still fired the nudge at its planned time —
+        // the 2026-12-11 `session-f98411a5` sends landed +48s / +46s /
+        // +6m22s after exactly this record.
+        if (
+          record.event === 'stall-cleared' &&
+          record.detail.cause === 'turn-open-stall' &&
+          record.sessionId !== undefined
+        ) {
+          applyV2(machine.disposePending(record.sessionId, 'stall-cleared'))
+        }
+      }
     }
     /** One timer for the earliest stall deadline; event passes re-arm it. */
     let stallTimer: ReturnType<typeof setTimeout> | undefined
@@ -377,6 +401,63 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
     // （原病灶 = ask 闸只装在 nudge 面、重派面零引用，两套判据打架）。
     const frozenSet = makeFrozenSetReader()
     const askPending = makeAskPendingReader()
+
+    // ── revive-recheck-1211: 放行当刻的读面 ────────────────────────────────
+    // The 15 ruled veto predicates are evaluated once, when the decision is
+    // made; the send lands 48s / 46s / 6m22s later (2026-12-11,
+    // `session-f98411a5` 3/3). These three readers are what the two fire
+    // moments re-read — the release gate (sync) and the send leg (async, raw
+    // log included). All read-only: none of them writes the ruled account.
+
+    /** Whether a live Owner owns the session right now (the sweep guard's half two). */
+    const isAttached = (sessionId: string): boolean =>
+      (ctx.get('agents') as { get(id: string): unknown } | undefined)?.get(sessionId) !== undefined
+
+    /**
+     * Raw stored events for one session — resolved per read, not at
+     * activation: `sessionPersistence` is not in this plugin's inject graph,
+     * so an eager capture could bind before the backend constructs and stay
+     * undefined for the whole boot (the same note the boot sweep carries).
+     */
+    const readStoredEvents = async (sessionId: string, signal: AbortSignal): Promise<readonly SessionEvent[]> => {
+      const persistence = ctx.get('sessionPersistence') as SweepPersistence | undefined
+      if (persistence === undefined) throw new Error('sessionPersistence unavailable')
+      const handle = await persistence.open(sessionId, 'read')
+      try {
+        const { events } = await handle.read(undefined, undefined, { signal })
+        return events
+      } finally {
+        await handle.close()
+      }
+    }
+
+    /**
+     * 扫描层 at the send moment: `scan.open && isAttached` re-read from the
+     * raw log (the sweep's own authority, `sweep.ts:453`) **unioned** with the
+     * in-process turn view, so neither a write-behind lag nor a missed event
+     * can make a running session look idle — union = 宁漏不误复活.
+     */
+    const scanRunning = async (sessionId: string): Promise<ScanPremise> => {
+      const attached = isAttached(sessionId)
+      const inProcess = stall.isTurnOpen(sessionId)
+      let open = inProcess
+      try {
+        open = scanOpenTurn(await readStoredEvents(sessionId, abort.signal)).open || inProcess
+      } catch {
+        // Persistence unavailable: the in-process turn view still answers
+        // (event-driven since mount, seeded from the checkpoint).
+      }
+      return { open, attached }
+    }
+
+    /** The queue face of one session, when the host exposes it (structural read). */
+    const agentInbox = (sessionId: string): { nextTurn?: readonly unknown[]; remove?: (id: string) => boolean } | undefined =>
+      (
+        (ctx.get('agents') as { get(id: string): unknown } | undefined)?.get(sessionId) as
+          | { inbox?: { nextTurn?: readonly unknown[]; remove?: (id: string) => boolean } }
+          | undefined
+      )?.inbox
+
     const machine = new ReviveV2Machine({
       gate: firstGate,
       resolveBaseURL: makeResolveBaseURL(ctx),
@@ -390,6 +471,16 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
       // converge on onReviveDecision / releaseDue). Fail-closed: an
       // unreadable projection parks the decision instead of sending.
       askPending,
+      // revive-recheck-1211 ② — 放行当刻三层重查: `releaseDue` re-reads
+      // 扫描层 (`isTurnOpen ∧ isAttached`) + policy 层 (`releaseVeto`, A 类
+      // 实时 / B 类决策时刻快照) + 第 16 条 (`stall 未 cleared`, only for
+      // stall-originated decisions — an error/boot-sweep decision has no
+      // stall to lose and would otherwise be voided wholesale).
+      releaseRecheck: (sessionId, at, code) => ({
+        scan: { open: stall.isTurnOpen(sessionId), attached: isAttached(sessionId) },
+        policy: policy.releaseVeto(sessionId),
+        ...(code === STALL_CODE ? { stall: { cleared: stall.isStallCleared(sessionId) } } : {}),
+      }),
     })
     const v2Writer = new ReviveV2StateWriter()
     const chainPorts = createLoopbackChainPorts({ apiBase: `http://127.0.0.1:${ctx.webServer.port}` })
@@ -584,58 +675,147 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
       armProbeLoop()
     }
 
+    /**
+     * 发前 (revive-recheck-1211 ②③) — **查救合一**: the ruled stagger only
+     * decides *when we look* (`planNudgeDelay`'s anti-herd delay below), and
+     * the look itself re-reads every premise from scratch before anything is
+     * emitted. The 2026-12-11 accident was exactly the gap between the two:
+     * `session-f98411a5`'s nudges landed +48s / +46s / +6m22s after
+     * `stall-cleared(activity)` had already logged, because the decision
+     * (and its 15 predicates) was made once, up to minutes earlier.
+     *
+     * Order: 三态 + 队列去重 first (在跑 → 一律不发, so a running session
+     * never even looks at the queue), then the policy / stall / ask layers,
+     * then either steer the queue's existing revive row (零追加) or send.
+     */
+    const fireNudge = async (sessionId: string, text: string, code?: string): Promise<void> => {
+      /** Attempted-and-withheld: clear the in-flight marker and land the evidence line. */
+      const withhold = (why: string): void => {
+        machine.onAttemptWithheld(sessionId)
+        log({
+          kind: 'log',
+          at: Date.now(),
+          event: 'nudge-superseded',
+          sessionId,
+          detail: { why, ...(code === undefined ? {} : { cause: code }) },
+        })
+      }
+
+      // 扫描层: raw `scan.open` unioned with the in-process turn view, plus attachment.
+      const scan = await scanRunning(sessionId)
+      const running = scan.open && scan.attached
+      const inbox = agentInbox(sessionId)
+      const queued = inbox?.nextTurn
+      const queuedReviveIds = Array.isArray(queued) ? reviveQueuedIds(queued) : []
+      const delivery = planNudgeDelivery({ running, queuedReviveIds })
+      if (delivery.action === 'skip') {
+        withhold('turn-running')
+        return
+      }
+
+      // policy 层 (A 类实时值 / B 类 breaker 决策时刻快照) + 第 16 条 +
+      // ask 闸 — all re-read at this instant, never replayed from the decision.
+      const premise: ReleasePremise = {
+        policy: policy.releaseVeto(sessionId),
+        ...(code === STALL_CODE ? { stall: { cleared: stall.isStallCleared(sessionId) } } : {}),
+        ask: askPending(sessionId),
+      }
+      const verdict = checkReleasePremise(premise, Date.now())
+      if (!verdict.ok) {
+        withhold(verdict.why)
+        return
+      }
+
+      if (delivery.action === 'steer') {
+        // 现成原语 = harness `commands.ts:676` (`inbox.remove` + `agent.steer`),
+        // referenced read-only — `inbox.claim` 取件语义 untouched. The queued
+        // row already carries the revive text, so 内容不设限 holds (救活 =
+        // 让队列里那条被领走并驱动一轮).
+        const agent = (ctx.get('agents') as { get(id: string): unknown } | undefined)?.get(sessionId) as
+          | { inbox?: { remove?: (id: string) => boolean }; steer?: (message: unknown) => void }
+          | undefined
+        const row = inbox?.nextTurn?.find((message) => (message as { id?: unknown }).id === delivery.itemId)
+        if (row !== undefined && typeof agent?.steer === 'function' && typeof agent.inbox?.remove === 'function') {
+          agent.inbox.remove(delivery.itemId)
+          agent.steer(row)
+          log({
+            kind: 'log',
+            at: Date.now(),
+            event: 'nudge-steered',
+            sessionId,
+            detail: { itemId: delivery.itemId, ...(code === undefined ? {} : { cause: code }) },
+          })
+          return
+        }
+        // The queue face named a row it will not hand over: append nothing
+        // (零追加 — the row itself still rides the next claim, so no revival
+        // is lost) and keep the drift loud instead of duplicating.
+        log({
+          kind: 'log',
+          at: Date.now(),
+          event: 'nudge-steer-failed',
+          sessionId,
+          detail: { itemId: delivery.itemId, ...(code === undefined ? {} : { cause: code }) },
+        })
+        return
+      }
+
+      await dispatchNudge(sessionId, text, {
+        header: (id) => childHeaders.get(id),
+        liveParent: (parentId) => (ctx.get('agents') as { get(id: string): unknown } | undefined)?.get(parentId),
+        runtime: () => ctx.get('subagents'),
+        prompt: async (targetId, body) => {
+          await sessions.prompt(
+            {
+              requestId: `session-revive-${randomUUID()}`,
+              sessionId: targetId,
+              mode: 'queue',
+              content: [{ type: 'text', text: body }],
+            },
+            abort.signal,
+          )
+        },
+        deliver: (parent, childId, body) =>
+          deliverChildPrompt(ctx.get('subagents'), parent, childId, body, abort.signal),
+        sent: () => {
+          log({ kind: 'log', at: Date.now(), event: 'nudge-sent', sessionId, ...(code === undefined ? {} : { detail: { cause: code } }) })
+        },
+        failed: (_id, error) => {
+          // Attempted and rejected: clear the machine's in-flight marker so
+          // the next decision can re-gate (a stuck marker would deny forever).
+          machine.onAttemptWithheld(sessionId)
+          log({
+            kind: 'log',
+            at: Date.now(),
+            event: 'nudge-failed',
+            sessionId,
+            detail: { error: String(error).slice(0, 300), ...(code === undefined ? {} : { cause: code }) },
+          })
+        },
+        unsendable: (_id, reason) => {
+          // Pre-send intercept (件1 fail-closed): no attempt, no fence probe.
+          machine.onAttemptWithheld(sessionId)
+          log({
+            kind: 'log',
+            at: Date.now(),
+            event: 'stall-unsendable',
+            sessionId,
+            detail: { reason, ...(code === undefined ? {} : { cause: code }) },
+          })
+        },
+      })
+    }
+
     const sendNudge = (sessionId: string, plannedAt: number, code?: string): void => {
       // Anti-herd (2026-11-12 ruling): a deferred batch released after its
       // plannedAt collapsed must still space its sends by the ruled stagger.
+      // 错峰只决定「什么时候看」——看的那一刻由 fireNudge 做全量新鲜检查。
       const plan = planNudgeDelay(plannedAt, lastNudgeAt, resolved.staggerMs, Date.now())
       lastNudgeAt = plan.lastNudgeAt
       const text = nudgeTextFor(code)
       const timer = setTimeout(() => {
         sendTimers.delete(timer)
-        void dispatchNudge(sessionId, text, {
-          header: (id) => childHeaders.get(id),
-          liveParent: (parentId) => (ctx.get('agents') as { get(id: string): unknown } | undefined)?.get(parentId),
-          runtime: () => ctx.get('subagents'),
-          prompt: async (targetId, body) => {
-            await sessions.prompt(
-              {
-                requestId: `session-revive-${randomUUID()}`,
-                sessionId: targetId,
-                mode: 'queue',
-                content: [{ type: 'text', text: body }],
-              },
-              abort.signal,
-            )
-          },
-          deliver: (parent, childId, body) =>
-            deliverChildPrompt(ctx.get('subagents'), parent, childId, body, abort.signal),
-          sent: () => {
-            log({ kind: 'log', at: Date.now(), event: 'nudge-sent', sessionId, ...(code === undefined ? {} : { detail: { cause: code } }) })
-          },
-          failed: (_id, error) => {
-            // Attempted and rejected: clear the machine's in-flight marker so
-            // the next decision can re-gate (a stuck marker would deny forever).
-            machine.onAttemptWithheld(sessionId)
-            log({
-              kind: 'log',
-              at: Date.now(),
-              event: 'nudge-failed',
-              sessionId,
-              detail: { error: String(error).slice(0, 300), ...(code === undefined ? {} : { cause: code }) },
-            })
-          },
-          unsendable: (_id, reason) => {
-            // Pre-send intercept (件1 fail-closed): no attempt, no fence probe.
-            machine.onAttemptWithheld(sessionId)
-            log({
-              kind: 'log',
-              at: Date.now(),
-              event: 'stall-unsendable',
-              sessionId,
-              detail: { reason, ...(code === undefined ? {} : { cause: code }) },
-            })
-          },
-        })
+        void fireNudge(sessionId, text, code)
       }, plan.delay)
       sendTimers.add(timer)
     }
@@ -701,6 +881,21 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
       // every event refreshes a silence clock; the armed timer does the rest.
       logStall(stall.onEvent(sessionId, event.type, typeof event.time === 'number' ? event.time : Date.now()))
       armStall()
+      // revive-recheck-1211 ④: an ask card that settled means the human's
+      // answer is driving the session — void the parked decision rather than
+      // letting the release chain hand a nudge to a turn that is already
+      // running. Observed as a `pending|unknown → clear` transition (the
+      // reader is TTL-cached, so one event may still see the stale value).
+      if (machine.hasPending(sessionId)) {
+        const settled = askPending(sessionId)
+        const before = askSeen.get(sessionId)
+        askSeen.set(sessionId, settled)
+        if (settled === 'clear' && before !== undefined && before !== 'clear') {
+          applyV2(machine.disposePending(sessionId, 'ask-settled'))
+        }
+      } else {
+        askSeen.delete(sessionId)
+      }
       if (event.type === 'turn/end') {
         const at = typeof event.time === 'number' ? event.time : Date.now()
         const reason = event.data.reason
@@ -907,21 +1102,10 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
     // checked, and quota-exempt (status counters/quota 零增).
     void runBootSweep({
       listRows: makeListRows(ctx.sessionController as unknown as SweepListApi, noticeRow),
-      readEvents: async (sessionId, signal) => {
-        // Resolved per read, not at activation: sessionPersistence is not in
-        // this plugin's inject graph, so an eager capture could bind before
-        // the backend constructs and stay undefined for the whole boot.
-        const persistence = ctx.get('sessionPersistence') as SweepPersistence | undefined
-        if (persistence === undefined) throw new Error('sessionPersistence unavailable')
-        const handle = await persistence.open(sessionId, 'read')
-        try {
-          const { events } = await handle.read(undefined, undefined, { signal })
-          return events
-        } finally {
-          await handle.close()
-        }
-      },
-      isAttached: (sessionId) => (ctx.get('agents') as { get(id: string): unknown } | undefined)?.get(sessionId) !== undefined,
+      // One seam shared with the send leg's raw re-read (revive-recheck-1211):
+      // same per-read resolution, same fail-closed behaviour.
+      readEvents: readStoredEvents,
+      isAttached,
       seedRoute: (sessionId, route) => machine.seedRoute(sessionId, route),
       // Design §4.2 rule two: the closed-error confirm classifies with the
       // SAME effective flow as the live turn/end path — refine first (拍板⑬),

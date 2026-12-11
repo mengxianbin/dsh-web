@@ -175,6 +175,12 @@ function cleared(at: number, cause: StallCause, reason: NonNullable<StallDetail[
 export class StallTracker {
   private readonly turns = new Map<string, OpenTurn>()
   private readonly stalledTurns = new Set<string>()
+  /**
+   * Sessions whose stalled episode has been **cleared** (revive-recheck-1211
+   * 第 16 条): armed on every `stall-cleared` flip, disarmed when a new
+   * episode crosses, dropped on disposal. See {@link isStallCleared}.
+   */
+  private readonly clearedTurns = new Map<string, number>()
   private heartbeatStalled = false
   private nextHeartbeatReadAt: number
 
@@ -200,18 +206,27 @@ export class StallTracker {
     if (type === 'turn/end') {
       if (open === undefined) return []
       this.turns.delete(sessionId)
-      if (this.stalledTurns.delete(sessionId)) return [cleared(at, 'turn-open-stall', 'turn-end', sessionId)]
+      if (this.stalledTurns.delete(sessionId)) {
+        this.clearedTurns.set(sessionId, at)
+        return [cleared(at, 'turn-open-stall', 'turn-end', sessionId)]
+      }
       return []
     }
     if (type === 'turn/start') {
       const records: StallRecord[] = []
-      if (this.stalledTurns.delete(sessionId)) records.push(cleared(at, 'turn-open-stall', 'turn-restart', sessionId))
+      if (this.stalledTurns.delete(sessionId)) {
+        this.clearedTurns.set(sessionId, at)
+        records.push(cleared(at, 'turn-open-stall', 'turn-restart', sessionId))
+      }
       this.turns.set(sessionId, { startedAt: at, lastAt: at })
       return records
     }
     if (open === undefined) return []
     open.lastAt = at
-    if (this.stalledTurns.delete(sessionId)) return [cleared(at, 'turn-open-stall', 'activity', sessionId)]
+    if (this.stalledTurns.delete(sessionId)) {
+      this.clearedTurns.set(sessionId, at)
+      return [cleared(at, 'turn-open-stall', 'activity', sessionId)]
+    }
     return []
   }
 
@@ -236,8 +251,49 @@ export class StallTracker {
   onDisposed(sessionId: string): StallRecord[] {
     const tracked = this.turns.delete(sessionId)
     const stalled = this.stalledTurns.delete(sessionId)
+    this.clearedTurns.delete(sessionId)
     if (tracked && stalled) return [cleared(this.now(), 'turn-open-stall', 'disposed', sessionId)]
     return []
+  }
+
+  /**
+   * 放行当刻扫描层同步面 (revive-recheck-1211 ②): is a turn open **right
+   * now**? The in-process mirror of the boot sweep's raw `scan.open`
+   * (`sweep.ts:453`), kept fresh by the same event stream the sweep reads —
+   * `turn/start` opens, `turn/end` closes, and mount seeds the checkpoint's
+   * `openTurnStartSeq` through {@link seedTurn}. Synchronous on purpose: the
+   * v2 machine's release gate is sync, while the raw-log re-read rides the
+   * send leg where an await already exists.
+   * @param sessionId - the session to inspect.
+   * @returns whether a turn is open for it.
+   */
+  isTurnOpen(sessionId: string): boolean {
+    return this.turns.has(sessionId)
+  }
+
+  /**
+   * 第 16 条「停滞前提仍成立」的 `stall 未 cleared` 半句 (revive-recheck-1211
+   * ②): has this session's stalled episode been **cleared** since it started?
+   *
+   * Why a "cleared" marker instead of `stalledTurns.has`: the two differ
+   * exactly across a restart. `stalledTurns` is in-memory, so a persisted
+   * pending decision replayed after a restart would read "not stalled" and be
+   * voided even though nothing disproved it — 宁漏 must not become a regression
+   * of `#revive-restart-gap-1126`. The cleared marker has the opposite
+   * default: absent = nobody proved the stall ended, so the premise stands.
+   *
+   * The marker is armed by the same facts that produced the decision — any
+   * event while the turn stays open (`stall.ts` `onEvent` → the
+   * `stall-cleared(reason=activity)` line), the turn closing, a restart of the
+   * turn, or disposal — and **disarmed when a new episode crosses**
+   * ({@link sweep}), so a clear recorded before this decision can never veto
+   * it. `decision 之后零新活动` and `stall 未 cleared` are the same fact here:
+   * any new activity clears the episode.
+   * @param sessionId - the session to inspect.
+   * @returns whether a stall clear has been recorded for its current episode.
+   */
+  isStallCleared(sessionId: string): boolean {
+    return this.clearedTurns.has(sessionId)
   }
 
   /**
@@ -290,6 +346,9 @@ export class StallTracker {
       const silentMs = at - open.lastAt
       if (silentMs >= this.options.turnOpenStallMs) {
         this.stalledTurns.add(sessionId)
+        // A new episode re-opens the premise: any clear recorded for the
+        // previous one belongs to the past and must not veto this decision.
+        this.clearedTurns.delete(sessionId)
         records.push(
           detected(at, {
             cause: 'turn-open-stall',

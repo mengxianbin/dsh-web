@@ -25,6 +25,7 @@
  */
 
 import type { AskPendingState } from './ask-pending.ts'
+import { checkReleasePremise, type ReleasePremise } from './release-recheck.ts'
 import type { TranscriptFirstGate } from './v2-transcript.ts'
 import {
   PROBE_MIN_INTERVAL_MS,
@@ -115,6 +116,21 @@ export type V2GateWhy =
   | 'relay-chain'
   | 'attempt-in-flight'
   | 'halted'
+  // ── revive-recheck-1211: 放行当刻三层重查的否决（全部 dispose，不 defer） ──
+  /** 扫描层: turn open AND owner attached — someone is driving it. */
+  | 'turn-running'
+  /** policy 层: the breaker stopped this session. */
+  | 'policy-tripped'
+  /** policy 层: an unexpired wall suspension still holds it. */
+  | 'policy-wall-suspended'
+  /** policy 层: the folded watermark reached the 1M line. */
+  | 'policy-context-limit'
+  /** 第 16 条: the stall this decision was made on has cleared. */
+  | 'stall-premise-lost'
+  /** ④ stall-cleared: the parked decision is void (evidence line, no send). */
+  | 'stall-cleared'
+  /** ④ ask-settled: the human's answer is driving the session, the decision is void. */
+  | 'ask-settled'
 
 /**
  * §6.3 frozen re-check cadence (freeze-reclaim-design-1127 Phase 1): a
@@ -263,6 +279,17 @@ export interface ReviveV2Options {
    * (test and legacy callers).
    */
   askPending?: (sessionId: string) => AskPendingState
+  /**
+   * revive-recheck-1211 ② — **放行当刻三层重查**: the shell's synchronous
+   * read of everything an outside actor can flip between the decision and
+   * the send (扫描层 `scan.open && isAttached` / policy 层 tripped·wall·1M /
+   * 第 16 条 stall premise). `releaseDue` consults it right before opening an
+   * attempt and **disposes** the parked decision on any veto — a vetoed
+   * decision is stale, not deferred (a later death or stall re-decides).
+   * Undefined = no recheck authority injected = the gate is off (test and
+   * legacy callers), the same opt-in shape as `frozenSet` / `askPending`.
+   */
+  releaseRecheck?: (sessionId: string, at: number, code?: string) => ReleasePremise
 }
 
 /**
@@ -276,6 +303,7 @@ export class ReviveV2Machine {
   private readonly now: () => number
   private readonly frozenSet?: () => ReadonlySet<string>
   private readonly askPending?: (sessionId: string) => AskPendingState
+  private readonly releaseRecheck?: (sessionId: string, at: number, code?: string) => ReleasePremise
   private readonly sessions = new Map<string, SessionState>()
   private readonly routes = new Map<string, RouteState>()
   /** Relay generation seeds: a spawned relay carries depth 1 from its first state. */
@@ -288,6 +316,7 @@ export class ReviveV2Machine {
     this.now = options.now ?? (() => Date.now())
     this.frozenSet = options.frozenSet
     this.askPending = options.askPending
+    this.releaseRecheck = options.releaseRecheck
   }
 
   // ── inputs ───────────────────────────────────────────────────────────────
@@ -727,9 +756,50 @@ export class ReviveV2Machine {
         })
         continue
       }
+      // ── revive-recheck-1211 ②: 放行当刻三层重查 ─────────────────────────
+      // Everything above answered "may this fire at all"; this answers "is
+      // the premise it was decided on STILL TRUE right now". The 15 ruled
+      // veto predicates were evaluated once, at decision time — by the time
+      // the stagger + anti-herd queue lets the send land (measured +48s /
+      // +46s / +6m22s on 2026-12-11, `session-f98411a5` 3/3) the session may
+      // already have woken. A failed premise means the decision is STALE, so
+      // it is disposed (pending cleared, zero attempt) rather than deferred:
+      // a later death or stall re-decides through the normal chain. Nothing
+      // here writes the ruled account (C 类零重放).
+      const premise = this.releaseRecheck?.(sessionId, at, pending.code)
+      if (premise !== undefined) {
+        const verdict = checkReleasePremise(premise, at)
+        if (!verdict.ok) {
+          state.pending = undefined
+          records.push({ kind: 'v2-gate', at, sessionId, verdict: 'deny', why: verdict.why })
+          continue
+        }
+      }
       records.push(...this.openAttempt(state, at, fireAt, pending.code))
     }
     return records
+  }
+
+  /**
+   * ④ (revive-recheck-1211): void a parked decision whose premise died —
+   * `stall-cleared` (the session moved again) and ask-settlement (the human's
+   * answer is driving it). Both used to be log-only lines while `releaseDue`
+   * still fired the nudge at its planned time.
+   * @param sessionId - the session holding the parked decision.
+   * @param why - which premise died (rides the evidence line).
+   * @returns the dispose line, or nothing when no decision was parked.
+   */
+  disposePending(sessionId: string, why: 'stall-cleared' | 'ask-settled'): V2Record[] {
+    if (!this.gate.ok) return [{ kind: 'v2-halt', at: this.now(), detail: this.gate.detail }]
+    const state = this.sessions.get(sessionId)
+    if (state === undefined || state.pending === undefined) return []
+    state.pending = undefined
+    return [{ kind: 'v2-gate', at: this.now(), sessionId, verdict: 'deny', why }]
+  }
+
+  /** Whether a parked decision exists for this session (shell-side settle observation). */
+  hasPending(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.pending !== undefined
   }
 
   // ── export (section seven contract) ──────────────────────────────────────
