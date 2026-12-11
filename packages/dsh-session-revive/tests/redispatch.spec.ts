@@ -37,6 +37,8 @@ interface Harness {
   leg: RedispatchLeg
   calls: Array<{ method: 'GET' | 'POST'; path: string; body?: Record<string, unknown> }>
   logs: RedispatchLogRecord[]
+  /** fixture dsh home (transcript / ask-projection fixtures land here). */
+  dir: string
   dispose: () => void
 }
 
@@ -50,7 +52,16 @@ const defaultTasks = (): Record<string, Record<string, unknown>> => ({
   },
 })
 
-function makeHarness(script: Script = {}, options: { workspace?: boolean; enabled?: boolean } = {}): Harness {
+function makeHarness(
+  script: Script = {},
+  options: {
+    workspace?: boolean
+    enabled?: boolean
+    /** §3.2 否决闸读面夹具（缺省不注入 = 该闸不检，老夹具零扰动）。 */
+    askPending?: (sessionId: string) => 'pending' | 'clear' | 'unknown'
+    frozenSet?: () => ReadonlySet<string>
+  } = {},
+): Harness {
   const dir = mkdtempSync(join(tmpdir(), 'redispatch-unit-'))
   mkdirSync(join(dir, 'storages'), { recursive: true })
   if (options.workspace !== false) {
@@ -83,9 +94,11 @@ function makeHarness(script: Script = {}, options: { workspace?: boolean; enable
     enabled: options.enabled ?? true,
     turnOpenMs: TURN_OPEN_MS,
     dshHome: dir,
+    ...(options.askPending === undefined ? {} : { askPending: options.askPending }),
+    ...(options.frozenSet === undefined ? {} : { frozenSet: options.frozenSet }),
     log: (record) => logs.push(record),
   })
-  return { leg, calls, logs, dispose: () => rmSync(dir, { recursive: true, force: true }) }
+  return { leg, calls, logs, dir, dispose: () => rmSync(dir, { recursive: true, force: true }) }
 }
 
 const decision = (action: string, at = 1_000): RedispatchObserved[] =>
@@ -97,7 +110,7 @@ const disposers: Array<() => void> = []
 afterEach(() => {
   while (disposers.length > 0) disposers.pop()?.()
 })
-const harness = (script?: Script, options?: { workspace?: boolean; enabled?: boolean }): Harness => {
+const harness = (script?: Script, options?: Parameters<typeof makeHarness>[1]): Harness => {
   const h = makeHarness(script, options)
   disposers.push(h.dispose)
   return h
@@ -168,14 +181,35 @@ describe('redispatch 发射腿（fsm-e14-redispatch-1205，Q1=B）', () => {
     expect(h.calls[0]?.path).toBe('/api/task-fsm/state')
   })
 
-  it('③c 挂起 + 救援窗口耗尽（tick 骑既有 sweep）→ 救不活走链', async () => {
+  it('③c 挂起 + 窗口内 ≥N 次 nudge 零事件（§3.1 软证据）→ 救不活走链', async () => {
     const h = harness()
     await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: decision('revive'), relaying: false })
     await h.leg.tick(1_000 + TURN_OPEN_MS - 1) // 窗口内不发
     expect(posts(h)).toHaveLength(0)
+    // §3.1：计时器单独不判死（反态 = ③d）——这里补上软证据：窗口内 nudge 已发 ≥N 且零事件。
+    await h.leg.observe({ kind: 'log', at: 1_500, event: 'nudge-sent', sessionId: DEAD })
+    await h.leg.observe({ kind: 'log', at: 2_500, event: 'nudge-sent', sessionId: DEAD })
     await h.leg.tick(1_000 + TURN_OPEN_MS)
     expect(posts(h).map((call) => call.body?.event ?? call.path)).toEqual(['E13', 'E14', '/api/session-dispatch'])
     expect(h.logs.some((line) => line.event === 'redispatch-ok')).toBe(true)
+  })
+
+  it('③d 计时器单独（无白名单证据、无否决闸命中）→ **不判死**：保持挂起零写', async () => {
+    const h = harness()
+    await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: decision('revive'), relaying: false })
+    await h.leg.observe({ kind: 'log', at: 1_500, event: 'nudge-sent', sessionId: DEAD }) // 0 < N=2
+    await h.leg.tick(1_000 + TURN_OPEN_MS)
+    expect(posts(h)).toHaveLength(0)
+    expect(h.logs.at(-1)).toMatchObject({
+      event: 'redispatch-hold',
+      detail: { why: 'no-death-evidence', nudges: 1 },
+    })
+    await h.leg.tick(1_000 + TURN_OPEN_MS * 2) // 闩：同原因不重复刷信号
+    expect(posts(h)).toHaveLength(0)
+    const evidenceHolds = h.logs.filter(
+      (line) => line.event === 'redispatch-hold' && line.detail?.why === 'no-death-evidence',
+    )
+    expect(evidenceHolds).toHaveLength(1)
   })
 
   it('④ 闸3：relay 意图在飞 → 让路零写（防双派）', async () => {
@@ -231,4 +265,128 @@ describe('redispatch 发射腿（fsm-e14-redispatch-1205，Q1=B）', () => {
     expect(h.calls).toHaveLength(0)
     expect(h.logs).toHaveLength(0)
   })
+})
+
+
+describe('「救不活」判据（redispatch-liveness-criteria-1211 §3.1/§3.2/§3.3）', () => {
+  const skipDecision = (reason: string): RedispatchObserved[] =>
+    [{ kind: 'decision', at: 1_000, sessionId: DEAD, action: 'skip', reason } as RedispatchObserved]
+
+  /** 预置：挂起（revive 决策 = 零写挂起）。 */
+  const armPending = async (h: Harness): Promise<void> => {
+    await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: decision('revive'), relaying: false })
+  }
+
+  /** 预置：挂起 + 窗口内 ≥N 次 nudge（软证据），使 tick 进入 due 分支。 */
+  const armSoftEvidence = async (h: Harness): Promise<void> => {
+    await armPending(h)
+    await h.leg.observe({ kind: 'log', at: 1_500, event: 'nudge-sent', sessionId: DEAD })
+    await h.leg.observe({ kind: 'log', at: 2_500, event: 'nudge-sent', sessionId: DEAD })
+  }
+
+  // ── §3.2 等待否决闸（命中即永不 chain，无论计时器多久）────────────────────
+  for (const state of ['pending', 'unknown'] as const) {
+    it(`①a ask 闸读作 ${state}（fail-closed）→ tick 零发射 + waiting-not-dead`, async () => {
+      const h = harness({}, { askPending: () => state })
+      await armSoftEvidence(h)
+      await h.leg.tick(1_000 + TURN_OPEN_MS)
+      expect(posts(h)).toHaveLength(0)
+      expect(h.logs.at(-1)).toMatchObject({
+        event: 'redispatch-hold',
+        detail: { why: 'waiting-not-dead', gate: 'ask-pending' },
+      })
+    })
+  }
+
+  it('①b frozen 闸命中 → tick 零发射 + waiting-not-dead', async () => {
+    const h = harness({}, { frozenSet: () => new Set([DEAD]) })
+    await armSoftEvidence(h)
+    await h.leg.tick(1_000 + TURN_OPEN_MS)
+    expect(posts(h)).toHaveLength(0)
+    expect(h.logs.at(-1)).toMatchObject({
+      event: 'redispatch-hold',
+      detail: { why: 'waiting-not-dead', gate: 'frozen' },
+    })
+  })
+
+  it('①c goal-blocked 挂起闩（stop-parked 置位）→ tick 零发射；goal-complete 解闩后放行', async () => {
+    const h = harness()
+    await armSoftEvidence(h)
+    await h.leg.observe({ kind: 'log', at: 3_000, event: 'stop-parked', sessionId: DEAD, detail: { cause: 'goal-blocked' } })
+    await h.leg.tick(1_000 + TURN_OPEN_MS)
+    expect(posts(h)).toHaveLength(0)
+    expect(h.logs.at(-1)).toMatchObject({
+      event: 'redispatch-hold',
+      detail: { why: 'waiting-not-dead', gate: 'goal-blocked' },
+    })
+    await h.leg.observe({ kind: 'log', at: 3_500, event: 'stop-parked', sessionId: DEAD, detail: { cause: 'goal-complete' } })
+    await h.leg.tick(1_000 + TURN_OPEN_MS)
+    expect(posts(h).map((call) => call.body?.event ?? call.path)).toEqual(['E13', 'E14', '/api/session-dispatch'])
+    expect(h.logs.some((line) => line.event === 'redispatch-release')).toBe(true)
+  })
+
+  it('①d FSM 等待 cause（quota-wait）→ tick 零发射（闸④，chain-dead 不入表）', async () => {
+    const tasks = defaultTasks()
+    tasks[TASK]!.cause = 'quota-wait'
+    const h = harness({ tasks })
+    await armSoftEvidence(h)
+    await h.leg.tick(1_000 + TURN_OPEN_MS)
+    expect(posts(h)).toHaveLength(0)
+    expect(h.logs.at(-1)).toMatchObject({
+      event: 'redispatch-hold',
+      detail: { why: 'waiting-not-dead', gate: 'fsm-cause:quota-wait' },
+    })
+  })
+
+  it('①e 等待结束（答卡 → clear）→ 放行出 redispatch-release 并走链', async () => {
+    let askState: 'pending' | 'clear' = 'pending'
+    const h = harness({}, { askPending: () => askState })
+    await armSoftEvidence(h)
+    await h.leg.tick(1_000 + TURN_OPEN_MS)
+    expect(posts(h)).toHaveLength(0)
+    askState = 'clear'
+    await h.leg.tick(1_000 + TURN_OPEN_MS)
+    expect(posts(h).map((call) => call.body?.event ?? call.path)).toEqual(['E13', 'E14', '/api/session-dispatch'])
+    expect(h.logs.filter((line) => line.event === 'redispatch-release')).toHaveLength(1)
+  })
+
+  // ── §3.1 真死白名单（计时器路径必须有证据）──────────────────────────────
+  it('② 转录真 decode 失败 = 强证据：无 nudge 计数也走链（not-found 不算证据）', async () => {
+    const h = harness()
+    const dir = join(h.dir, 'sessions', 'proj', DEAD)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'session.v1.jsonl.zstd'), Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from('x', 'utf8')]))
+    await armPending(h)
+    await h.leg.tick(1_000 + TURN_OPEN_MS)
+    expect(posts(h).map((call) => call.body?.event ?? call.path)).toEqual(['E13', 'E14', '/api/session-dispatch'])
+    expect(h.logs.some((line) => line.event === 'redispatch-ok' && String(line.detail?.why ?? '').includes('transcript-undecodable'))).toBe(true)
+  })
+
+  it('②b 转录「没落盘」（not-found）≠ 死：证据只剩软证据，nudge 不足 N → 不判死', async () => {
+    const h = harness()
+    await armPending(h)
+    await h.leg.observe({ kind: 'log', at: 1_500, event: 'nudge-sent', sessionId: DEAD })
+    await h.leg.tick(1_000 + TURN_OPEN_MS)
+    expect(posts(h)).toHaveLength(0)
+    expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-hold', detail: { why: 'no-death-evidence' } })
+  })
+
+  // ── §3.3 换代/配额单列（不属救不活 → 不 E13、不派、不入 pending）──────────
+  it('③g1 context-limit → generation-not-death 单列（零写、不入挂起窗）', async () => {
+    const h = harness()
+    await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: skipDecision('context-limit'), relaying: false })
+    expect(posts(h)).toHaveLength(0)
+    expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-hold', detail: { why: 'generation-not-death' } })
+    await h.leg.tick(1_000 + TURN_OPEN_MS * 2) // 不入 pending → 窗口无从谈起
+    expect(posts(h)).toHaveLength(0)
+  })
+
+  for (const reason of ['quota-exhausted', 'wall-suspended', 'evicted'] as const) {
+    it(`③g2 ${reason} → policy-not-death 单列（禁止靠换新会话洗配额）`, async () => {
+      const h = harness()
+      await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: skipDecision(reason), relaying: false })
+      expect(posts(h)).toHaveLength(0)
+      expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-hold', detail: { why: 'policy-not-death', reason } })
+    })
+  }
 })

@@ -372,31 +372,41 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
     // once at mount; while it fails, every v2 entry point logs only a halt
     // record and nothing can be sent.
     const firstGate = runTranscriptFirstGate()
+    // redispatch-liveness-criteria-1211 §3.2 等待否决闸读面：nudge 面与重派腿
+    // **同源同实例**——同一份 reader 两处注入，两面永远读到同一个等待态
+    // （原病灶 = ask 闸只装在 nudge 面、重派面零引用，两套判据打架）。
+    const frozenSet = makeFrozenSetReader()
+    const askPending = makeAskPendingReader()
     const machine = new ReviveV2Machine({
       gate: firstGate,
       resolveBaseURL: makeResolveBaseURL(ctx),
       // §6.3 唤醒对账 (freeze-reclaim-design-1127 Phase 1): frozen/locked
       // sessions are never auto-woken — revive, boot sweep and every wake
       // release share this one gate (fail-open when the FSM file is unreadable).
-      frozenSet: makeFrozenSetReader(),
+      frozenSet,
       // revive-askcard-skip-1127: a session whose tail still holds an
       // unsettled ask card is never nudged — same two gates, so event-driven
       // decisions, the boot sweep and every wake release all share it (they
       // converge on onReviveDecision / releaseDue). Fail-closed: an
       // unreadable projection parks the decision instead of sending.
-      askPending: makeAskPendingReader(),
+      askPending,
     })
     const v2Writer = new ReviveV2StateWriter()
     const chainPorts = createLoopbackChainPorts({ apiBase: `http://127.0.0.1:${ctx.webServer.port}` })
     // fsm-e14-redispatch-1205 发射腿挂载：同 loopback base（单写者 = transition
     // POST），live 才动作（与发 nudge 同门），救援窗口 = turnOpenMs 既有配置。
     // redispatch-killswitch-1211 停损：腿再加一道独立开关且**默认关**——它的
-    // 「救不活」判据是裸计时器（rescue-window-elapsed），会把「卡 ask 等人」
-    // 判死并换新会话（2026-12-11 三代连换实证，判据修复 = T2 另裁后才开）。
-    // 关掉只撤这一条腿：stall 探针、nudge 账、E13/E14 转移面全部不动。
+    // 「救不活」判据曾是裸计时器（rescue-window-elapsed），会把「卡 ask 等人」
+    // 判死并换新会话（2026-12-11 三代连换实证）。关掉只撤这一条腿：stall 探针、
+    // nudge 账、E13/E14 转移面全部不动。
+    // redispatch-liveness-1211 判据落码：§3.2 等待否决闸（同源 reader 注入下方
+    // askPending/frozenSet）+ §3.1 真死白名单（tick 必须有证据）+ §3.3 换代/配额
+    // 单列。**开关默认仍关**；恢复 = 改配置 + 重启（判据变更已获回执 criteria-build）。
     redispatch = createRedispatchLeg(createLoopbackRedispatchPorts(`http://127.0.0.1:${ctx.webServer.port}`), {
       enabled: resolved.mode === 'live' && resolved.redispatchEnabled,
       turnOpenMs: resolved.stall.turnOpenMs,
+      askPending,
+      frozenSet,
       log: (line) => {
         ctx.logger.info(`dsh-session-revive ${JSON.stringify({ mode: resolved.mode, ...line })}`)
       },

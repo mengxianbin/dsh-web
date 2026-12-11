@@ -123,7 +123,7 @@ dsh plugin --profile <name> add link:<repo>/packages/dsh-session-revive
 | `staggerMs` | number | `10000` | 复活计划的最小间隔；低于 `10000` 一律夹到 `10000` 并告警 |
 | `reviveCodes` | string[] | 裁定的可复活名单（`TRANSPORT`、`TIMEOUT`、`content_filter`、`MALFORMED_RESPONSE`） | 整体替换可复活类名单；配置只搬存放地，改值仍须重跑设计档 §4.1 统计再裁 |
 | `wallCodes` | string[] | 裁定的撞墙名单（设计枚举加其 `AUTH` 族与模型配置族） | 整体替换撞墙类名单，裁定义务同上 |
-| `redispatchEnabled` | boolean | `false` | 是否挂载 E13/E14 机械重派腿（仅 `live` 模式生效）。默认关 = `redispatch-killswitch-1211` 停损：该腿拿裸 30 分钟救援窗当「救不活」判据，会把卡在未结 ask 上的会话换成第二个活会话；判据修复另走 T2 裁定 |
+| `redispatchEnabled` | boolean | `false` | 是否挂载 E13/E14 机械重派腿（仅 `live` 模式生效）。默认关 = `redispatch-killswitch-1211` 停损：该腿拿裸 30 分钟救援窗当「救不活」判据，会把卡在未结 ask 上的会话换成第二个活会话；判据已由 `redispatch-liveness-1211` 落码：等待否决闸（ask 卡 / 冻结 / goal-blocked / FSM 等待类 cause 命中即永不 chain）+ 真死白名单（计时器单独不判死——须转录 decode 失败或 ≥2 次 nudge 零事件），`context-limit` 与配额类 skip 单列为换代/政策、不算死。恢复 = 改配置 + 重启 |
 
 数值类裁定参数由设计档定死、不可配置：4 小时窗口内每链 4 次（只计可复活类
 死亡）、10 分钟断路器、15 分钟内同码 2 次成波且 5 分钟无新同码错误才释放、
