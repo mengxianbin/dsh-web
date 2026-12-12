@@ -257,6 +257,67 @@ describe('turnOpen probe (缺项② 回合开但静默 ≥30min, turnOpen 第二
   })
 })
 
+describe('isLiveTurnOpen (ghost-turn-deny-1213 — 播种轮 vs 实开轮的来源标记)', () => {
+  it('seedTurn 后 isTurnOpen=true 但 isLiveTurnOpen=false；turn/start 实开两者都 true；turn/end 都 false', () => {
+    const h = makeHarness(undefined)
+    expect(h.tracker.isTurnOpen('s1')).toBe(false)
+    expect(h.tracker.isLiveTurnOpen('s1')).toBe(false)
+
+    // 播种 (mount seed = crash-orphan mirror): 探针面照旧算开轮（静默时钟
+    // 语义不动），放行/发送判面不算「本进程在跑」。
+    h.tracker.seedTurn('s1', T0)
+    expect(h.tracker.isTurnOpen('s1')).toBe(true)
+    expect(h.tracker.isLiveTurnOpen('s1')).toBe(false)
+
+    // 本进程实开：turn/start 把来源翻成 live。
+    h.tracker.onEvent('s1', 'turn/start', T0 + 1000)
+    expect(h.tracker.isTurnOpen('s1')).toBe(true)
+    expect(h.tracker.isLiveTurnOpen('s1')).toBe(true)
+
+    // 关轮：两个读口一起归 false。
+    h.tracker.onEvent('s1', 'turn/end', T0 + 2000)
+    expect(h.tracker.isTurnOpen('s1')).toBe(false)
+    expect(h.tracker.isLiveTurnOpen('s1')).toBe(false)
+  })
+
+  it('实开轮不被迟到的 re-seed 降级（seedTurn 对已跟踪轮仍是 no-op，来源保持 live）', () => {
+    const h = makeHarness(undefined)
+    h.tracker.onEvent('s1', 'turn/start', T0)
+    h.tracker.seedTurn('s1', T0 + 10 * TURN) // guard returns before marking seeded
+    expect(h.tracker.isTurnOpen('s1')).toBe(true)
+    expect(h.tracker.isLiveTurnOpen('s1')).toBe(true)
+  })
+
+  it('onDisposed 清掉来源标记：disposed 后再 seed 可重新播种（仍读非 live），随后 turn/start 翻 live', () => {
+    const h = makeHarness(undefined)
+    h.tracker.seedTurn('s2', T0)
+    expect(h.tracker.isLiveTurnOpen('s2')).toBe(false)
+    h.tracker.onDisposed('s2')
+    expect(h.tracker.isTurnOpen('s2')).toBe(false)
+    expect(h.tracker.isLiveTurnOpen('s2')).toBe(false)
+
+    // Re-seed after dispose: the entry comes back as a seed again (the
+    // seeded⊆turns invariant held across disposal — no stale marker leaks
+    // into a later live read).
+    h.tracker.seedTurn('s2', T0 + 1000)
+    expect(h.tracker.isTurnOpen('s2')).toBe(true)
+    expect(h.tracker.isLiveTurnOpen('s2')).toBe(false)
+    h.tracker.onEvent('s2', 'turn/start', T0 + 2000)
+    expect(h.tracker.isLiveTurnOpen('s2')).toBe(true)
+  })
+
+  it('播种轮的静默时钟与探针面零变化（isTurnOpen/sweep 照旧判 seeded 轮）', () => {
+    const h = makeHarness(undefined)
+    h.tracker.seedTurn('s2', T0)
+    h.now = T0 + TURN
+    const records = h.tracker.sweep(h.now)
+    expect(records).toHaveLength(1)
+    expect(records[0]?.detail.cause).toBe('turn-open-stall')
+    expect(h.tracker.isTurnOpen('s2')).toBe(true)
+    expect(h.tracker.isLiveTurnOpen('s2')).toBe(false)
+  })
+})
+
 describe('nextCheckAt (the shell timer contract)', () => {
   it('schedules the first heartbeat read at construction, then the cadence', () => {
     const h = makeHarness({ at: T0 - 1_000, field: 'heartbeatAt' })

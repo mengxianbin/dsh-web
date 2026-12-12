@@ -174,6 +174,13 @@ function cleared(at: number, cause: StallCause, reason: NonNullable<StallDetail[
  */
 export class StallTracker {
   private readonly turns = new Map<string, OpenTurn>()
+  /**
+   * Source markers for {@link turns} entries: the id is present when the
+   * entry was created by {@link seedTurn} (mount-time checkpoint seeding of a
+   * pre-mount turn) and absent when `turn/start` opened it in-process.
+   * See {@link isLiveTurnOpen} for why the two sources must be told apart.
+   */
+  private readonly seeded = new Set<string>()
   private readonly stalledTurns = new Set<string>()
   /**
    * Sessions whose stalled episode has been **cleared** (revive-recheck-1211
@@ -206,6 +213,7 @@ export class StallTracker {
     if (type === 'turn/end') {
       if (open === undefined) return []
       this.turns.delete(sessionId)
+      this.seeded.delete(sessionId)
       if (this.stalledTurns.delete(sessionId)) {
         this.clearedTurns.set(sessionId, at)
         return [cleared(at, 'turn-open-stall', 'turn-end', sessionId)]
@@ -219,6 +227,8 @@ export class StallTracker {
         records.push(cleared(at, 'turn-open-stall', 'turn-restart', sessionId))
       }
       this.turns.set(sessionId, { startedAt: at, lastAt: at })
+      // This process opened the turn itself — a live turn, no longer a seed.
+      this.seeded.delete(sessionId)
       return records
     }
     if (open === undefined) return []
@@ -241,6 +251,7 @@ export class StallTracker {
   seedTurn(sessionId: string, at: number): void {
     if (this.turns.has(sessionId)) return
     this.turns.set(sessionId, { startedAt: at, lastAt: at })
+    this.seeded.add(sessionId)
   }
 
   /**
@@ -250,6 +261,7 @@ export class StallTracker {
    */
   onDisposed(sessionId: string): StallRecord[] {
     const tracked = this.turns.delete(sessionId)
+    this.seeded.delete(sessionId)
     const stalled = this.stalledTurns.delete(sessionId)
     this.clearedTurns.delete(sessionId)
     if (tracked && stalled) return [cleared(this.now(), 'turn-open-stall', 'disposed', sessionId)]
@@ -264,11 +276,38 @@ export class StallTracker {
    * `openTurnStartSeq` through {@link seedTurn}. Synchronous on purpose: the
    * v2 machine's release gate is sync, while the raw-log re-read rides the
    * send leg where an await already exists.
+   *
+   * **Both sources count here** (seeded + live): the stall probe's silence
+   * clock must judge a pre-mount turn from the moment this plugin could
+   * observe it, so a seeded entry is a real open turn for `sweep`/`nextCheckAt`.
+   * The release/send 判面 (index.ts `releaseRecheck` / `scanRunning`) has
+   * moved to {@link isLiveTurnOpen} — this method's semantics are unchanged.
    * @param sessionId - the session to inspect.
-   * @returns whether a turn is open for it.
+   * @returns whether a turn is open for it (seeded or live).
    */
   isTurnOpen(sessionId: string): boolean {
     return this.turns.has(sessionId)
+  }
+
+  /**
+   * The release/send 判面's scan term (ghost-turn-deny-1213): is a turn open
+   * that **this process actually opened** (`turn/start` seen, no `turn/end`
+   * yet)?
+   *
+   * Why the source matters: {@link seedTurn} records a turn the checkpoint
+   * said was open at mount, but the crash's repair-written `turn/end` lands
+   * on the session's durable log at attach and never passes through this
+   * process's event stream — the seeded mirror would stay open forever. Read
+   * as 「正在跑」 next to an attached owner it denied every parked rescue with
+   * `turn-running` and disposed it (2026-12-13 02:54 boot sweep: five
+   * decisions evaporated). A seeded/orphan turn's driver is dead: it cannot
+   * double-drive anything, so it does not veto a release. The stall probe
+   * keeps using {@link isTurnOpen} — its silence clock still judges seeds.
+   * @param sessionId - the session to inspect.
+   * @returns whether a live (this-process-opened) turn is open for it.
+   */
+  isLiveTurnOpen(sessionId: string): boolean {
+    return this.turns.has(sessionId) && !this.seeded.has(sessionId)
   }
 
   /**
