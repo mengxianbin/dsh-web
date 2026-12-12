@@ -1146,6 +1146,97 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
   }
 
   /**
+   * POST /api/task-fsm/takeover — 同单 claim 接管端点（task-share-gate-impl-1212 N2，
+   * 母档 task-share-gate-1211 §三 B2，裁定甲 = 接管换绑）。
+   *
+   * 与 rebind 的分工：rebind 管**跨单**切单（from≠to），本端点管**同单** claim 移动——
+   * 用户显式重激活旧会话等「人显式动作」的合法接管出口：不拒死、不并存，机械痕必留。
+   * 复用 rebind 三段式（fsm-rebind-1126 §3.1）：Phase A 只读预检 → Phase B
+   * seal-check 现持有者（force 绕过）→ Phase C 单事务旧放新占 + 伪事件留痕。
+   * `reason` 全程必填（人显式动作机械痕，可带 ask 回执 id），history 恒 push
+   * `claim-takeover`（forceReason=reason；force 绕过 seal 时另标 kind:'forced'）。
+   * ⛔ 不触 G1–G6 / E8 / E13 判据本体（纯新增端点，母档 §五 N2）。
+   */
+  const takeover: WebRoute = {
+    kind: 'exact',
+    path: `${TASK_FSM_API_PREFIX}/takeover`,
+    handler: async (req, res) => {
+      if (!fenced(req, res)) return
+      if (req.method !== 'POST') { writeJson(res, 405, { ok: false, error: 'method not allowed: use POST' }); return }
+      let body: Record<string, unknown> | undefined
+      try { body = isObject(await readBoundedJson(req, BODY_MAX_BYTES)) } catch (error) {
+        if (error instanceof CharsetError) { writeBodyReadError(res, error); return }
+      }
+      const taskRef = typeof body?.taskRef === 'string' ? body.taskRef : ''
+      const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : ''
+      const reason = typeof body?.reason === 'string' ? body.reason.trim() : ''
+      const forced = body?.force === true
+      if (body === undefined || taskRef === '' || sessionId === '' || reason === '') {
+        writeJson(res, 400, { ok: false, error: 'body needs { taskRef, sessionId, reason, force? } — reason 必填（人显式动作机械痕）' }); return
+      }
+      const origin = typeof req.headers.host === 'string' && req.headers.host !== ''
+        ? `http://${req.headers.host}`
+        : undefined
+      const sealCheck = services.sealCheck ?? ((input) => sealCheckViaLoopback(input.ids, input.origin))
+      const refuse = (status: number, kind: string, detail: string, verdict?: string): void => {
+        // S3 可见性：host 侧拒绝留痕（与 transition/wake/ack/rebind 同形）。
+        console.warn(`[task-fsm] takeover REFUSED status=${status} taskRef=${taskRef} kind=${kind} detail=${detail}`)
+        writeJson(res, status, { ok: false, kind, detail, ...(verdict !== undefined ? { verdict } : {}) })
+      }
+      try {
+        // Phase A — 只读预检（拒 = 不进 store.update，真零写）。
+        const pre = store.load().tasks[taskRef]
+        if (pre === undefined) { writeJson(res, 404, { ok: false, error: 'unknown taskRef', hint: HINT_UNKNOWN_TASKREF }); return }
+        if (pre.state === 'done' || pre.state === 'cancelled') {
+          refuse(409, 'terminal', '终态已定；接管只对非终态（终态完整性，同 attach）'); return
+        }
+        const bound = typeof pre.session?.id === 'string' ? pre.session.id : ''
+        if (bound === '') {
+          refuse(409, 'no-claim', '记录无主 → 走 session/attach 空窗认领（takeover 只做有主移动）'); return
+        }
+        if (bound === sessionId) {
+          // 同 id 幂等 = 已是持有者，零写 200（同 attach 幂等形）。
+          writeJson(res, 200, { ok: true, idempotent: true, record: pre }); return
+        }
+        // Phase B — seal-check 现持有者（force+reason 绕过，语义同 rebind §3.2）。
+        if (!forced) {
+          if (origin === undefined) {
+            refuse(409, 'seal-required', 'seal-check 读不到请求 Host origin（fail-closed）', 'UNKNOWN'); return
+          }
+          const verdict = await sealCheck({ ids: [bound], origin })
+          if (!SEAL_PASS_VERDICTS.has(verdict.verdict)) {
+            refuse(409, 'seal-required', verdict.detail !== '' ? verdict.detail : `seal-check verdict=${verdict.verdict}（查不清即拦）；确属人显式接管 → force=true + reason 重发`, verdict.verdict)
+            return
+          }
+        }
+        // Phase C — 单事务：复校（TOCTOU）+ 旧放新占 + claim-takeover 史痕。
+        const outcome = store.update<{ status: 200; record: TaskRecord } | { status: 409; kind: string; detail: string }>((file) => {
+          const record = file.tasks[taskRef]
+          if (record === undefined) return { status: 409 as const, kind: 'not-found', detail: 'record vanished (TOCTOU)' }
+          if (record.state === 'done' || record.state === 'cancelled') return { status: 409 as const, kind: 'terminal', detail: '终态已定；接管只对非终态（TOCTOU 复校）' }
+          const now = typeof record.session?.id === 'string' ? record.session.id : ''
+          if (now === '') return { status: 409 as const, kind: 'no-claim', detail: '记录无主（TOCTOU）→ 走 session/attach' }
+          if (now === sessionId) return { status: 200 as const, record } // 幂等
+          record.session = { id: sessionId, mode: 'active', reason: '' }
+          record.history.push({
+            event: 'claim-takeover',
+            from: record.state,
+            to: record.state,
+            at: new Date().toISOString(),
+            forceReason: reason,
+            ...(forced ? { kind: 'forced' as const } : {}),
+          })
+          return { status: 200 as const, record }
+        })
+        if ('kind' in outcome) { refuse(outcome.status, outcome.kind, outcome.detail); return }
+        writeJson(res, 200, { ok: true, record: outcome.record })
+      } catch (error) {
+        writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  }
+
+  /**
    * POST /api/task-fsm/parent — 板 → FSM parent 镜像的最小写入口（#fsm-turnend-wire-1126）。
    *
    * parent 是**结构边字段**（archive.ts childrenOf / root 判据的输入），不是状态转移：
@@ -1286,5 +1377,5 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
     },
   }
 
-  return [state, session, attach, notify, archive, scope, create, transition, wake, freeze, ack, rebind, parent, freezeControl]
+  return [state, session, attach, notify, archive, scope, create, transition, wake, freeze, ack, rebind, takeover, parent, freezeControl]
 }
