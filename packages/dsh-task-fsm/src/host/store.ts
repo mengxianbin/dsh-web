@@ -39,7 +39,7 @@
  * @module @linxin666/dsh-task-fsm/host/store
  */
 
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
   createFsmSegmentMemo,
@@ -71,6 +71,38 @@ interface FileFingerprint {
 function sameFile(a: FileFingerprint, b: FileFingerprint): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size
     && a.mtimeNs === b.mtimeNs && a.birthtimeNs === b.birthtimeNs
+}
+
+/**
+ * fsm-save-eperm-1212 — **transient environmental IO codes** on the write
+ * segment (rename EPERM on 2026-12-12 03:45 killed the host: `EPERM` from an
+ * antivirus scan window / foreign file lock is not a statement about the
+ * document). Only this closed set degrades; every other fs error keeps its
+ * pre-existing behaviour (propagates — routes answer 500, an unguarded timer
+ * path stays loud), so ENOSPC-class persistent failures are untouched.
+ */
+const TRANSIENT_IO_CODES: ReadonlySet<string> = new Set(['EPERM', 'EBUSY', 'EACCES', 'EAGAIN'])
+
+/** Bounded retry: 3 attempts, backoff 50→100 ms (≤150 ms total, failure path only). */
+const SAVE_IO_ATTEMPTS = 3
+const SAVE_IO_BACKOFF_MS: readonly number[] = [50, 100]
+
+/** True when `error` is one of the transient environmental IO codes above. */
+function isTransientIoError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const code = (error as NodeJS.ErrnoException).code
+  return typeof code === 'string' && TRANSIENT_IO_CODES.has(code)
+}
+
+/**
+ * Synchronous sleep for the bounded retry — `save()` is a sync face (the
+ * watcher tick and route handlers call it synchronously), so the backoff must
+ * block this thread. `Atomics.wait` parks without spinning; the total is
+ * capped at `SAVE_IO_BACKOFF_MS` (≤150 ms) and only ever runs on the failure
+ * path, so the event-loop cost is bounded and rare (可用性四问 ①②).
+ */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
 export class FsmStore {
@@ -228,18 +260,32 @@ export class FsmStore {
    *   just mutated out of `load()`/`update()`, i.e. a schema-valid baseline.
    * @throws when the document violates the schema or the semantic checks —
    *   loud, and the on-disk ledger stays exactly as it was.
+   *
+   * fsm-save-eperm-1212 — the write segment (mkdir/write/rename) is now
+   * **separated** from the schema check above, because the two are different
+   * kinds of failure: a schema violation is a statement about the document
+   * (fail-closed, `@throws` unchanged), while a *transient* environmental IO
+   * error (`EPERM`/`EBUSY`/`EACCES`/`EAGAIN` — antivirus scan windows,
+   * foreign file locks) is a statement about the machine and must not travel
+   * to the event-loop top and kill the host (the 2026-12-12 03:45 death).
+   * On a transient error the write is retried **bounded** (3 attempts,
+   * 50→100 ms backoff, ≤150 ms total) and, if it still fails, **degraded**:
+   * one loud `console.error`, a best-effort temp cleanup, this write is
+   * dropped — the on-disk ledger and the cache both stay exactly as they
+   * were, so the next `save()` (its document is re-derived by the caller
+   * from `load()`) simply tries again. Non-transient fs errors still throw,
+   * exactly as before.
    */
   save(file: FsmFile): void {
-    const dir = dirname(this.path)
-    mkdirSync(dir, { recursive: true })
     const str = JSON.stringify(file, null, 1)
     // Validate the very bytes about to be written, and keep the *normalized*
     // result: `cachedFile` must equal `parseFsmFile(bytes)` (the memoization
     // invariant), which is what a cold reader would get from these bytes.
+    // ⛔ This throw is the fail-closed contract above — it happens before any
+    // fs touch and is never part of the degraded path.
     const normalized = parseFsmFileSegmented(JSON.parse(str), this.memo)
     const temp = `${this.path}.${process.pid}.${Date.now()}.tmp`
-    writeFileSync(temp, str, 'utf8')
-    renameSync(temp, this.path)
+    if (!this.persist(temp, str)) return // degraded: loud log already emitted, disk + cache untouched
     // The rename produced a fresh inode + birthtime — write the new
     // fingerprint back together with the just-validated document, so the next
     // `load()` sees byte-identical-by-our-own-hand bytes and hits. If the
@@ -256,6 +302,48 @@ export class FsmStore {
     } catch {
       this.dropCache()
     }
+  }
+
+  /**
+   * Write segment of `save()` (fsm-save-eperm-1212): mkdir + write + rename
+   * under one bounded retry for transient environmental IO errors.
+   * @param temp - the unique temp path this write renames from.
+   * @param str - the exact bytes to land.
+   * @returns `true` when the bytes landed on `this.path`; `false` when a
+   *   transient error survived all attempts (loud log emitted, temp cleaned
+   *   best-effort, caller must leave disk + cache untouched).
+   * @throws for every non-transient error, after any transient attempts —
+   *   unchanged pre-existing behaviour (routes → 500, unguarded paths loud).
+   */
+  private persist(temp: string, str: string): boolean {
+    const dir = dirname(this.path)
+    let last: unknown
+    for (let attempt = 1; attempt <= SAVE_IO_ATTEMPTS; attempt++) {
+      if (attempt > 1) sleepSync(SAVE_IO_BACKOFF_MS[attempt - 2] ?? 0)
+      try {
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(temp, str, 'utf8')
+        renameSync(temp, this.path)
+        return true
+      } catch (error) {
+        if (!isTransientIoError(error)) throw error
+        last = error
+      }
+    }
+    // Exhausted: degrade, never silently — one loud line, then drop this
+    // write. The caller (watcher tick / route) keeps running; the next save
+    // retries because the caller re-derives its document from `load()`.
+    console.error(
+      `[task-fsm] save degraded (fsm-save-eperm-1212): transient IO blocked the ledger write `
+      + `after ${SAVE_IO_ATTEMPTS} attempts; write dropped, disk unchanged, retried next save `
+      + `path=${this.path} error=${last instanceof Error ? last.message : String(last)}`,
+    )
+    try {
+      unlinkSync(temp) // best-effort: the temp may never have landed
+    } catch {
+      // cleanup is never a reason to fail the degrade path
+    }
+    return false
   }
 
   /**
