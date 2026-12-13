@@ -13,6 +13,7 @@ import { appendPluginRecord, type Session } from '@deepseek-ai/dsh-session'
 import type { LedgerDocument } from '../src/host/ledger.ts'
 import type { InventorySources } from '../src/host/inventory.ts'
 import type { AliveBinding, BindingOutcome, FsmTaskLike, VerdictSources } from '../src/host/archive-verdict.ts'
+import { saveHashesOf } from '../src/host/archive-verdict.ts'
 import type { HandoffRunner } from '../src/host/handoff.ts'
 
 /**
@@ -424,6 +425,14 @@ export function fixtureSources(spec: {
   fsm?: Readonly<Record<string, FsmTaskLike>> | null
   /** save-status stdout line; `null` = unreadable; omitted = {@link FIXTURE_SAVE_GREEN}. */
   save?: string | null
+  /**
+   * 该单自己的 save-commit axis (案 B, archive-lamp-head-drift-1212): the
+   * board-row task commits dims 3+4 ride. `null` = 读不到 (both dims fold
+   * `task-commits-unreadable` → UNKNOWN); omitted = derived from the save
+   * line's declared `hashes=` cell (fixture convenience — pre-案 B fixtures
+   * declared their batch there, so they keep their axis).
+   */
+  commits?: readonly string[] | null
   /** debt-scan reading; `null` = unreadable; omitted = zero markers. */
   debt?: { readonly count: number } | { readonly error: string } | null
   /**
@@ -482,6 +491,10 @@ export function fixtureSources(spec: {
       if (found === undefined) return { kind: 'none' } as const
       if (found === null) return null
       return { kind: 'found', taskRef: found } as const
+    },
+    async taskCommits() {
+      if (spec.commits === undefined) return saveHashesOf(save)
+      return spec.commits
     },
     async saveStatus() {
       return save

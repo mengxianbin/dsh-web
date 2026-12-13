@@ -2,8 +2,10 @@
 /**
  * The archive-readiness four-tuple (lamp-wiring-1126, §8.4):
  * - fold semantics per dimension (pass / fail / unreadable, fail precedence),
- * - the machine readings behind each dimension (save-status `repos=` cell,
- *   debt-scan count/error shapes, FSM done+E8, alive binding),
+ * - the machine readings behind each dimension (the board-row task commit
+ *   axis feeding save-status `repos=` cell + debt-scan count/error shapes —
+ *   案 B archive-lamp-head-drift-1212, never the workspace HEAD; FSM done+E8,
+ *   alive binding),
  * - fail-closed at the REST gate: ANY dimension unreadable ⇒ the id refuses
  *   with `seal-required` + the UNKNOWN grouping and NOTHING is written,
  * - two-leg consistency (seal-lamp-consistency-1114): the C1 pull route and
@@ -14,7 +16,7 @@
  */
 
 import { existsSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { AddressInfo } from 'node:net'
@@ -24,7 +26,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { Session } from '@deepseek-ai/dsh-session'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
-import { computeFourTuple, createVerdictSources, debtScanArgs, foldFourTuple, fourTupleRefOf, saveHashesOf, type FourTuple, type VerdictSources } from '../src/host/archive-verdict.ts'
+import { computeFourTuple, createVerdictSources, debtScanArgs, extractRowCommits, foldFourTuple, fourTupleRefOf, locateBoardRow, saveHashesOf, type FourTuple, type VerdictSources } from '../src/host/archive-verdict.ts'
 import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService } from '../src/host/janitor.ts'
 import { analyzeSeal, clearSealMemo } from '../src/host/seal.ts'
@@ -577,9 +579,9 @@ describe('third source — neither source knows ⇒ grep transcript + git commit
   })
 })
 
-describe('debt dim rides the save line hashes= commit axis (archive-gate-fakegreen-1203 ④)', () => {
-  it('operator passes the declared commits to debt-scan; markers in that range fold red (暂存区空也拦)', async () => {
-    // Given a save line whose hashes= names the batch commits (背书行形态)
+describe('debt dim rides the task commit axis (archive-gate-fakegreen-1203 ④; 输入轴换代 = 案 B archive-lamp-head-drift-1212)', () => {
+  it('operator passes the task axis to debt-scan; markers in that range fold red (暂存区空也拦)', async () => {
+    // Given a fixture whose declared axis names the batch commits (板行该单提交)
     const inner = fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } } })
     const seen: Array<readonly string[]> = []
     const sources: VerdictSources = {
@@ -601,8 +603,8 @@ describe('debt dim rides the save line hashes= commit axis (archive-gate-fakegre
     expect(result).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-debt' }))
   })
 
-  it('operator keeps the staged leg when hashes= is empty (真·无提交 → 不误拦)', async () => {
-    // Given a save line that declares no commit (nothing to scan)
+  it('operator keeps the staged leg when the axis is empty (真·无提交 → 不误拦)', async () => {
+    // Given a fixture whose declared axis carries no commit (nothing to scan)
     const inner = fixtureSources({
       bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } },
       save: 'SAVE_STATUS=DONE repo=/x repos=0/0 hashes=',
@@ -792,5 +794,175 @@ describe.runIf(existsSync(REAL_DEBT_SCAN))('real debt-scan.py end-to-end — acc
     // Then the documented empty-diff reading passes — no false block.
     expect(result.readings.debt).toEqual({ state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'no-diff-to-scan' })
     expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-pass' }))
+  })
+})
+
+// -- 案 B: the shared commit axis reads the task's own board row -------------
+// -- (archive-lamp-head-drift-1212, T2 择定 2026-12-13; 三夹具 = 验收①) ------
+
+describe('案 B axis — dims ride the task commits, never the workspace HEAD (archive-lamp-head-drift-1212)', () => {
+  it('fixture①: HEAD diff 含词 ∧ 该单提交不含 → 该单 debt 维绿（轴 = 板行该单提交）', async () => {
+    // Given a fixture whose board axis differs from the save line's declared
+    // batch: the old wiring fed debt-scan the save line / workspace HEAD,
+    // the new wiring feeds exactly the board-row task commits.
+    const inner = fixtureSources({
+      bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } },
+      save: 'SAVE_STATUS=DONE repo=/x repos=1/1 hashes=deadbeef',
+      commits: ['0badc0de'],
+    })
+    const seen: Array<readonly string[]> = []
+    const sources: VerdictSources = {
+      ...inner,
+      debtScan: (_root: string, commits: readonly string[]): Promise<{ readonly count: number } | { readonly error: string }> => {
+        seen.push(commits)
+        // The task's own commits are clean; whoever committed to HEAD last
+        // (the 词表撞叙事 red) is off this axis by construction.
+        return Promise.resolve({ count: 0 })
+      },
+    }
+    const result = await verdict(sources)
+    expect(seen).toEqual([['0badc0de']])
+    expect(result.readings.debt).toEqual({ state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'no-debt-markers' })
+    expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-pass' }))
+  })
+
+  it('fixture②: 该单提交含词 → debt 红（不虚空化）', async () => {
+    const result = await verdict(fixtureSources({
+      bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } },
+      commits: ['feedface'],
+      debt: { count: 2 },
+    }))
+    expect(result.readings.debt).toEqual({ state: 'fail', source: 'scripts/dsh/debt-scan.py --json', note: 'debt-markers-2' })
+    expect(result).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-debt' }))
+  })
+
+  it('fixture③: 读不到该单提交 → pushed/debt 双 unreadable → UNKNOWN 拦（⛔ 读不到不放绿）', async () => {
+    const result = await verdict(fixtureSources({
+      bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } },
+      commits: null,
+    }))
+    expect(result).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-pushed' }))
+    expect(result.readings.pushed).toEqual({ state: 'unreadable', source: 'scripts/git/save-status.py (repos= cell)', note: 'task-commits-unreadable' })
+    expect(result.readings.debt).toEqual({ state: 'unreadable', source: 'scripts/dsh/debt-scan.py --json', note: 'task-commits-unreadable' })
+  })
+})
+
+const REAL_PREDICATE_CHECK = join(MNOTE, 'scripts', 'dsh', 'predicate-check.py')
+
+/** A repo where HEAD carries a debt marker (someone else's later commit) while an earlier clean commit is the task's own save tip. */
+function axisRepo(): { dir: string; clean: string; dirty: string } {
+  const dir = tempRepo()
+  mkdirSync(join(dir, 'content', 'tech', 'ai', 'dsh'), { recursive: true })
+  writeFileSync(join(dir, 'content', 'tech', 'ai', 'dsh', 'tasks.md'), '# board\n')
+  writeFileSync(join(dir, 'base.md'), '# base\n')
+  // The production debtScan spawns `<root>/scripts/dsh/debt-scan.py`; the
+  // fixture repo needs the real script on disk (same trick as axis-preflight).
+  mkdirSync(join(dir, 'scripts', 'dsh'), { recursive: true })
+  writeFileSync(join(dir, 'scripts', 'dsh', 'debt-scan.py'), readFileSync(REAL_DEBT_SCAN, 'utf8'))
+  gitIn(['add', '.'], dir)
+  gitIn(['commit', '-q', '-m', 'base'], dir)
+  // The task's own save commit: clean, no marker words.
+  writeFileSync(join(dir, 'notes.md'), '本单改动已入仓。\n')
+  gitIn(['add', 'notes.md'], dir)
+  gitIn(['commit', '-q', '-m', 'task: own save commit'], dir)
+  const clean = gitIn(['rev-parse', 'HEAD'], dir)
+  // Someone else's later commit onto HEAD: carries a marker word — the old
+  // HEAD axis scanned THIS and red-flagged every session at that instant.
+  writeFileSync(join(dir, 'intruder.md'), '排期里那条 待施工 还没立单。\n')
+  gitIn(['add', 'intruder.md'], dir)
+  gitIn(['commit', '-q', '-m', 'other: carries a debt marker'], dir)
+  const dirty = gitIn(['rev-parse', 'HEAD'], dir)
+  return { dir, clean, dirty }
+}
+
+/** Write the fixture board row for REF; `hash = null` = a row carrying no pointer at all (两源皆无). */
+function writeAxisBoard(dir: string, hash: string | null): void {
+  const tail = hash === null
+    ? '  **【收口随注】** 本行无任何提交指针\n'
+    : `  **【收口随注】** 落点头 \`${hash}\`\n`
+  writeFileSync(join(dir, 'content', 'tech', 'ai', 'dsh', 'tasks.md'), `- [x] **夹具任务（taskRef 锚 = \`${REF}\`）** — 定义行\n${tail}`)
+}
+
+/** The gate on a real repo: fixture dims everywhere except the axis + debt legs, which run the production readers. */
+function axisGate(dir: string): VerdictSources {
+  const prod = createVerdictSources({
+    origin: () => undefined,
+    workspacePath: () => dir,
+    workspaceOwner: () => 'ws-axis',
+    sessionDir: () => undefined,
+  })
+  return {
+    ...fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-axis' } }, root: dir, save: 'SAVE_STATUS=DONE repo=/x repos=1/1 hashes=fixture' }),
+    taskCommits: (root, ref) => prod.taskCommits(root, ref),
+    debtScan: (root, commits) => prod.debtScan(root, commits),
+  }
+}
+
+describe.runIf(existsSync(REAL_DEBT_SCAN))('real board-row axis end-to-end — 案 B 三夹具 (验收①, m-note 真脚本 + 临时 git 仓)', () => {
+  it('夹具①: HEAD diff 含词 ∧ 该单提交不含 → debt 绿（真 debt-scan 扫该单轴，⛔ 不扫 HEAD）', async () => {
+    const { dir, clean } = axisRepo()
+    writeAxisBoard(dir, clean)
+    const gate = axisGate(dir)
+    const seen: Array<readonly string[]> = []
+    const sources: VerdictSources = {
+      ...gate,
+      debtScan: (root, commits) => {
+        seen.push(commits)
+        return gate.debtScan(root, commits)
+      },
+    }
+    const result = await verdict(sources)
+    expect(seen).toEqual([[clean]])
+    expect(result.readings.debt).toEqual({ state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'no-debt-markers' })
+    expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-pass' }))
+  })
+
+  it('夹具②: 该单提交含词 → debt 红（真 debt-scan 命中 marker）', async () => {
+    const { dir, dirty } = axisRepo()
+    writeAxisBoard(dir, dirty)
+    const result = await verdict(axisGate(dir))
+    expect(result.readings.debt).toEqual({ state: 'fail', source: 'scripts/dsh/debt-scan.py --json', note: 'debt-markers-1' })
+    expect(result).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-debt' }))
+  })
+
+  it('夹具③: 板行两源皆无 → taskCommits null → UNKNOWN 拦（读不到不放绿）', async () => {
+    const { dir } = axisRepo()
+    writeAxisBoard(dir, null)
+    const gate = axisGate(dir)
+    expect(await gate.taskCommits(dir, REF)).toBeNull()
+    const result = await verdict(gate)
+    expect(result).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-pushed' }))
+    expect(result.readings.debt.note).toBe('task-commits-unreadable')
+  })
+})
+
+describe.runIf(existsSync(REAL_PREDICATE_CHECK))('board-row extraction parity — TS port vs python _mc_extract_hashes (双造防漂移机检)', () => {
+  const REF_PARITY = 'content/tech/ai/dsh/tasks.md#parity-task'
+  const cases: ReadonlyArray<{ readonly name: string; readonly row: string; readonly expect: readonly string[] }> = [
+    { name: 'primary-single', row: '  **【收口随注】** 落点头 `aaa1111`\n', expect: ['aaa1111'] },
+    { name: 'primary-comma-chain', row: '  落点头 `aaa1111`,`bbb2222`\n', expect: ['aaa1111', 'bbb2222'] },
+    { name: 'in-pair-comma-no-match', row: '  落点头 `aaa1111,bbb2222`\n', expect: [] },
+    { name: 'parenthetical-tolerated', row: '  落点头（本批前段）= `aaa1111`\n', expect: ['aaa1111'] },
+    { name: 'cross-task-skipped', row: '  #other 收口随注（落点头 `aaa1111`）\n', expect: [] },
+    { name: 'endorsement-fallback', row: '  SAVE_STATUS=DONE repo=/x repos=1/1 hashes=ccc3333,ddd4444\n', expect: ['ccc3333', 'ddd4444'] },
+  ]
+  const tmp = mkdtempSync(join(tmpdir(), 'parity-board-'))
+  cases.forEach((c, index) => {
+    it(`parity: ${c.name}`, () => {
+      const text = `- [x] **t（taskRef 锚 = \`${REF_PARITY}\`）** — 定义行\n${c.row}`
+      const row = locateBoardRow(text, REF_PARITY)
+      expect(row).not.toBeNull()
+      if (row === null) return
+      expect(extractRowCommits(row.block)).toEqual(c.expect)
+      // The python original on the same row: its judge tail fails on the fake
+      // hashes (exit 2) — but the `hashes=` line prints BEFORE it, which is
+      // exactly the face this reader consumes.
+      const board = join(tmp, `case-${index}.md`)
+      writeFileSync(board, text)
+      const run = spawnSync('python', [REAL_PREDICATE_CHECK, 'merge-check', '--taskref', REF_PARITY, '--task', board, '--row-line', String(row.line)], { encoding: 'utf8' })
+      const match = /(?:^|\s)hashes=([0-9a-f][0-9a-f,]*)/.exec(run.stdout ?? '')
+      const pyHashes = match === null ? [] : match[1].replace(/,+$/, '').split(',').filter((hash) => hash !== '')
+      expect(pyHashes).toEqual(c.expect)
+    })
   })
 })
