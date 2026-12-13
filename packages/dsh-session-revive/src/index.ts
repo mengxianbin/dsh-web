@@ -436,10 +436,16 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
      * raw log (the sweep's own authority, `sweep.ts:453`) **unioned** with the
      * in-process turn view, so neither a write-behind lag nor a missed event
      * can make a running session look idle — union = 宁漏不误复活.
+     *
+     * live 口径 (ghost-turn-deny-1213): the in-process half reads
+     * `isLiveTurnOpen`, not `isTurnOpen` — a mount-seeded turn's driver died
+     * with the crash (its repair `turn/end` never reaches this event stream),
+     * so only a turn this process opened counts as 「正在跑」. The raw-log half
+     * keeps the union as-is.
      */
     const scanRunning = async (sessionId: string): Promise<ScanPremise> => {
       const attached = isAttached(sessionId)
-      const inProcess = stall.isTurnOpen(sessionId)
+      const inProcess = stall.isLiveTurnOpen(sessionId)
       let open = inProcess
       try {
         open = scanOpenTurn(await readStoredEvents(sessionId, abort.signal)).open || inProcess
@@ -472,12 +478,17 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
       // unreadable projection parks the decision instead of sending.
       askPending,
       // revive-recheck-1211 ② — 放行当刻三层重查: `releaseDue` re-reads
-      // 扫描层 (`isTurnOpen ∧ isAttached`) + policy 层 (`releaseVeto`, A 类
+      // 扫描层 (`isLiveTurnOpen ∧ isAttached`) + policy 层 (`releaseVeto`, A 类
       // 实时 / B 类决策时刻快照) + 第 16 条 (`stall 未 cleared`, only for
       // stall-originated decisions — an error/boot-sweep decision has no
       // stall to lose and would otherwise be voided wholesale).
+      // live 口径 (ghost-turn-deny-1213): the scan half is `isLiveTurnOpen` —
+      // a seeded (pre-mount/crash-orphan) turn's driver is dead, so beside an
+      // attached owner it must not read as 「正在跑」 (it disposed every parked
+      // rescue with `turn-running` on 2026-12-13 02:54). Stall probe face
+      // unchanged: `isTurnOpen` still feeds the silence clock.
       releaseRecheck: (sessionId, at, code) => ({
-        scan: { open: stall.isTurnOpen(sessionId), attached: isAttached(sessionId) },
+        scan: { open: stall.isLiveTurnOpen(sessionId), attached: isAttached(sessionId) },
         policy: policy.releaseVeto(sessionId),
         ...(code === STALL_CODE ? { stall: { cleared: stall.isStallCleared(sessionId) } } : {}),
       }),

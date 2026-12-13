@@ -84,6 +84,24 @@ export function applyTransition(
       if (payload.rulingReceipt !== true) return refuse('token-refused', 'E21 需要裁定回执落板行随注（设计行守卫列）', guardId)
       continue
     }
+    if (guardId === 'claim-holder') {
+      // task-share-gate-impl-1212 N1（母档 §三 A2）：跟进者入口持有者断言。
+      // claim = record.session.id（母档 §二零新账）；调用方必须自报 sessionId
+      // 且与挂名一致——空 claim 也要先 attach 认领（空窗不代认领），非持有者
+      // 走 takeover 接管（N2）或等重派。fail-closed：报文必带路（母档 §七）。
+      const bound = record.session?.id ?? ''
+      const want = payload.sessionId ?? ''
+      if (want === '' || want !== bound) {
+        return refuse(
+          'token-refused',
+          bound === ''
+            ? 'claim-holder: 记录无主，须先 session/attach 认领再转移（空窗不代认领）'
+            : `claim-holder: 调用方非 claim 持有者（挂名=${bound}）→ 先 POST /api/task-fsm/takeover 接管，或等 E14 重派`,
+          guardId,
+        )
+      }
+      continue
+    }
     const result = runGuard(guardId, deps, { taskRef: record.taskRef, scope: record.scope, event })
     if (!result.ok) return refuse('guard-refused', result.detail, result.guard)
   }

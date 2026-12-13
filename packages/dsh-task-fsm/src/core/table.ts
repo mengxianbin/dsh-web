@@ -54,13 +54,15 @@ export const EVENT_LABELS: Readonly<Record<EventId, string>> = {
   E22: '记录复用（常设锚）',
 }
 
-/** Guard ids from §2.4 (G1–G6) plus two cell-local precondition tokens. */
+/** Guard ids from §2.4 (G1–G6) plus three cell-local precondition tokens. */
 export type GuardId =
   | 'G1' | 'G2' | 'G3' | 'G4' | 'G5' | 'G6'
   /** E19 precondition: the record is actually awaiting a receipt. */
   | 'ack-pending'
   /** E21 precondition: the ruling receipt landed on the board (设计行守卫列). */
   | 'ruling-receipt'
+  /** E21 precondition (task-share-gate-impl-1212 N1): caller is the claim holder. */
+  | 'claim-holder'
 
 /** Side effects a transfer row carries beyond the state flip (D/C axes, §2.2). */
 export interface CellEffects {
@@ -318,8 +320,8 @@ export const MATRIX: Readonly<Record<State, StateCells>> = {
         effects: { sessionMode: 'cleared', cause: 'scope-cancelled' },
       },
       E21: {
-        kind: 'transfer', to: 'dynamic', guards: ['ruling-receipt'],
-        note: '按裁定转移；裁定回执落板行随注（§2.3 设计行）',
+        kind: 'transfer', to: 'dynamic', guards: ['ruling-receipt', 'claim-holder'],
+        note: '按裁定转移；裁定回执落板行随注（§2.3 设计行）；claim-holder = task-share-gate-impl-1212 N1（持有者才可复工，母档 §三 A2）',
         effects: { clearCause: true },
       },
     },

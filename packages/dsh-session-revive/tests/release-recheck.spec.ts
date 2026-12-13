@@ -195,6 +195,76 @@ describe('放行当刻三层重查 — releaseDue 打开 attempt 之前重读前
   })
 })
 
+/** The shell's reader, verbatim (index.ts `releaseRecheck`): live scan term.
+ * Module scope — oxlint consistent-function-scoping (ghost-turn-deny-1213). */
+function liveShellReader(stall: StallTracker, attached: () => boolean) {
+  return (sessionId: string): ReleasePremise => ({
+    scan: { open: stall.isLiveTurnOpen(sessionId), attached: attached() },
+    policy: { tripped: false },
+  })
+}
+
+/** Fresh tracker on a supplied clock. Module scope (named `liveTracker` so it
+ * never shadows the describe-scoped `tracker` fixtures) — same lint rule. */
+function liveTracker(now: { value: number }): StallTracker {
+  return new StallTracker({ heartbeatGraceMs: 900_000, turnOpenStallMs: 1_800_000 }, () => undefined, () => now.value)
+}
+
+describe('ghost-turn-deny-1213 — 放行判面改 live 口径：播种轮不再构成 turn-running', () => {
+  it('放行重查夹具：seed 播种 + attached → 照发 v2-attempt；turn/start 实开 + attached → 仍 deny turn-running', () => {
+    const clock = { value: T0 }
+    const stall = liveTracker(clock)
+    const reader = liveShellReader(stall, () => true)
+
+    // 播种轮（挂载播种的崩溃遗留开轮，镜像永不被 repair 关闭）+ 用户点开查看
+    // ——改前这里读到 open=true → turn-running → dispose；改后放行。
+    stall.seedTurn(SESSION, T0)
+    const seeded = harness(reader)
+    parkDecision(seeded.m)
+    seeded.clock.value = T0 + PARKED
+    const seededRecords = seeded.m.releaseDue(seeded.clock.value)
+    expect(kinds(seededRecords)).toContain('v2-attempt')
+    expect(seededRecords).not.toContainEqual(
+      expect.objectContaining({ kind: 'v2-gate', verdict: 'deny', why: 'turn-running' }),
+    )
+
+    // 反态不放水：本进程实开的轮（turn/start 后无 turn/end）+ attached 仍否决。
+    stall.onEvent(SESSION, 'turn/start', T0)
+    const live = harness(reader)
+    parkDecision(live.m)
+    live.clock.value = T0 + PARKED
+    expect(live.m.releaseDue(live.clock.value)).toEqual([
+      { kind: 'v2-gate', at: T0 + PARKED, sessionId: SESSION, verdict: 'deny', why: 'turn-running' },
+    ])
+    expect(live.m.hasPending(SESSION)).toBe(false)
+  })
+
+  it('发送腿同口径（scanRunning 的 inProcess 项）+ checkReleasePremise 输入层：raw 关轮时 seeded→open=false、live→true', () => {
+    const clock = { value: T0 }
+    const stall = liveTracker(clock)
+    const rawClosed = false // scanOpenTurn(raw).open for a closed tail (raw half unchanged)
+
+    // seeded: 探针面仍算开轮（isTurnOpen=true），但 live 项为 false →
+    // union(raw false, live false) = open=false → attached 也不再否决。
+    stall.seedTurn(SESSION, T0)
+    expect(stall.isTurnOpen(SESSION)).toBe(true)
+    const seededOpen = rawClosed || stall.isLiveTurnOpen(SESSION)
+    expect(seededOpen).toBe(false)
+    expect(checkReleasePremise({ scan: { open: seededOpen, attached: true }, policy: { tripped: false } }, T0)).toEqual({
+      ok: true,
+    })
+
+    // live: union(raw false, live true) = open=true → attached 照旧否决。
+    stall.onEvent(SESSION, 'turn/start', T0)
+    const liveOpen = rawClosed || stall.isLiveTurnOpen(SESSION)
+    expect(liveOpen).toBe(true)
+    expect(checkReleasePremise({ scan: { open: liveOpen, attached: true }, policy: { tripped: false } }, T0)).toEqual({
+      ok: false,
+      why: 'turn-running',
+    })
+  })
+})
+
 describe('④ stall-cleared / ask-settle 作废 state.pending', () => {
   it('stall-cleared(activity) → pending 作废 + 零 v2-attempt（2026-12-11 事故形态）', () => {
     const clock = { value: T0 }

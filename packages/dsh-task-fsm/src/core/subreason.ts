@@ -20,6 +20,7 @@ function historyEventLabel(event: HistoryEntry['event']): string {
   if (event === 'rebind-in') return '换绑入'
   if (event === 'rebind-out') return '换绑出'
   if (event === 'session-attach') return '会话挂载'
+  if (event === 'claim-takeover') return '接管换绑'
   if (event === 'E2') return '开工核验过（已退役）'
   return EVENT_LABELS[event]
 }

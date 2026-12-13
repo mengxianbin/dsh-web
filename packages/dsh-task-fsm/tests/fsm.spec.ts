@@ -217,17 +217,19 @@ describe('blocked / waiting rows', () => {
   })
 
   it('E21 needs the ruling receipt and resolves the dynamic target', () => {
-    const blocked = record('blocked', { cause: 'criterion-dispute' })
+    // task-share-gate-impl-1212 N1：E21 增 claim-holder 前置——本用例补
+    // sessionId=持有者（ruling-receipt 断言语义零改，claim-holder 三态见 claim-gate.spec.ts）。
+    const blocked = record('blocked', { cause: 'criterion-dispute', session: { id: 'session-holder', mode: 'active', reason: '' } })
     const noReceipt = applyTransition(blocked, 'E21', deps(), payload)
     expect(noReceipt.ok).toBe(false)
     if (!noReceipt.ok) expect(noReceipt.kind).toBe('token-refused')
-    const ruled = applyTransition(blocked, 'E21', deps(), { ...payload, rulingReceipt: true, to: 'active' })
+    const ruled = applyTransition(blocked, 'E21', deps(), { ...payload, rulingReceipt: true, to: 'active', sessionId: 'session-holder' })
     expect(ruled.ok).toBe(true)
     if (ruled.ok) {
       expect(ruled.record.state).toBe('active')
       expect(ruled.record.cause).toBeUndefined()
     }
-    const missingTarget = applyTransition(blocked, 'E21', deps(), { ...payload, rulingReceipt: true })
+    const missingTarget = applyTransition(blocked, 'E21', deps(), { ...payload, rulingReceipt: true, sessionId: 'session-holder' })
     expect(missingTarget.ok).toBe(false)
   })
 })

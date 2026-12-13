@@ -66,9 +66,23 @@ export type SessionAttachEvent = 'session-attach'
 /** The session-attach history event (schema validation face). */
 export const ATTACH_EVENTS: readonly SessionAttachEvent[] = ['session-attach']
 
+/**
+ * `claim-takeover` pseudo-event (task-share-gate-impl-1212, 母档 B2/N2): the
+ * same-task claim handover (POST /api/task-fsm/takeover) leaves this audit
+ * trail entry — history-face only, same pattern as the rebind marks /
+ * session-attach. NOT a transition-table event: from = to = current state, it
+ * never joins `EVENTS` / `EVENT_LABELS`, and it carries no `cellFor` cell.
+ * Always recorded (人显式动作必须留机械痕); `kind:'forced'` + `reason` ride
+ * along when the seal-check was bypassed with force.
+ */
+export type ClaimTakeoverEvent = 'claim-takeover'
+
+/** The claim-takeover history event (schema validation face). */
+export const TAKEOVER_EVENTS: readonly ClaimTakeoverEvent[] = ['claim-takeover']
+
 /** One history entry appended by every accepted transition (§2.6). */
 export interface HistoryEntry {
-  event: EventId | RebindEvent | RetiredEvent | SessionAttachEvent
+  event: EventId | RebindEvent | RetiredEvent | SessionAttachEvent | ClaimTakeoverEvent
   from: State
   to: State
   at: string
@@ -148,11 +162,12 @@ const StateSchema = z.union(STATES.map((s) => z.const(s)) as [ReturnType<typeof 
 const QueueSchema = z.union([z.const('none'), z.const('red'), z.const('yellow')])
 const ModeSchema = z.union([z.const('active'), z.const('frozen'), z.const('locked')])
 
-/** E1, E3–E22 plus the rebind / session-attach pseudo-events and retired E2 (history face only). */
+/** E1, E3–E22 plus the rebind / session-attach / claim-takeover pseudo-events and retired E2 (history face only). */
 const HistoryEventSchema = z.union([
   ...EVENTS.map((e) => z.const(e)),
   ...REBIND_EVENTS.map((e) => z.const(e)),
   ...ATTACH_EVENTS.map((e) => z.const(e)),
+  ...TAKEOVER_EVENTS.map((e) => z.const(e)),
   ...RETIRED_EVENTS.map((e) => z.const(e)),
 ] as [ReturnType<typeof z.const>, ...ReturnType<typeof z.const>[]])
 
@@ -268,6 +283,7 @@ function checkTaskSemantics(raw: Record<string, unknown>): void {
             && ((EVENTS as readonly string[]).includes(event)
               || (REBIND_EVENTS as readonly string[]).includes(event)
               || (ATTACH_EVENTS as readonly string[]).includes(event)
+              || (TAKEOVER_EVENTS as readonly string[]).includes(event)
               || (RETIRED_EVENTS as readonly string[]).includes(event))
           if (!known) {
             throw new Error(`task-fsm-state: task "${key}" history holds unknown event "${String(event)}"`)
