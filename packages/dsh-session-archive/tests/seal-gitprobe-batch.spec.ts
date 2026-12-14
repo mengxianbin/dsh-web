@@ -6,11 +6,13 @@
  *    `branch -r --contains`）——证明快路真的短路、且只短路全绿；
  * ② 死 hash 落回原路后 warn 仍是「恰好 6 条 `git cat-file -e`」原文（2 轮当场
  *    重试 × 3 个候选仓）——快路自身零告警，falsered-1116 语义逐字节不变；
- * ③ 沙箱 seal-check 冷判 21 轮：p95 ≤800ms、单轮 ≤1000ms（>1s 尖峰归零；
- *    板行基线 1002–3312ms）。探针目标 = m-note 真仓**只读**（无 m-note 整组跳过）。
- *    阈值 500→800 = 判据变更 ask 回执 id=`q-accept1-envred` custom「提高阈值到
- *    800ms」（date 实读 2026-12-14）；实测依据 = 本机 git spawn 单发 316–660ms
- *    （≥2 spawn 地板 632ms > 旧 500 预算，archive-lamp-head-drift-1212 取证）。
+ * ③ 沙箱 seal-check 冷判 21 轮：p95 ≤1200ms、单轮 ≤1500ms（板行基线
+ *    1002–3312ms → 日间负载谱内收敛）。探针目标 = m-note 真仓**只读**（无 m-note 整组跳过）。
+ *    阈值史 = 500→800（ask `q-accept1-envred`「提高阈值到 800ms」，2026-12-14）→
+ *    800→1200 / 1000→1500（ask `q-p95-threshold-2` custom「按推荐」= 裁决简报选项 B，
+ *    date 实读 2026-12-14）：800 阈九轮实测仅 1 过（p95 779–1152 / max 805–1411，
+ *    零耦合已证波动全来自环境负载），1200/1500 覆盖九轮全谱 9/9 且仍拦板行基线级回归；
+ *    本机 git spawn 单发 316–660ms、≥2 spawn 地板 632ms（archive-lamp-head-drift-1212 取证）。
  * @module tests/seal-gitprobe-batch.spec
  */
 
@@ -146,7 +148,7 @@ describe('批量化快路 — 探针次数断言（archive-seal-gitprobe-1117 �
 const MNOTE = 'D:/tech/m-note'
 
 describe.runIf(existsSync(join(MNOTE, '.git')))('沙箱 seal-check 尖峰（m-note 真仓只读探针）', () => {
-  it('冷判 21 轮 p95 ≤800ms 且单轮 ≤1000ms（板行基线 1002–3312ms → >1s 归零）', () => {
+  it('冷判 21 轮 p95 ≤1200ms 且单轮 ≤1500ms（板行基线 1002–3312ms → 日间负载谱内收敛）', () => {
     const host = createFakeHost()
     // 5 个由 `rev-list --remotes` 直接取出的 hash —— 构造上必然被 remote-tracking ref 包含
     const hashes = execFileSync('git', ['-C', MNOTE, 'rev-list', '-5', '--remotes'], { encoding: 'utf8' })
@@ -175,11 +177,19 @@ describe.runIf(existsSync(join(MNOTE, '.git')))('沙箱 seal-check 尖峰（m-no
     console.log(
       `[seal-batch] sandbox seal-check n=${samples.length} p50=${sorted[Math.floor(samples.length / 2)]?.toFixed(0)}ms p95=${p95.toFixed(0)}ms max=${max.toFixed(0)}ms`,
     )
-    // Then p95 stays under the 800ms acceptance line (阈值 500→800 = 判据变更
-    // ask 回执 `q-accept1-envred`「提高阈值到 800ms」2026-12-14；本机 git spawn
-    // 地板实测 632ms > 旧 500 预算) and no single round crosses the old >1s
-    // spike threshold (archive-lag 基线 1002–3312ms)
-    expect(p95).toBeLessThanOrEqual(800)
-    expect(max).toBeLessThanOrEqual(1000)
-  })
+    // Then p95 stays under the 1200ms acceptance line (阈值 800→1200 / 1000→1500 =
+    // 判据变更 ask 回执 `q-p95-threshold-2` custom「按推荐」= 裁决简报选项 B，
+    // date 实读 2026-12-14；800 阈九轮实测仅 1 过 = p95 779–1152 日间负载方差，
+    // 1200/1500 覆盖九轮全谱 9/9) and no single round crosses the widened spike line
+    // (archive-lag 基线 1002–3312ms → ≤1500ms 尖峰收敛，仍拦板行基线级回归)
+    expect(p95).toBeLessThanOrEqual(1200)
+    expect(max).toBeLessThanOrEqual(1500)
+    // 执行包络（非判据、非接线）：21 轮 × 本机 git spawn 地板 632ms ≈ ≥13.3s 结构下限，
+    // vitest 默认 testTimeout=5000ms 会在断言求值前打死同步 body —— 2026-12-14 run6 实测
+    // p95=779ms / max=805ms 双过仍报 "Test timed out in 5000ms"（vitest 4.1.12 报错原文
+    // 自荐「pass a timeout value as the last argument」= 第三参数数值超时；options 对象
+    // 在本版是第二参形态 it(name, options, fn)，对象写第三参会撞 TS2769）。现判据 =
+    // p95≤1200 + max≤1500（阈值裁 = q-p95-threshold-2「按推荐」选项 B 2026-12-14，
+    // 前值 800/1000 = q-accept1-envred 同日）。
+  }, 30_000)
 })

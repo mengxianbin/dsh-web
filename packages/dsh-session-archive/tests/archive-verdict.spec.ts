@@ -915,7 +915,10 @@ describe.runIf(existsSync(REAL_DEBT_SCAN))('real board-row axis end-to-end — �
     expect(seen).toEqual([[clean]])
     expect(result.readings.debt).toEqual({ state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'no-debt-markers' })
     expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-pass' }))
-  })
+    // 执行包络（非判据）：真 git e2e（axisRepo 建仓提交 + python debt-scan spawn）基线 3.4–4.4s
+    // 贴 vitest 默认 5s 天花板零余量 —— 2026-12-14 13:21 高压窗口实跑 12321ms 被 5s 打死
+    // （R2–R6 同测全绿）；断言本体零改。
+  }, 30_000)
 
   it('夹具②: 该单提交含词 → debt 红（真 debt-scan 命中 marker）', async () => {
     const { dir, dirty } = axisRepo()
@@ -923,7 +926,7 @@ describe.runIf(existsSync(REAL_DEBT_SCAN))('real board-row axis end-to-end — �
     const result = await verdict(axisGate(dir))
     expect(result.readings.debt).toEqual({ state: 'fail', source: 'scripts/dsh/debt-scan.py --json', note: 'debt-markers-1' })
     expect(result).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-debt' }))
-  })
+  }, 30_000)
 
   it('夹具③: 板行两源皆无 → taskCommits null → UNKNOWN 拦（读不到不放绿）', async () => {
     const { dir } = axisRepo()
@@ -933,7 +936,7 @@ describe.runIf(existsSync(REAL_DEBT_SCAN))('real board-row axis end-to-end — �
     const result = await verdict(gate)
     expect(result).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-pushed' }))
     expect(result.readings.debt.note).toBe('task-commits-unreadable')
-  })
+  }, 30_000)
 })
 
 describe.runIf(existsSync(REAL_PREDICATE_CHECK))('board-row extraction parity — TS port vs python _mc_extract_hashes (双造防漂移机检)', () => {
