@@ -48,7 +48,7 @@ import {
   type LedgerSource,
 } from './ledger.ts'
 import { analyzeSeal, isGreenSeal, isStaleSeal, sealMarker, type AnalyzeSealOptions } from './seal.ts'
-import { mayArchive, readIdentityTable, resolveActorClass, type IdentityClass } from './identity.ts'
+import { mayArchive, readDutyFlags, readIdentityTable, resolveActorClass, type IdentityClass } from './identity.ts'
 import { readFreezeControls, readManaged, resolveManaged, writeManaged, type FreezeControlMap, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { computeFourTuple, createVerdictSources, fourTupleRefOf, unresolvedReadings, type ArchiveVerdict, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
@@ -1671,6 +1671,11 @@ export class ArchiveService {
       // attention ledger ($DSH_HOME/session-attention.json).
       const identity = await readIdentityTable(this.dshHome)
       const actorClass = resolveActorClass(actor, identity)
+      // Scoped duty exemption (duty-flag-guard-1121, ruling 2026-12-14): a
+      // target with `duty: true` in $DSH_HOME/duty-flags.json may be
+      // archived by a boss even when its class is human; an unreadable
+      // ledger yields no exemption (fail toward refusing automation).
+      const dutyIds = await readDutyFlags(this.dshHome)
       // Protection for the automatic path only: live-store/current/in-flight
       // come from in-memory state, the target's running flag rides its row.
       const protectedBase = source === 'auto' ? this.protectedReason(currentSessionId) : undefined
@@ -1686,7 +1691,7 @@ export class ArchiveService {
           continue
         }
         const targetClass: IdentityClass = identity.get(id) ?? 'human'
-        if (!mayArchive(actorClass, targetClass)) {
+        if (!mayArchive(actorClass, targetClass, dutyIds.has(id))) {
           results.push({
             id,
             status: 'skipped',
