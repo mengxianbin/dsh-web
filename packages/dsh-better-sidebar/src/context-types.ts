@@ -437,13 +437,24 @@ export interface SidebarTeamMemberProjection {
 }
 
 /**
- * The Lead Session's published team state: durable roster identities and
- * phases, member errors, the non-deleted task views (0.1.6's `TeamView` shape,
- * enriched per task exactly like the service's own views), and the first
- * rejected Team record when the board had to stop at its last valid state.
+ * The Lead Session's published team state: the durable mode selection, the
+ * non-deleted task views (0.1.6's `TeamView` shape, enriched per task exactly
+ * like the service's own views), and the first rejected Team record when the
+ * board had to stop at its last valid state.
+ *
+ * The roster is NOT part of this value on a host at this package's engines
+ * floor: DSH 0.2.1-rc.2 dropped it (upgrade guide "agentTeam.members is
+ * removed"), because a team member IS a direct subagent of the Lead — so
+ * ./client/team-projection.ts derives the roster from the `subagentCatalog`
+ * projection instead. Reading `members` as if it were always there is what
+ * took the Tasks page down on 0.2.x hosts with
+ * `Cannot read properties of undefined (reading 'map')`.
  */
 export interface SidebarTeamProjection {
-  members: readonly SidebarTeamMemberProjection[]
+  /** The durable Team-mode selection; `false` = this session runs no team. */
+  enabled?: boolean
+  /** Pre-0.2.1-rc.2 hosts only — absent on every host this package supports. */
+  members?: readonly SidebarTeamMemberProjection[]
   tasks: readonly SidebarTeamTaskView[]
   failure?: string
 }
@@ -597,6 +608,12 @@ export interface SidebarSubagentCatalogEntry {
   mode: 'one-shot' | 'continuable' | 'unknown'
   /** Mode-specific label; continuable children always carry one. */
   label?: string
+  /**
+   * The child's agent name, unique among its siblings (catalog payload v3).
+   * Absent on entries recorded before names existed and on the modes that
+   * never carried one — the roster falls back to `label`, then to the id.
+   */
+  name?: string
 }
 
 /** The client sessions service face (only the list feed is needed). */

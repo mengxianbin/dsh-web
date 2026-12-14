@@ -548,6 +548,41 @@ function teamTask(over: Partial<SidebarTeamTaskView> = {}): SidebarTeamTaskView 
 }
 
 describe('Tasks page graph interactions and team board', () => {
+  it('renders on the 0.2.1-rc.2 team wire, which carries no roster (regression)', async () => {
+    // The current host publishes `{ enabled, tasks, failure? }` — no `members`.
+    // Reading it as a roster threw `Cannot read properties of undefined
+    // (reading 'map')` during render, so the whole page behind the host's
+    // error boundary showed nothing but its Retry button.
+    teamProjection = { enabled: true, tasks: [teamTask()] }
+    const store = makeStore(snapshotWithChildren(2))
+    const { container, unmount } = renderRoot(
+      createElement(SubagentView, { sessionId: 'root', active: true, ctx: makeCtx(store) }),
+    )
+    await flushJobs()
+    expect(container.querySelector('[data-team-board]')).not.toBeNull()
+    expect(container.querySelector('[data-graph-node="child-0"]')).not.toBeNull()
+    unmount()
+  })
+
+  it('draws no team board while Team mode is off (0.2.1-rc.2+)', async () => {
+    // Team mode is off by default, so this is the state every ordinary session
+    // reads — the board must stay hidden exactly like the host's own section.
+    teamProjection = { enabled: false, tasks: [] }
+    const store = makeStore(snapshotWithChildren(2))
+    const { container, unmount } = renderRoot(
+      createElement(SubagentView, { sessionId: 'root', active: true, ctx: makeCtx(store) }),
+    )
+    await flushJobs()
+    expect(container.querySelector('[data-team-board]')).toBeNull()
+    // The topology still draws: with no roster every settled child reads `done`
+    // and folds into the finished-work aggregate, so either the card itself or
+    // that aggregate must be on the canvas.
+    const drawn = container.querySelector('[data-graph-node="child-0"]')
+      ?? container.querySelector('[data-graph-node="fold:root"]')
+    expect(drawn, 'the Tasks page still renders its children').not.toBeNull()
+    unmount()
+  })
+
   it('expands an aggregate and opens its agent after separate background pans', async () => {
     const store = makeStore(snapshotWithChildren(2))
     const { container, unmount } = renderRoot(
