@@ -605,3 +605,96 @@ describe('title memo invalidation (archive-title-memo-1116 扩面判据)', () =>
     expect(second.rows.find(row => row.id === 'session-late')?.issues).not.toContain('no-title')
   })
 })
+
+describe('turn-end net-bottom honors persisted ARCHIVE-HELD intents (archive-held-race-1214)', () => {
+  /** 轮 end 放行是私有腿（seal-state 订阅的回调）；单测直调该腿，订阅接线归 seal-state.spec。 */
+  function releaseTurnEnd(service: ArchiveService, id: string): Promise<void> {
+    return (service as unknown as { releaseDeferred(id: string): Promise<void> }).releaseDeferred(id)
+  }
+
+  /** 一条被重绑的记录（非 done），可带/不带持久化押后意图。 */
+  function writeReboundFsm(host: FakeHost, held: unknown[]): void {
+    const taskRef = 'content/tech/ai/dsh/tasks.md#archive-held-race-1214'
+    writeFileSync(join(host.home, 'task-fsm-state.json'), JSON.stringify({
+      version: 1,
+      scopes: {},
+      tasks: {
+        [taskRef]: {
+          version: 1,
+          taskRef,
+          scope: 'content/tech/ai/dsh',
+          state: 'active',
+          queue: 'none',
+          title: 'held-race',
+          attempts: { redisp: 0, autofix: 0 },
+          history: [{ event: 'E1', from: 'backlog', to: 'active', at: '2026-12-14T00:00:00.000Z' }],
+          session: { id: 'session-other', mode: 'active', reason: '' },
+          ...(held.length > 0 ? { heldArchive: held } : {}),
+        },
+      },
+    }))
+  }
+
+  /** bot-worker 默认托管（defaultManagedMode 类别兜底）；无此行 = 查无记录按 human → non-managed 跳过。 */
+  function writeBotAttention(host: FakeHost): void {
+    writeFileSync(join(host.home, 'session-attention.json'), JSON.stringify({ sessions: { 'session-held': { class: 'bot-worker' } } }))
+  }
+
+  it('operator turn-end backfill archives a rebound record from its persisted held intent (archive-held-race-1214)', async () => {
+    // Given a rebound (non-done) FSM record whose persisted hold intent names session-held,
+    // When the turn-end backfill runs for that session,
+    // Then the session lands in the archive set with a via=held net receipt.
+    const host = createFakeHost({
+      feedItems: [
+        { sessionId: 'session-held', updatedAt: Date.now() },
+        { sessionId: 'session-plain', updatedAt: Date.now() },
+      ],
+      persistedIds: ['session-held', 'session-plain'],
+    })
+    writeBotAttention(host)
+    writeReboundFsm(host, [{ sessionId: 'session-held', at: '2026-12-14T00:00:01.000Z' }])
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {}) // test-standards-allow: SERIAL-NET 留痕即被测域状态，控制台是唯一观测面
+    // 四元组注入空表：session-held 未绑 → non-task → green（真读面在 FakeHome 必
+    // 4t-unreadable-contract，夹具走 fixtureSources 同 ③ 补门接口化测口径）。
+    const service = await settledService(host, {}, { verdictSources: fixtureSources({ bindings: {}, fsm: {} }) })
+    try {
+      await releaseTurnEnd(service, 'session-held')
+      expect(host.registry.archivedSessionIds).toContain('session-held')
+      expect(service.ledgerSnapshot().entries['session-held']?.archivedAt).toBeGreaterThan(0)
+      const net = warn.mock.calls.map((args) => String(args[0])).filter((line) => line.includes('SERIAL-NET'))
+      expect(net).toEqual([expect.stringContaining('id=session-held via=held')])
+
+      // 反例：无 done 行、无意图的会话在轮 end 不被动（网底不越权扩面）。
+      await releaseTurnEnd(service, 'session-plain')
+      expect(host.registry.archivedSessionIds).not.toContain('session-plain')
+    } finally {
+      warn.mockRestore()
+      service.stop()
+    }
+  })
+
+  it('operator turn-end backfill short-circuits a held intent already settled in the ledger (archive-held-race-1214)', async () => {
+    // Given a held intent whose session already sits in the archive ledger,
+    // When the turn-end backfill runs for that session,
+    // Then no net receipt is written and the ledger entry stays untouched.
+    const host = createFakeHost({
+      feedItems: [{ sessionId: 'session-held', updatedAt: Date.now() }],
+      persistedIds: ['session-held'],
+    })
+    await seedLedger(host, { 'session-held': { archivedAt: Date.now(), source: 'manual' } })
+    writeBotAttention(host)
+    writeReboundFsm(host, [{ sessionId: 'session-held', at: '2026-12-14T00:00:01.000Z' }])
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {}) // test-standards-allow: SERIAL-NET 留痕即被测域状态，控制台是唯一观测面
+    const service = await settledService(host)
+    try {
+      await releaseTurnEnd(service, 'session-held')
+      // 台账早退在前：零归档动作、零 SERIAL-NET 留痕（sticky 意图永不重复付费）。
+      const net = warn.mock.calls.map((args) => String(args[0])).filter((line) => line.includes('SERIAL-NET'))
+      expect(net).toEqual([])
+      expect(service.ledgerSnapshot().entries['session-held']?.archivedAt).toBeGreaterThan(0)
+    } finally {
+      warn.mockRestore()
+      service.stop()
+    }
+  })
+})

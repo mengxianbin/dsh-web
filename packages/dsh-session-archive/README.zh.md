@@ -65,6 +65,8 @@ dsh plugin --profile web add link:/path/to/dsh-web/packages/dsh-session-archive
 - **受保护会话无论手动还是自动都不会被删除**：运行中的会话、当前正在查看的会话、有运行中子会话的会话，以及正在执行其他归档操作的会话。绝不会通过强制停止会话来完成删除。
 - **归档按身份裁决（三值裁决表）。** `POST /archive` 必须带 `actor`——裁决会话 id 或 `manual` 这类人工通道名——缺失即 400。宿主拿它对照 dispatch 插件的注意力账本（`$DSH_HOME/session-attention.json`）逐 id 裁决，批内不连坐：`bot-boss` 可归 `bot-worker` 与 `bot-boss` 会话但绝不归 `human`，`bot-worker` 什么都不归，查无记录的会话 actor 什么都不归，查无记录的**目标**按 `human` 计。放行归档的 `actor` 会写进对应台账条目，"谁归的档"从台账对账即可，不再需要转录考古。
 
+- **轮 end 补归网底同时认「持久化押后意图」。** E8 落 `done` 但 save 未背书（E17 缺席）时归档 POST 押后、或 POST fail-open 时，押后意图随 FSM 记录持久化（`heldArchive`，archive-held-race-1214）；轮 end 的补归网底在 done 行缺席时（记录已被新 fire 重绑的竞态窗口）据此按 `managed` 补归。台账保证幂等：已归档的在早退行就返回、绝不重复付费；身份闸 / 托管档闸 / 收口闸照旧全过，非托管照旧 `not-managed` 静默跳过。
+
 ## 归档收口闸（seal gate）
 
 `POST /api/dsh-session-archive/archive` 归档前逐 id 跑收口判定：解码转录（zstd 多帧）读最后一条 save 哨兵，得六值分组——`DONE` / `N_A` / `NEUTRAL` / `LEGACY` 照常归档；`sentinel-stale`（此前 save 已完成、其后续聊过）降级放行并记 `seal: "stale"`；真红 `UNSEALED` 与 `UNKNOWN` 逐 id 拒绝，返回 `reason: "seal-required"` 与该 id 的 `{verdict, detail}` 分组详情，批内不连坐。强制归档必须同一请求携带 `force: true` **与非空** `reason`（缺失即整请求 400）；强制放行的条目以 `source: "override"` 记入原因与收口判定。分组实现全插件仅此一份，同时以 `POST /api/dsh-session-archive/seal-check {ids}` 供原生归档弹窗读取；`POST /api/dsh-session-archive/archive-override {ids, mode: "force" | "note", reason?, seal?}` 为原生通道台账回写（force 原因空值/缺失即 400，与 `POST /archive` 同判据同文案；note 固定 `seal: "stale"`），两种回写都不会重置已有的 `archivedAt`，保留期倒计时不会被回写刷新。

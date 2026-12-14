@@ -106,6 +106,19 @@ export interface SessionNode {
   reason: string
 }
 
+/**
+ * One persisted ARCHIVE-HELD intent (archive-held-race-1214): the archive leg
+ * was handed this session at E8/E17 but the POST is pending (no E17 yet) or
+ * may have failed open — the intent rides the record so the archive side's
+ * turn-end net-bottom can still find it after a new fire rebound the record.
+ */
+export interface HeldArchiveEntry {
+  /** The session waiting to be archived (canonical `session-` id). */
+  sessionId: string
+  /** When the hold was recorded (ISO 8601). */
+  at: string
+}
+
 /** One task's FSM record (§2.6 shape + two derived-queue inputs). */
 export interface TaskRecord {
   version: 1
@@ -141,6 +154,14 @@ export interface TaskRecord {
   session?: SessionNode
   attempts: { redisp: number; autofix: number }
   history: HistoryEntry[]
+  /**
+   * ARCHIVE-HELD 押后意图持久化（archive-held-race-1214）：E8/E17 交归档腿时
+   * 押后（no-E17-yet）或 POST fail-open 的会话记在记录本体上，归档侧轮 end
+   * 网底（janitor `releaseDeferred`）在 done 行缺席（记录被新 fire 重绑的
+   * 竞态窗口）时据此补归。sticky 不主动清（台账幂等兜重复放行）；同会话去重、
+   * 上限 8 条防长寿记录无限增长。
+   */
+  heldArchive?: HeldArchiveEntry[]
 }
 
 /** 人开 scope 声明（§8.2 必填项的机器载体）。 */
@@ -214,6 +235,14 @@ const RecordSchema = z.object({
   session: SessionSchema,
   attempts: z.object({ redisp: z.number().default(0), autofix: z.number().default(0) }),
   history: z.array(HistorySchema).default([]),
+  // ARCHIVE-HELD 押后意图（archive-held-race-1214）：可选、真缺位 —— schemastery
+  // 裸数组缺键会注入 []（3.18 实测），必须 `.default(undefined)` 才保住「解析层
+  // 不改写老账」：否则冷读 memo 键的是无键 raw、save 校验的是带注键对象，首笔
+  // save 全账 revalidate（store-write-validate-1211 实证会红）。在位则逐条
+  // fail-closed 校验形状；null 透传由消费侧 Array.isArray / ?? [] 兜。
+  // 类型面 `default(value: T)` 不收 undefined（schemastery index.d.ts），`as never`
+  // 只过编译；运行面 default(undefined) = 真缺位（3.18 实证，见上）。
+  heldArchive: z.array(z.object({ sessionId: z.string(), at: z.string() })).default(undefined as never),
 })
 
 const ScopeSchema = z.object({

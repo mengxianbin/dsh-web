@@ -278,6 +278,49 @@ describe('S2 archive execution leg (event-driven triggers → POST /archive)', (
     }
   })
 
+  it('operator transition route persists the E8 hold intent across rebinding while E17 still releases the POST (archive-held-race-1214)', async () => {
+    // Given an active record taken to done by E8 with no E17 endorsement yet,
+    // When the route records the hold, E17 releases the POST and E22 rebinding follows,
+    // Then the persisted intent survives the schema round-trip and the rebinding transition.
+    // 竞态实证（2026-12-14 session-fe64a5c0 孤儿）：E8 押后时意图只活在 warn 日志里，
+    // 记录被新 fire 重绑（done → E22 → active）后归档侧网底再也找不到它。
+    // 修法 = 意图随记录持久化（heldArchive）：写盘 → schema 往返 → 跨事件保全。
+    const { leg, calls } = capturingLeg()
+    const t = setup(leg)
+    try {
+      await seedScope(t)
+      await seedActive(t, ROOT_REF, 'session-root-1')
+
+      const e8 = await call(t.transition, { taskRef: ROOT_REF, event: 'E8', ...GREEN_E8 })
+      expect(e8.status).toBe(200)
+      await leg.idle()
+      expect(calls).toHaveLength(0) // 押后窗口零 POST 照旧
+
+      // 持久化意图在场：store.load() 命中写后冷校验（cachedFile === parseFsmFile(bytes)），
+      // 读到即证明「写盘 → RecordSchema 往返」两步都保住了该字段。
+      const held = t.store.load().tasks[ROOT_REF]?.heldArchive
+      expect(held).toHaveLength(1)
+      expect(held?.[0]?.sessionId).toBe('session-root-1')
+      expect(held?.[0]?.at).toEqual(expect.any(String))
+
+      // E17 放行照旧（POST 发出）；sticky 意图不清（台账幂等兜重复放行）。
+      const e17 = await call(t.transition, { taskRef: ROOT_REF, event: 'E17', evidence: { writer: 'acceptance-gate' } })
+      expect(e17.status).toBe(200)
+      await leg.idle()
+      expect(calls).toHaveLength(1)
+      expect(calls[0].body.ids).toEqual(['session-root-1'])
+      expect(t.store.load().tasks[ROOT_REF]?.heldArchive).toHaveLength(1)
+
+      // 竞态重绑：新 fire 的 E22 抢跑 → 记录离开 done，意图跨事件仍在（...record 展开保全）。
+      const e22 = await call(t.transition, { taskRef: ROOT_REF, event: 'E22' })
+      expect(e22.status).toBe(200)
+      expect(e22.body.record?.state).not.toBe('done')
+      expect(t.store.load().tasks[ROOT_REF]?.heldArchive?.[0]?.sessionId).toBe('session-root-1')
+    } finally {
+      t.cleanup()
+    }
+  })
+
   it('归档失败 = 留痕 warn + 不回滚 FSM（fail-open：done/pendingAck 照写）', async () => {
     const warns: string[] = []
     const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })

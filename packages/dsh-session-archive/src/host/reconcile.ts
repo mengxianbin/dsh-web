@@ -73,6 +73,27 @@ export interface FsmScan {
   readonly rows: readonly FsmDoneRow[]
 }
 
+/** One persisted ARCHIVE-HELD intent (archive-held-race-1214) — any record state. */
+export interface FsmHeldRow {
+  readonly taskRef: string
+  /** Canonical session id (already `session-` prefixed). */
+  readonly sessionId: string
+  /** ISO timestamp of the hold (empty when absent or malformed). */
+  readonly at: string
+}
+
+/** Parse result: the done scan plus the persisted ARCHIVE-HELD intents. */
+export interface FsmArchiveIntentScan {
+  readonly done: FsmScan
+  /**
+   * Held-intent rows from records in ANY state (archive-held-race-1214): the
+   * E8→E17 window race rebound the record before the turn-end net-bottom
+   * ran, so the done row is gone and the persisted intent is the only
+   * remaining signal that this session still owes an archive.
+   */
+  readonly heldRows: readonly FsmHeldRow[]
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
@@ -87,21 +108,47 @@ function lastE8At(history: unknown): string {
 }
 
 /**
- * Pure parse of one task-fsm-state document: every record in state `done`,
- * split into rows that name a session and the `noSession` count. Malformed
- * documents throw loudly (可用性门 ④: 档缺失/损坏响亮报错，不静默降级).
- * @param doc - parsed content of `$DSH_HOME/task-fsm-state.json`.
- * @returns the done scan with rows sorted by taskRef.
+ * The persisted ARCHIVE-HELD entries of one record (archive-held-race-1214).
+ * Malformed entries are skipped — the read face tolerates per-entry residue
+ * (`history` precedent) and only whole-document damage throws loudly.
+ * @param taskRef - the record's key (echoed into each row).
+ * @param raw - the raw record value.
+ * @returns one row per held entry, canonical ids only.
  */
-export function parseFsmDoneRows(doc: unknown): FsmScan {
+function heldRowsOf(taskRef: string, raw: Record<string, unknown>): FsmHeldRow[] {
+  const held = raw.heldArchive
+  if (!Array.isArray(held)) return []
+  const rows: FsmHeldRow[] = []
+  for (const entry of held) {
+    if (!isRecord(entry)) continue
+    const rawId = typeof entry.sessionId === 'string' ? entry.sessionId.trim() : ''
+    if (rawId === '' || rawId === 'session-') continue
+    rows.push({ taskRef, sessionId: canonicalSessionId(rawId), at: typeof entry.at === 'string' ? entry.at : '' })
+  }
+  return rows
+}
+
+/**
+ * Pure parse of one task-fsm-state document: every record in state `done`,
+ * split into rows that name a session and the `noSession` count, plus every
+ * persisted ARCHIVE-HELD intent regardless of record state
+ * (archive-held-race-1214). Malformed documents throw loudly (可用性门 ④:
+ * 档缺失/损坏响亮报错，不静默降级).
+ * @param doc - parsed content of `$DSH_HOME/task-fsm-state.json`.
+ * @returns the done scan with rows sorted by taskRef, and the held rows.
+ */
+export function parseFsmArchiveIntents(doc: unknown): FsmArchiveIntentScan {
   if (!isRecord(doc)) throw new Error('malformed task-fsm state: expected a JSON object')
   const tasks = doc.tasks
   if (!isRecord(tasks)) throw new Error('malformed task-fsm state: missing the `tasks` map')
   let done = 0
   let noSession = 0
   const rows: FsmDoneRow[] = []
+  const heldRows: FsmHeldRow[] = []
   for (const [taskRef, raw] of Object.entries(tasks)) {
-    if (!isRecord(raw) || raw.state !== 'done') continue
+    if (!isRecord(raw)) continue
+    heldRows.push(...heldRowsOf(taskRef, raw))
+    if (raw.state !== 'done') continue
     done += 1
     const session = isRecord(raw.session) ? raw.session : undefined
     const rawId = typeof session?.id === 'string' ? session.id.trim() : ''
@@ -119,16 +166,29 @@ export function parseFsmDoneRows(doc: unknown): FsmScan {
     })
   }
   rows.sort((left, right) => (left.taskRef < right.taskRef ? -1 : left.taskRef > right.taskRef ? 1 : 0))
-  return { done, noSession, rows }
+  heldRows.sort((left, right) => (left.taskRef < right.taskRef ? -1 : left.taskRef > right.taskRef ? 1 : 0))
+  return { done: { done, noSession, rows }, heldRows }
 }
 
 /**
- * Read and parse `$DSH_HOME/task-fsm-state.json`. An absent or unparseable
- * file throws with the path in the message — the read-only对账 must never
- * answer "zero half-states" because its input went missing.
+ * Done-scan-only view of {@link parseFsmArchiveIntents}
+ * (archive-held-race-1214 split the reader; identical behavior and errors).
+ * @param doc - parsed content of `$DSH_HOME/task-fsm-state.json`.
+ * @returns the done scan with rows sorted by taskRef.
+ */
+export function parseFsmDoneRows(doc: unknown): FsmScan {
+  return parseFsmArchiveIntents(doc).done
+}
+
+/**
+ * Read and parse `$DSH_HOME/task-fsm-state.json` once, answering both the
+ * done scan and the persisted ARCHIVE-HELD intents
+ * (archive-held-race-1214). An absent or unparseable file throws with the
+ * path in the message — the read-only对账 must never answer "zero half-states"
+ * because its input went missing.
  * @param fsmPath - absolute path of the FSM state file.
  */
-export async function readFsmDoneRows(fsmPath: string): Promise<FsmScan> {
+export async function readFsmArchiveIntents(fsmPath: string): Promise<FsmArchiveIntentScan> {
   let raw: string
   try {
     raw = await readFile(fsmPath, 'utf8')
@@ -143,7 +203,16 @@ export async function readFsmDoneRows(fsmPath: string): Promise<FsmScan> {
     const detail = error instanceof Error ? error.message : String(error)
     throw new Error(`unparseable task-fsm state at ${fsmPath}: ${detail}`)
   }
-  return parseFsmDoneRows(doc)
+  return parseFsmArchiveIntents(doc)
+}
+
+/**
+ * Done-scan-only read of the FSM state file (archive-held-race-1214 split
+ * the reader; identical behavior and error messages).
+ * @param fsmPath - absolute path of the FSM state file.
+ */
+export async function readFsmDoneRows(fsmPath: string): Promise<FsmScan> {
+  return (await readFsmArchiveIntents(fsmPath)).done
 }
 
 /**

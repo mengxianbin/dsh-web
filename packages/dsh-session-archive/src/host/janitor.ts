@@ -61,7 +61,7 @@ import { dshHome as resolveDshHome } from '../dsh-home.ts'
 import { archiveSession, removeFromWorkspaceRows, unarchiveSessions, unarchiveSeamAvailable } from './workspace-store.ts'
 import { appendJournal, type JournalEvent } from './journal.ts'
 import { REAP_SCAN_INTERVAL_MS, runReapCycle } from './reaper.ts'
-import { classifyHalfStates, fsmStatePath, readFsmDoneRows, type HalfStateReport } from './reconcile.ts'
+import { classifyHalfStates, fsmStatePath, readFsmArchiveIntents, readFsmDoneRows, type HalfStateReport } from './reconcile.ts'
 
 /** Thrown when the caller's expected delete total disagrees with the host plan. */
 export class PlanMismatchError extends Error {
@@ -1500,9 +1500,11 @@ export class ArchiveService {
    * 这就是「完全串行」的落点 —— 轮已结束 = save 与收尾都完成（面A 死前落盘完成，
    * handoff-design-1202 §4 时序不变式①），归档此刻才可能执行；重放带 `noStopTurn`，
    * 即便此刻已有新起的轮也**绝不** order stop。
-   * 网底（③「源头不发」的补归口）：无待归登记、但该会话 FSM 记录已终态 → 按
-   * `managed` 补一次（E17 缺席被 hold 住没 POST 的那条路走这里）；非托管会话由
-   * managed 闸 `not-managed` 静默跳过（不进 noteworthy、不刷屏）。
+   * 网底（③「源头不发」的补归口）：无待归登记、但该会话 FSM 记录已终态**或记录
+   * 上留有 ARCHIVE-HELD 押后意图** → 按 `managed` 补一次（E17 缺席被 hold 住没
+   * POST 的那条路走这里；意图持久化 = archive-held-race-1214：E8→E17 窗口被新
+   * fire 重绑后 done 行消失，押后意图是唯一余账）；非托管会话由 managed 闸
+   * `not-managed` 静默跳过（不进 noteworthy、不刷屏）。
    * 全程自带 try：放行失败只留痕，绝不打断轮尾 seal 投影。
    * @param id - 会话 id（`session/event` 原样带回的拼写，内部归一 canonical）。
    */
@@ -1519,11 +1521,16 @@ export class ArchiveService {
         return
       }
       if (this.ledger.entries[canonical] !== undefined || this.ledger.entries[id] !== undefined) return
-      const scan = await readFsmDoneRows(fsmStatePath(this.dshHome))
-      if (!scan.rows.some((row) => row.sessionId === canonical)) return
+      const scan = await readFsmArchiveIntents(fsmStatePath(this.dshHome))
+      const doneMatch = scan.done.rows.some((row) => row.sessionId === canonical)
+      // ARCHIVE-HELD 意图持久化（archive-held-race-1214）：done 行缺席（E17 前被
+      // 新 fire 重绑的竞态窗口）时认记录上的押后意图——sticky 意图 + 台账幂等：
+      // 已归档的在上面一行就返回了，重复放行由 already-archived 兜底。
+      const heldMatch = scan.heldRows.some((row) => row.sessionId === canonical)
+      if (!doneMatch && !heldMatch) return
       const response = await this.archive([canonical], 'managed', undefined, SERIAL_ACTOR, { noStopTurn: true })
       const noteworthy = response.results.filter((row) => row.reason !== 'not-managed')
-      if (noteworthy.length > 0) console.warn(`[dsh-session-archive] SERIAL-NET id=${canonical} → ${JSON.stringify(noteworthy)}`)
+      if (noteworthy.length > 0) console.warn(`[dsh-session-archive] SERIAL-NET id=${canonical} via=${doneMatch ? 'done' : 'held'} → ${JSON.stringify(noteworthy)}`)
     } catch (error) {
       console.warn(`[dsh-session-archive] SERIAL-RELEASE-FAILED id=${canonical} ${error instanceof Error ? error.message.slice(0, 200) : String(error)}`)
     }

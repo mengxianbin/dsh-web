@@ -24,7 +24,7 @@ import { AddressInfo } from 'node:net'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService } from '../src/host/janitor.ts'
-import { classifyHalfStates, parseFsmDoneRows, readFsmDoneRows } from '../src/host/reconcile.ts'
+import { classifyHalfStates, parseFsmArchiveIntents, parseFsmDoneRows, readFsmArchiveIntents, readFsmDoneRows } from '../src/host/reconcile.ts'
 import { createFakeHost, fakeContext, fixtureSources, greenHandoffReader, type FakeHost } from './fixtures.ts'
 
 function startServer(routes: WebRoute[]): Promise<{ server: Server; url: string }> {
@@ -142,6 +142,53 @@ describe('parseFsmDoneRows (read-only FSM scan)', () => {
   it('answers a missing FSM file with a loud error, never a silent empty report', async () => {
     const host = halfHost()
     await expect(readFsmDoneRows(join(host.home, 'absent-task-fsm-state.json'))).rejects.toThrow(/unreadable task-fsm state/)
+  })
+})
+
+describe('parseFsmArchiveIntents (persisted ARCHIVE-HELD intents, archive-held-race-1214)', () => {
+  it('operator parse collects held rows from records in any state, done scan unchanged (archive-held-race-1214)', () => {
+    // Given a document whose active and done records both carry hold intents,
+    // When the combined parse runs,
+    // Then held rows come back canonicalized and the done scan stays identical.
+    const doc = fsmDoc()
+    const tasks = (doc as { tasks: Record<string, Record<string, unknown>> }).tasks
+    // active 行带意图 = 竞态窗口本体（E8 后被重绑，done 行已消失）。
+    tasks[REF_ACTIVE] = { ...tasks[REF_ACTIVE], heldArchive: [{ sessionId: 'session-held-1', at: '2026-12-14T00:00:01.000Z' }] }
+    tasks[REF_OPEN] = { ...tasks[REF_OPEN], heldArchive: [{ sessionId: 'session-half', at: '2026-12-14T00:00:02.000Z' }] }
+
+    const scan = parseFsmArchiveIntents(doc)
+    expect(scan.heldRows).toEqual([
+      { taskRef: REF_ACTIVE, sessionId: 'session-held-1', at: '2026-12-14T00:00:01.000Z' },
+      { taskRef: REF_OPEN, sessionId: 'session-half', at: '2026-12-14T00:00:02.000Z' },
+    ])
+    // done 扫描与拆分前逐字同源（委托同实现）。
+    expect(scan.done).toEqual(parseFsmDoneRows(fsmDoc()))
+  })
+
+  it('operator parse skips malformed held entries and blank ids without throwing (archive-held-race-1214)', () => {
+    // Given a record whose heldArchive mixes residue, blank ids and one valid entry,
+    // When the combined parse runs,
+    // Then only the valid entry becomes a row and the done scan still answers.
+    const doc = {
+      version: 1,
+      tasks: {
+        r1: { state: 'active', heldArchive: [null, 42, { sessionId: '' }, { sessionId: 'session-' }, { nope: 1 }, { sessionId: 'session-ok', at: 7 }] },
+        r2: { state: 'done', session: { id: 'session-done' }, history: [] },
+      },
+    }
+    const scan = parseFsmArchiveIntents(doc)
+    expect(scan.heldRows).toEqual([{ taskRef: 'r1', sessionId: 'session-ok', at: '' }])
+    expect(scan.done.rows.map((row) => row.sessionId)).toEqual(['session-done'])
+  })
+
+  it('operator parse keeps whole-document damage loud with the done scan errors (archive-held-race-1214)', async () => {
+    // Given a null document, a document without the tasks map and an absent file,
+    // When the combined parse and read run,
+    // Then each answers with the same loud malformed/unreadable errors as before.
+    expect(() => parseFsmArchiveIntents(null)).toThrow(/malformed task-fsm state/)
+    expect(() => parseFsmArchiveIntents({})).toThrow(/missing the `tasks` map/)
+    const host = halfHost()
+    await expect(readFsmArchiveIntents(join(host.home, 'absent-held-intent-state.json'))).rejects.toThrow(/unreadable task-fsm state/)
   })
 })
 

@@ -45,6 +45,27 @@ describe('parseFsmFile', () => {
     expect(parsed.scopes['content/tech/ai/dsh'].prio).toBe('yellow')
   })
 
+  it('operator parseFsmFile round-trips a held intent, keeps absence absent, fails closed on malformed (archive-held-race-1214)', () => {
+    // Given a record carrying a persisted hold intent, a bare record and a malformed one,
+    // When parseFsmFile validates each,
+    // Then the intent round-trips, absence stays absent and the malformed shape throws.
+    const file = sample()
+    file.tasks['content/tech/ai/dsh/tasks.md#demo'].heldArchive = [
+      { sessionId: 'session-held', at: '2026-12-14T00:00:01.000Z' },
+    ]
+    const parsed = parseFsmFile(JSON.parse(JSON.stringify(file)))
+    expect(parsed.tasks['content/tech/ai/dsh/tasks.md#demo'].heldArchive).toEqual([
+      { sessionId: 'session-held', at: '2026-12-14T00:00:01.000Z' },
+    ])
+    // 缺键即缺位：解析层不给老账注入空数组（freezeControl 同款口径）。
+    const bare = parseFsmFile(JSON.parse(JSON.stringify(sample())))
+    expect(bare.tasks['content/tech/ai/dsh/tasks.md#demo'].heldArchive).toBeUndefined()
+    // 在位则 fail-closed 校验形状（写面 validateRecord 同一 schema）。
+    const bad = JSON.parse(JSON.stringify(sample())) as { tasks: Record<string, { heldArchive?: unknown }> }
+    bad.tasks['content/tech/ai/dsh/tasks.md#demo'].heldArchive = [{ sessionId: 5 }]
+    expect(() => parseFsmFile(bad)).toThrow()
+  })
+
   it('accepts an empty document', () => {
     expect(parseFsmFile({ version: 1, scopes: {}, tasks: {} })).toEqual(emptyFsmFile())
   })
