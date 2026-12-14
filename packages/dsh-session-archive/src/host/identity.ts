@@ -20,6 +20,14 @@
  * | `bot-boss`     | deny  | allow    | allow      |
  * | `bot-worker`   | deny  | deny     | deny       |
  *
+ * One scoped exemption rides on top (duty-flag-guard-1121, user ruling
+ * 2026-12-14): a target session that opted into duty — `duty: true` in
+ * `$DSH_HOME/duty-flags.json` — may be archived by a `bot-boss` even when
+ * its class is `human` (the boss archives a duty-flagged session after its
+ * board row closes). The exemption is target-side only: it never changes a
+ * session's class, never widens a `bot-worker`'s denial, and an unreadable
+ * duty ledger simply yields no exemption (fail toward refusing automation).
+ *
  * An `actor` resolves as follows: absent or blank denies (the route also
  * answers 400 before reaching here, so a denial means a caller bypassed the
  * contract); a `session-…` id (or a bare uuid, the harness's native
@@ -62,15 +70,20 @@ export function resolveActorClass(actor: string | undefined, table: ReadonlyMap<
 }
 
 /**
- * The decision table itself (triclass ruling, 2026-10-29).
+ * The decision table itself (triclass ruling, 2026-10-29), plus the scoped
+ * duty exemption (2026-12-14).
  * @param actorClass - resolved actor class; `undefined` denies.
  * @param targetClass - the target session's class (`human` when unrecorded).
+ * @param targetDuty - whether the target opted into duty (`duty: true` in
+ * `$DSH_HOME/duty-flags.json`); lets a `bot-boss` archive a duty-flagged
+ * `human` target. Defaults to `false`, so the table stays exact for every
+ * caller that does not read the duty ledger.
  * @returns whether this archive may proceed.
  */
-export function mayArchive(actorClass: IdentityClass | undefined, targetClass: IdentityClass): boolean {
+export function mayArchive(actorClass: IdentityClass | undefined, targetClass: IdentityClass, targetDuty = false): boolean {
   if (actorClass === undefined) return false
   if (actorClass === 'human') return true
-  if (actorClass === 'bot-boss') return targetClass !== 'human'
+  if (actorClass === 'bot-boss') return targetClass !== 'human' || targetDuty
   return false // a bot-worker archives nothing
 }
 
@@ -107,4 +120,38 @@ export async function readIdentityTable(dshHome: string): Promise<Map<string, Id
     else if (cls === 'bot') table.set(id, 'bot-worker') // pre-triclass row
   }
   return table
+}
+
+/**
+ * Read the duty ledger as a set of opted-in session ids. Tolerant by
+ * construction, mirroring {@link readIdentityTable}: an absent, unreadable,
+ * or corrupt `$DSH_HOME/duty-flags.json` yields an empty set, so the scoped
+ * exemption above simply does not apply (fail toward refusing automation).
+ * Only rows with `duty: true` count — the flag is written by the m-note
+ * switch script `scripts/dsh/duty-flag-switch.py` (duty-flag-guard-1121).
+ * @param dshHome - resolved DSH home directory.
+ * @returns session ids currently on duty.
+ */
+export async function readDutyFlags(dshHome: string): Promise<ReadonlySet<string>> {
+  const flags = new Set<string>()
+  let raw: string
+  try {
+    raw = await readFile(join(dshHome, 'duty-flags.json'), 'utf8')
+  } catch {
+    return flags
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return flags
+  }
+  if (typeof parsed !== 'object' || parsed === null) return flags
+  const entries = (parsed as { flags?: unknown }).flags
+  if (typeof entries !== 'object' || entries === null) return flags
+  for (const [id, value] of Object.entries(entries as Record<string, unknown>)) {
+    if (id === '' || typeof value !== 'object' || value === null) continue
+    if ((value as { duty?: unknown }).duty === true) flags.add(id)
+  }
+  return flags
 }

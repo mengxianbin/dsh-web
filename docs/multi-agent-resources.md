@@ -18,7 +18,7 @@
 
 ## 复用规则
 
-- worktree 内 pnpm install 必须加 --prefer-offline，复用共享 pnpm store，禁止离线下载全量包。
+- worktree 内 pnpm install 走两步阶梯（prefer-offline-fallback-1214）：先加 `--frozen-lockfile --offline`（同版 lockfile 快档，禁离线下载全量包、复用共享 pnpm store）；锁文件过期 / store 缺失失败时再降级加 `--prefer-offline`——prefer-offline 只作降级路径，不作默认参数。
 - 子代理禁止在各自 worktree 内执行 codegraph init；代码索引只在主 checkout 维护一份（每份索引约 75MB SQLite，且构建本身吃 CPU/IO）。
 - worktree 用完立即 git worktree remove，不堆积。
 

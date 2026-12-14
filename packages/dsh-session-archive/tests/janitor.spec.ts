@@ -157,6 +157,49 @@ describe('identity gate (triclass decision table)', () => {
     expect(allowed.results).toEqual([{ id: 'session-w2', status: 'ok' }])
     expect(service.ledgerSnapshot().entries['session-w2']?.actor).toBe('manual')
   })
+
+  it('operator archives a duty-flagged human target for a boss (scoped exemption, duty-flag-guard-1121 2026-12-14)', async () => {
+    // Given a boss actor, a human-class target, and the target's duty flag set,
+    // When the batch archive runs the identity gate,
+    // Then the duty exemption lets the boss archive the target.
+    const host = createFakeHost({
+      feedItems: [{ sessionId: 'session-human', updatedAt: 1 }],
+      persistedIds: ['session-human'],
+    })
+    writeIdentity(host, {
+      'session-boss': 'bot-boss',
+      'session-human': 'human',
+    })
+    writeFileSync(
+      join(host.home, 'duty-flags.json'),
+      JSON.stringify({ version: 1, flags: { 'session-human': { duty: true, setAt: 't', setBy: 'human' } } }),
+      'utf8',
+    )
+    const service = await settledService(host)
+
+    const allowed = await service.archive(['session-human'], 'manual', undefined, 'session-boss')
+    expect(allowed.results).toEqual([{ id: 'session-human', status: 'ok' }])
+    expect(host.registry.archivedSessionIds).toContain('session-human')
+  })
+
+  it('operator keeps denying an unflagged human target for the same boss', async () => {
+    // Given the same boss and human target with no duty flag in the ledger,
+    // When the batch archive runs the identity gate,
+    // Then the original decision table still denies the archive.
+    const host = createFakeHost({
+      feedItems: [{ sessionId: 'session-human', updatedAt: 1 }],
+      persistedIds: ['session-human'],
+    })
+    writeIdentity(host, {
+      'session-boss': 'bot-boss',
+      'session-human': 'human',
+    })
+    const service = await settledService(host)
+
+    const denied = await service.archive(['session-human'], 'manual', undefined, 'session-boss')
+    expect(denied.results[0]).toMatchObject({ status: 'skipped', reason: 'identity-denied' })
+    expect(host.registry.archivedSessionIds).not.toContain('session-human')
+  })
 })
 
 describe('physical delete', () => {
