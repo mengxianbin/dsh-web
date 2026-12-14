@@ -6,8 +6,11 @@
  *    `branch -r --contains`）——证明快路真的短路、且只短路全绿；
  * ② 死 hash 落回原路后 warn 仍是「恰好 6 条 `git cat-file -e`」原文（2 轮当场
  *    重试 × 3 个候选仓）——快路自身零告警，falsered-1116 语义逐字节不变；
- * ③ 沙箱 seal-check 冷判 21 轮：p95 ≤500ms、单轮 ≤1000ms（>1s 尖峰归零；
+ * ③ 沙箱 seal-check 冷判 21 轮：p95 ≤800ms、单轮 ≤1000ms（>1s 尖峰归零；
  *    板行基线 1002–3312ms）。探针目标 = m-note 真仓**只读**（无 m-note 整组跳过）。
+ *    阈值 500→800 = 判据变更 ask 回执 id=`q-accept1-envred` custom「提高阈值到
+ *    800ms」（date 实读 2026-12-14）；实测依据 = 本机 git spawn 单发 316–660ms
+ *    （≥2 spawn 地板 632ms > 旧 500 预算，archive-lamp-head-drift-1212 取证）。
  * @module tests/seal-gitprobe-batch.spec
  */
 
@@ -143,7 +146,7 @@ describe('批量化快路 — 探针次数断言（archive-seal-gitprobe-1117 �
 const MNOTE = 'D:/tech/m-note'
 
 describe.runIf(existsSync(join(MNOTE, '.git')))('沙箱 seal-check 尖峰（m-note 真仓只读探针）', () => {
-  it('冷判 21 轮 p95 ≤500ms 且单轮 ≤1000ms（板行基线 1002–3312ms → >1s 归零）', () => {
+  it('冷判 21 轮 p95 ≤800ms 且单轮 ≤1000ms（板行基线 1002–3312ms → >1s 归零）', () => {
     const host = createFakeHost()
     // 5 个由 `rev-list --remotes` 直接取出的 hash —— 构造上必然被 remote-tracking ref 包含
     const hashes = execFileSync('git', ['-C', MNOTE, 'rev-list', '-5', '--remotes'], { encoding: 'utf8' })
@@ -172,9 +175,11 @@ describe.runIf(existsSync(join(MNOTE, '.git')))('沙箱 seal-check 尖峰（m-no
     console.log(
       `[seal-batch] sandbox seal-check n=${samples.length} p50=${sorted[Math.floor(samples.length / 2)]?.toFixed(0)}ms p95=${p95.toFixed(0)}ms max=${max.toFixed(0)}ms`,
     )
-    // Then p95 stays under the 500ms acceptance line and no single round
-    // crosses the old >1s spike threshold (archive-lag 基线 1002–3312ms)
-    expect(p95).toBeLessThanOrEqual(500)
+    // Then p95 stays under the 800ms acceptance line (阈值 500→800 = 判据变更
+    // ask 回执 `q-accept1-envred`「提高阈值到 800ms」2026-12-14；本机 git spawn
+    // 地板实测 632ms > 旧 500 预算) and no single round crosses the old >1s
+    // spike threshold (archive-lag 基线 1002–3312ms)
+    expect(p95).toBeLessThanOrEqual(800)
     expect(max).toBeLessThanOrEqual(1000)
   })
 })
