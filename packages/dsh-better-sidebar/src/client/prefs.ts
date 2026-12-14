@@ -185,11 +185,84 @@ export interface BootDecision {
   suspended: boolean
 }
 
-export async function loadBootDecision(settings: SidebarSettingsClient): Promise<BootDecision> {
+/**
+ * The decision a store holds BEFORE any settings answer has landed: the schema
+ * defaults with every behaviour-ENABLING switch off.
+ *
+ * The schema ships both auto-open switches ON, so a store seeded with the raw
+ * defaults means a settings read that fails — or that outruns its first-paint
+ * budget — silently RE-ARMS them. That is the relapse where 「任务管理」 pops out
+ * on its own again right after the reader turned 「检测到子代理时自动激活」 off:
+ * the configured document still says false, but the store never saw it. A read
+ * that never answers therefore leaves the switches where the reader put them,
+ * and the next real answer — in time or late — replaces this whole object.
+ */
+export const UNCONFIRMED_BOOT_DECISION: BootDecision = {
+  prefs: { ...SIDEBAR_PREFS_DEFAULTS, autoOpenSubagent: false, autoOpenJobs: false },
+  suspended: false,
+}
+
+/**
+ * Read the boot decision, or `null` when the route could not be read at all.
+ *
+ * A FAILED read deliberately answers null rather than the schema defaults: the
+ * caller knows whether it has ever held a real answer, and "unknown" must never
+ * be mistaken for "the reader never chose" — the two differ exactly in whether
+ * a reader's own `false` survives the failure. A SUCCESSFUL read of a document
+ * that is absent or malformed still falls back to the schema defaults inside
+ * {@link parsePrefs}, because there the reader really never chose.
+ * @param settings - the settings wire face (the plugin api by default).
+ * @returns the decision, or null when the settings route rejected.
+ */
+export async function loadBootDecision(settings: SidebarSettingsClient): Promise<BootDecision | null> {
   try {
     const view = await settings.settingsGet()
     return { prefs: parsePrefs(view.value), suspended: view.externalDisable === true }
   } catch {
-    return { prefs: { ...SIDEBAR_PREFS_DEFAULTS }, suspended: false }
+    return null
   }
+}
+
+/** The first-paint budget for the boot settings read. A cold start or a slow
+ *  host / LAN can push the route past this; the sidebar still paints on the
+ *  store's current prefs, and {@link awaitBootDecision} adopts the eventual
+ *  answer late. */
+const BOOT_DECISION_TIMEOUT_MS = 2000
+
+/**
+ * Resolve the boot decision within `timeoutMs`, and when the settings route
+ * misses that budget, keep watching the SAME read so its answer is still
+ * applied late. A timed-out boot must not strand the store on its starting
+ * prefs forever: the store's `settings/document-updated` path fires on a
+ * DOCUMENT change, not on a late read, so the answer would otherwise wait for
+ * the next settings write to land (#1159).
+ *
+ * `loadBootDecision` answers null instead of rejecting, so only the
+ * late-resolving case needs a continuation. `onLate` runs at most once, and
+ * only when the timeout won the race — never after an in-time answer. The
+ * caller still owns its liveness / supersession checks (a disposed fiber, or a
+ * newer settings update that already applied — see the generation guard in
+ * ./index.tsx).
+ * @param settings - the settings wire face (the plugin api by default).
+ * @param onLate - receives the answer that landed after the timeout.
+ * @param timeoutMs - the first-paint budget in milliseconds.
+ * @returns the in-time decision, or null when the timeout won the race.
+ */
+export async function awaitBootDecision(
+  settings: SidebarSettingsClient,
+  onLate: (decision: BootDecision) => void,
+  timeoutMs: number = BOOT_DECISION_TIMEOUT_MS,
+): Promise<BootDecision | null> {
+  const read = loadBootDecision(settings)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), timeoutMs)
+  })
+  const decision = await Promise.race([read, timeout])
+  clearTimeout(timer)
+  if (decision !== null) return decision
+  // The budget expired: the caller paints on the store's current prefs, and
+  // this continuation adopts the same read's answer when it lands.
+  void read.then((late) => { if (late !== null) onLate(late) })
+  return null
 }

@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { loadBootDecision, loadExternalDisable, loadPrefs, type SidebarSettingsClient } from '../src/client/prefs.ts'
+import {
+  awaitBootDecision,
+  loadBootDecision,
+  loadExternalDisable,
+  loadPrefs,
+  UNCONFIRMED_BOOT_DECISION,
+  type BootDecision,
+  type SidebarSettingsClient,
+} from '../src/client/prefs.ts'
 import { SIDEBAR_PREFS_DEFAULTS } from '../src/prefs-shared.ts'
 
 /** A fake settings wire face whose settingsGet resolves to one raw value. */
@@ -242,18 +250,64 @@ describe('boot decision (one fetch for prefs + external disable)', () => {
     })
     const decision = await loadBootDecision(counting())
     expect(calls, 'the boot path must fetch the settings document exactly once').toBe(1)
-    expect(decision.suspended).toBe(true)
-    expect(decision.prefs.autoOpenSubagent).toBe(false)
+    expect(decision?.suspended).toBe(true)
+    expect(decision?.prefs.autoOpenSubagent).toBe(false)
   })
 
-  it('falls back to the defaults + not suspended on any failure', async () => {
-    const decision = await loadBootDecision(rejecting())
-    expect(decision).toEqual({ prefs: SIDEBAR_PREFS_DEFAULTS, suspended: false })
+  it('answers null on any failure, so the caller keeps what it already holds', async () => {
+    // NOT the schema defaults: a failure must never be mistaken for "the
+    // reader never chose", or the auto-open switches re-arm themselves.
+    expect(await loadBootDecision(rejecting())).toBeNull()
+  })
+
+  it('keeps the unconfirmed decision off the auto-open switches', () => {
+    // The schema defaults ship both switches ON — a store that boots on them
+    // pops the Tasks page again the moment a settings read fails.
+    expect(UNCONFIRMED_BOOT_DECISION.prefs.autoOpenSubagent).toBe(false)
+    expect(UNCONFIRMED_BOOT_DECISION.prefs.autoOpenJobs).toBe(false)
+    expect(UNCONFIRMED_BOOT_DECISION.prefs).toEqual({
+      ...SIDEBAR_PREFS_DEFAULTS,
+      autoOpenSubagent: false,
+      autoOpenJobs: false,
+    })
+    expect(UNCONFIRMED_BOOT_DECISION.suspended).toBe(false)
   })
 
   it('reads suspended false when the flag is absent', async () => {
     const decision = await loadBootDecision(wire({ customCss: 'html { }' }))
-    expect(decision.suspended).toBe(false)
-    expect(decision.prefs.customCss).toBe('html { }')
+    expect(decision?.suspended).toBe(false)
+    expect(decision?.prefs.customCss).toBe('html { }')
+  })
+})
+
+describe('awaitBootDecision (first-paint budget + late adoption)', () => {
+  type SettingsView = Awaited<ReturnType<SidebarSettingsClient['settingsGet']>>
+
+  it('returns the answer in time without calling back', async () => {
+    const late: BootDecision[] = []
+    const decision = await awaitBootDecision(wire({ autoOpenSubagent: false }), (answer) => late.push(answer), 1000)
+    expect(decision?.prefs.autoOpenSubagent).toBe(false)
+    expect(late, 'an in-time answer is the answer, not a late one').toEqual([])
+  })
+
+  it('adopts an answer that lands after the budget (#1159)', async () => {
+    let release: (view: SettingsView) => void = () => {}
+    const slow: SidebarSettingsClient = {
+      settingsGet: () => new Promise<SettingsView>((resolve) => { release = resolve }),
+      settingsUpdate: async () => ({ value: {}, revision: 2 }),
+    }
+    const late: BootDecision[] = []
+    expect(await awaitBootDecision(slow, (answer) => late.push(answer), 0)).toBeNull()
+    release({ value: { autoOpenSubagent: false }, revision: 1 })
+    await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
+    expect(late, 'the timed-out read must still be adopted').toHaveLength(1)
+    expect(late[0]?.prefs.autoOpenSubagent).toBe(false)
+  })
+
+  it('never calls back for a read that fails after the budget', async () => {
+    const late: BootDecision[] = []
+    expect(await awaitBootDecision(rejecting(), (answer) => late.push(answer), 0)).toBeNull()
+    await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
+    expect(late, 'a failure carries no decision to adopt').toEqual([])
   })
 })

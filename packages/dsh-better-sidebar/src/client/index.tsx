@@ -25,7 +25,7 @@ import { createNativeSurface } from './native/surface.ts'
 import { isTargetAvailable, openInterceptedLink, registerLinkInterception, shouldTakeOverLink } from './link-intercept.ts'
 import { registerImeGuard } from './ime-guard.ts'
 import { registerSettingsNavIcon } from './settings-nav-icon.ts'
-import { loadBootDecision } from './prefs.ts'
+import { awaitBootDecision, UNCONFIRMED_BOOT_DECISION, type BootDecision } from './prefs.ts'
 import { SideCardSection } from './SideCardSection.tsx'
 import { api } from './api.ts'
 import { LOCALE_NS, attachLocale, attachBetterLocale, t, zh, en } from './locales.ts'
@@ -229,6 +229,20 @@ export function apply(ctx: Context): void {
     void revalidateChunksOnReactivate()
     ctx.effect(() => {
       let disposed = false
+      // Settings updates can start a sync while an earlier one is still in
+      // flight. Every sync gets a newer generation, and an answer may only
+      // apply when it is not older than the last applied one: the boot read's
+      // late continuation must never overwrite a decision a later settings
+      // update already adopted.
+      let syncGeneration = 0
+      let appliedGeneration = 0
+      // Seed BEFORE the first read — see UNCONFIRMED_BOOT_DECISION. The store's
+      // factory default is the schema defaults, and those ship both auto-open
+      // switches ON: a settings read that fails, or that outruns its
+      // first-paint budget, would otherwise leave them armed and pop the Tasks
+      // page the reader had closed (the 「任务管理」 relapse). Every real answer
+      // replaces this whole object, in time or late.
+      sidebarStore.setPrefs(UNCONFIRMED_BOOT_DECISION.prefs)
       let root: Root | undefined
       let host: HTMLDivElement | undefined
       let mounted = false
@@ -335,24 +349,36 @@ export function apply(ctx: Context): void {
         // Resolve the user's side card prefs and the external-disable flag
         // from ONE settings fetch BEFORE the first session seeds, so a
         // brand-new conversation opens (or stays closed) at the chosen width
-        // from first paint. A settings route failure falls back to the schema
-        // defaults; the sidebar still mounts (a stalled wire gives up after
-        // the timeout and mounts on the defaults — the external-disable check
-        // rides the same fetch, so one round trip covers both decisions).
-        const decision = await Promise.race([
-          loadBootDecision(api),
-          new Promise<null>(resolve => { window.setTimeout(() => resolve(null), 2000) }),
-        ])
-        if (disposed) return
-        if (decision !== null) {
+        // from first paint. A route failure answers null — never the schema
+        // defaults (see loadBootDecision) — and a stalled wire gives up after
+        // the first-paint budget; both leave the store on whatever it already
+        // holds, while the SAME read's eventual answer is still adopted late
+        // (#1159). The external-disable check rides the same fetch, so one
+        // round trip covers both decisions.
+        const generation = ++syncGeneration
+        const apply = (decision: BootDecision): void => {
+          if (disposed || generation < appliedGeneration) return
+          appliedGeneration = generation
           sidebarStore.setPrefs(decision.prefs)
           // Mutual exclusion with the dsh-web-ui family right panel: while the
           // aionui-panel provider is selected, the sidebar must not mount at
           // all. Re-evaluated on every settings-document update (live switch).
           sidebarStore.setSuspended(decision.suspended)
+          if (decision.suspended) unmount()
+          else mount()
         }
-        if (decision?.suspended) unmount()
-        else mount()
+        const decision = await awaitBootDecision(api, apply)
+        if (disposed) return
+        if (decision !== null) {
+          apply(decision)
+          return
+        }
+        // First paint on the store's current prefs (the unconfirmed seed at
+        // boot, or the last real answer on a later sync). A late answer may
+        // already have applied — its continuation can win the microtask race —
+        // and a newer sync's answer may have too; both already chose mounted /
+        // unmounted.
+        if (generation > appliedGeneration) mount()
       }
       // setPrefs and mount() run inside sync(); a rejection there would leave
       // the sidebar unmounted with a dead toggle as its only symptom.
