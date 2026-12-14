@@ -61,15 +61,33 @@
  *    stdout → this leg read `null` → `save-status-unreadable` → UNKNOWN
  *    永续（ledger 首条 UNKNOWN override = 11-27 23:31，退役后 9 分钟）。
  * 4. 欠账显式化 — m-note `scripts/dsh/debt-scan.py --json`, wired with the
- *    save line's `hashes=` cell as `--commits <hash,…>` (archive-gate-
- *    fakegreen-1203 ④): with declared commits the script scans that commit
- *    range — at archive time the staging area is always empty, so the old
- *    staged-only call scanned nothing and every committed debt slipped by;
- *    `hashes=` empty = truly no commit to scan → the staged leg's documented
+ *    task commit axis as `--commits <hash,…>` (archive-gate-fakegreen-1203
+ *    ④): with declared commits the script scans that commit range — at
+ *    archive time the staging area is always empty, so the old staged-only
+ *    call scanned nothing and every committed debt slipped by; an EMPTY axis
+ *    (nothing declared to scan) keeps the documented staged leg →
  *    `diff 为空` → pass. `count === 0` pass; `count > 0` fail (markers hidden
  *    in prose); the script's fail-open `error` shape maps `diff 为空` → pass
  *    (nothing to scan) and any other git error → unreadable (the gate never
  *    inherits the save chain's fail-open).
+ *
+ * Commit axis (dims 3+4; 案 B, archive-lamp-head-drift-1212, T2 择定 2026-12-13):
+ * both dims ride **该单自己的 save 提交**, read from the task's board row —
+ * never the workspace HEAD. The old `rev-parse HEAD` feed made every
+ * session's readings follow whoever committed last (词表撞叙事 → 该时点所有
+ * 任务会话红; probe 22 红含 14 debt 假红, 同指标几分钟 10→0 漂移; e8-green
+ * 收口会话同样红). Reading chain: {@link locateBoardRow} (self-declared
+ * `taskRef 锚` first, else a unique `#slug` definition line —
+ * fsm-accept-rowloc-1128 同型) → {@link extractRowCommits} (faithful port of
+ * m-note `predicate-check.py _mc_extract_hashes` 钉死双源: 收口随注「落点头」
+ * 主源 + 行内 save背书行 `hashes=` 辅源, 引他单截断 / 括注容忍 / 逗号续取;
+ * a parity fixture spawns the python original on the same rows so the two
+ * readers cannot drift silently) → git filter to commits that exist in the
+ * root (落点头 实测多仓混列), ordered oldest→newest (debt-scan `a^..c` 范围
+ * 语义). 读不到（无板行 / 两源皆无 / 全不在本仓）→ both dims
+ * `task-commits-unreadable` → fold UNKNOWN 拦 — 共同兜底 ⛔ 读不到不放绿
+ * (案 C `main..worktree` 比对已核死: E8 合入维前置保证 done ⇒ 已合 ⇒ 比对
+ * 恒空, 恰在打分时点失效).
  *
  * Both python legs run with the workspace root as cwd (the session's
  * registry path); a missing script or an unresolvable root reads
@@ -78,7 +96,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { fileURLToPath } from 'node:url'
@@ -184,13 +202,25 @@ export interface VerdictSources {
    * → unreadable; a readable log without a hit is a definitive `none`.
    */
   commitTaskRef(root: string): Promise<TaskRefEvidence | null>
-  /** `save-status.py` stdout for one (root, taskRef); `null` unreadable. */
-  saveStatus(root: string, taskRef: string): Promise<string | null>
+  /**
+   * 该单自己的 save 提交 — the shared debt/pushed commit axis (案 B,
+   * archive-lamp-head-drift-1212): read from the task's board row (落点头 /
+   * 行内背书行), filtered to commits that exist in `root` and ordered
+   * oldest→newest. `null` = 读不到（无板行 / 两源皆无 / 全不在本仓）→ the
+   * caller folds BOTH dims `task-commits-unreadable` → UNKNOWN 拦.
+   */
+  taskCommits(root: string, taskRef: string): Promise<readonly string[] | null>
+  /**
+   * `save-status.py` stdout for one (root, taskRef) on the task's own commit
+   * axis (`--hashes <taskCommits…>` — ⛔ never the workspace HEAD,
+   * archive-lamp-head-drift-1212); `null` unreadable.
+   */
+  saveStatus(root: string, taskRef: string, hashes: readonly string[]): Promise<string | null>
   /**
    * `debt-scan.py --json` reading on one commit axis: `commits` non-empty =
-   * scan that commit range (`--commits A,B,C`, the save line's `hashes=`);
-   * empty = the staged-diff leg. Normal `{count}`, script fail-open `{error}`,
-   * or `null` unreadable.
+   * scan that commit range (`--commits A,B,C`, the board-row task axis from
+   * {@link VerdictSources.taskCommits}); empty = the staged-diff leg.
+   * Normal `{count}`, script fail-open `{error}`, or `null` unreadable.
    */
   debtScan(root: string, commits: readonly string[]): Promise<{ readonly count: number } | { readonly error: string } | null>
 }
@@ -244,9 +274,12 @@ const SRC_THIRD = 'transcript+git-log taskRef grep'
 export const TASK_REF_RE = /[A-Za-z0-9_.][A-Za-z0-9_.:/\\-]*\.md#[A-Za-z0-9][A-Za-z0-9_-]*/
 
 /**
- * The save line's declared `hashes=` list — the debt dim's commit axis
+ * The save line's declared `hashes=` list — the DECLARED batch face
  * (声明-核验同源: save-status.py builds the cell from its `--hashes` input).
- * Absent/empty cell = no declared commit → `[]` (the staged leg decides).
+ * ⚠️ Since 案 B (archive-lamp-head-drift-1212) the gate's debt/pushed axis is
+ * NOT this cell but the board-row task axis ({@link VerdictSources.taskCommits});
+ * this reader stays for the declared-batch fixtures and the declaration face.
+ * Absent/empty cell = no declared commit → `[]`.
  */
 export function saveHashesOf(line: string | null | undefined): readonly string[] {
   if (line === null || line === undefined) return []
@@ -266,6 +299,102 @@ export function debtScanArgs(script: string, root: string, commits: readonly str
   const args = [script, '--json', '--root', root]
   if (commits.length > 0) args.push('--commits', commits.join(','))
   return args
+}
+
+/** One located board row: the 1-based definition-line number plus its block (definition line + indented continuation lines). */
+export interface BoardRow {
+  readonly line: number
+  readonly block: readonly string[]
+}
+
+/**
+ * Locate the task's board row in the board text (案 B axis reader,
+ * archive-lamp-head-drift-1212). Prefer the line's self-declared
+ * `taskRef 锚 = \`<full taskRef>\`` — child rows引用父 slug 是裸 `#slug`,
+ * so the full-path declaration distinguishes them (fsm-accept-rowloc-1128
+ * 同型); fall back to `- [` definition lines whose `#<slug>` appears in
+ * exactly ONE row (0 or >1 → `null`: 定位失败 = 读不到 → fail-closed, never
+ * a guessed row). The block runs until the next non-indented line
+ * (merge-check `_mc_row_block` 同型).
+ */
+export function locateBoardRow(text: string, taskRef: string): BoardRow | null {
+  const at = taskRef.indexOf('#')
+  if (at <= 0) return null
+  const slug = taskRef.slice(at + 1)
+  if (slug === '') return null
+  const lines = text.split(/\r?\n/)
+  const anchor = `taskRef 锚 = \`${taskRef}\``
+  const anchored: number[] = []
+  const bySlug: number[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (!line.startsWith('- [')) continue
+    if (line.includes(anchor)) anchored.push(i)
+    else if (line.includes(`#${slug}`)) bySlug.push(i)
+  }
+  let idx: number
+  if (anchored.length === 1) idx = anchored[0]
+  else if (anchored.length === 0 && bySlug.length === 1) idx = bySlug[0]
+  else return null
+  const block = [lines[idx]]
+  for (let j = idx + 1; j < lines.length; j++) {
+    const next = lines[j]
+    if (next.trim() === '' || next.startsWith(' ') || next.startsWith('\t')) block.push(next)
+    else break
+  }
+  return { line: idx + 1, block }
+}
+
+/**
+ * The board row's declared save commits — a faithful port of m-note
+ * `predicate-check.py _mc_extract_hashes(..., allow_save=True)` (钉死双源,
+ * merge-dim-wire-1204 判据面;规格行 = 随注模板规格单源, #inplace-open-accept-1210
+ * 施工面③). Primary source = every「落点头」occurrence's backtick hex run: the
+ * first backtick hash always, further ones only when the gap is
+ * comma/whitespace/backtick (「可多个，逗号拼」— 同对内逗号形 `h1,h2` 不匹配);
+ * a `#` within the preceding 40 chars = 引他单落点 → skip that occurrence; a
+ * tight single-level 括注 = 本处备注 → skipped (a 括注 containing `#` stays);
+ * the segment truncates at the first （(【《. Fallback = the first in-row save
+ * endorsement `hashes=` cell (随注区行 block[1:], ⛔ never the file tail —
+ * 尾行是别单背书). Empty = 两源皆无.
+ *
+ * ⚠️ 双造面: this mirrors the python original line-for-line; the parity
+ * fixture (archive-lamp-head-drift-1212) spawns that original on the same
+ * rows and asserts the two readers agree, so a spec change on either side
+ * goes red instead of drifting silently.
+ */
+export function extractRowCommits(block: readonly string[]): readonly string[] {
+  const seen: string[] = []
+  for (const line of block) {
+    for (const marker of line.matchAll(/落点头/g)) {
+      const start = marker.index ?? 0
+      if (line.slice(Math.max(0, start - 40), start).includes('#')) continue
+      let seg = line.slice(start + '落点头'.length)
+      const paren = /^\s*[（(][^（()）]*[）)]/.exec(seg)
+      if (paren !== null && !paren[0].includes('#')) seg = seg.slice(paren[0].length)
+      for (const stop of '（(【《') {
+        const p = seg.indexOf(stop)
+        if (p >= 0) seg = seg.slice(0, p)
+      }
+      let lastEnd: number | undefined
+      const hits: string[] = []
+      for (const m of seg.matchAll(/`([0-9a-f]{7,40})`/g)) {
+        const start2 = m.index ?? 0
+        if (lastEnd !== undefined && !/^[\s,`]*$/.test(seg.slice(lastEnd, start2))) break
+        hits.push(m[1])
+        lastEnd = start2 + m[0].length
+      }
+      for (const hit of hits) if (!seen.includes(hit)) seen.push(hit)
+    }
+  }
+  if (seen.length > 0) return seen
+  for (const line of block.slice(1)) {
+    const match = /hashes=([0-9a-f][0-9a-f,]*)/.exec(line)
+    if (match === null) continue
+    const hashes = match[1].replace(/,+$/, '').split(',').filter((hash) => hash !== '')
+    if (hashes.length > 0) return hashes
+  }
+  return []
 }
 
 /** Memoize one source load for the duration of one request; failures stay inside the promise. */
@@ -496,16 +625,30 @@ export async function computeFourTuple(
     }
   }
 
-  // -- shared save-status line: dim 3 parses its `repos=` cell, dim 4 takes --
-  // -- its `hashes=` as the debt-scan commit axis (one run per root|taskRef)
-  let saveLine: string | null | undefined
-  if (taskRef !== undefined && root !== undefined) {
-    saveLine = await guarded(() =>
-      // Keyed root|taskRef (NOT the session): the leg reads the task's save
-      // chain, so one run per distinct task per request — several sessions
-      // bound to the same task share the reading.
-      memoized(memo, `save:${root as string}|${taskRef as string}`, () => sources.saveStatus(root as string, taskRef as string)))
+  // -- the task's own save-commit axis (案 B, archive-lamp-head-drift-1212): --
+  // -- board row 落点头/背书行 → root-repo commits, oldest→newest; replaces --
+  // -- the workspace HEAD feed that red-flagged whoever committed last.
+  const axisRaw = taskRef !== undefined && root !== undefined
+    ? await guarded(() =>
+      // Keyed root|taskRef (NOT the session): one axis read per distinct task
+      // per request — several sessions bound to the same task share it.
+      memoized(memo, `axis:${root as string}|${taskRef as string}`, () => sources.taskCommits(root as string, taskRef as string)))
+    : undefined
+  const axis: readonly string[] | null = axisRaw ?? null
+
+  // Dim 3 and dim 4 legs fire TOGETHER, both keyed on the same axis (the
+  // board read itself is in-process): the wall clock becomes
+  // max(save-status, debt-scan) instead of their sum — the perf note of
+  // archive-lamp-head-drift-1212 (归档门核验向「瞬间」靠).
+  let savePromise: Promise<string | null> = Promise.resolve(null)
+  let debtPromise: Promise<{ readonly count: number } | { readonly error: string } | null> = Promise.resolve(null)
+  if (axis !== null) {
+    savePromise = guarded(() =>
+      memoized(memo, `save:${root as string}|${taskRef as string}`, () => sources.saveStatus(root as string, taskRef as string, axis)))
+    debtPromise = guarded(() =>
+      memoized(memo, `debt:${root as string}|${axis.join(',')}`, () => sources.debtScan(root as string, axis)))
   }
+  const [saveLine, debtReading] = await Promise.all([savePromise, debtPromise])
 
   // -- dim 3: 产出入仓 — save-status repos= cell ---------------------------
   let pushed: DimReading
@@ -513,7 +656,11 @@ export async function computeFourTuple(
     pushed = dim('unreadable', SRC_SAVE, 'no-taskref')
   } else if (root === undefined) {
     pushed = dim('unreadable', SRC_SAVE, 'no-root')
-  } else if (saveLine === null || saveLine === undefined || saveLine === '') {
+  } else if (axis === null) {
+    // 读不到该单提交 → both dims unreadable → fold UNKNOWN 拦 (共同兜底,
+    // ⛔ 读不到不放绿 — never a HEAD fallback).
+    pushed = dim('unreadable', SRC_SAVE, 'task-commits-unreadable')
+  } else if (saveLine === null || saveLine === '') {
     pushed = dim('unreadable', SRC_SAVE, 'save-status-unreadable')
   } else {
     const cell = /(?:^|\s)repos=([^\s]+)/.exec(saveLine)?.[1]
@@ -534,19 +681,20 @@ export async function computeFourTuple(
     }
   }
 
-  // -- dim 4: 欠账显式化 — debt-scan count on the save line's commit axis ---
+  // -- dim 4: 欠账显式化 — debt-scan count on the task's commit axis --------
   let debt: DimReading
   if (root === undefined) {
     debt = dim('unreadable', SRC_DEBT, 'no-root')
+  } else if (axis === null) {
+    // 读不到该单提交 → UNKNOWN 拦 (共同兜底, ⛔ 读不到不放绿).
+    debt = dim('unreadable', SRC_DEBT, 'task-commits-unreadable')
   } else {
     // The archive-time staging area is always empty, so the scan rides the
-    // save line's declared `hashes=` commits (④ 接线, archive-gate-fakegreen-
-    // 1203): declared commits → `--commits A,B,C` (committed debt gets read
-    // for once); `hashes=` empty = truly nothing to scan → the staged leg's
-    // documented `diff 为空` → pass.
-    const commits = saveHashesOf(saveLine)
-    const reading = await guarded(() =>
-      memoized(memo, `debt:${root as string}|${commits.join(',')}`, () => sources.debtScan(root as string, commits)))
+    // task's own commits (④ 接线, archive-gate-fakegreen-1203; 输入轴换代 =
+    // 案 B archive-lamp-head-drift-1212): `--commits A,B,C` over the board-row
+    // axis (committed debt gets read for once); an EMPTY declared axis keeps
+    // the staged leg's documented `diff 为空` → pass.
+    const reading = debtReading
     if (reading === null) {
       debt = dim('unreadable', SRC_DEBT, 'debt-scan-unreadable')
     } else if ('error' in reading) {
@@ -635,9 +783,11 @@ interface RunResult {
 /**
  * Run one command for its streams. A non-zero exit still yields the result
  * (`save-status.py` exits 1 on PENDING while its line carries the cell the
- * gate parses); only a spawn failure or timeout reads `null`.
+ * gate parses); only a spawn failure or timeout reads `null`. `input`, when
+ * given, is piped to stdin and closed (`git cat-file --batch-check` reads
+ * its query list that way — 案 B axis filter).
  */
-function runLogged(cmd: string, args: readonly string[], cwd: string): Promise<RunResult | null> {
+function runLogged(cmd: string, args: readonly string[], cwd: string, input?: string): Promise<RunResult | null> {
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>
     try {
@@ -645,7 +795,7 @@ function runLogged(cmd: string, args: readonly string[], cwd: string): Promise<R
         cwd,
         env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
         windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       })
     } catch {
       resolve(null)
@@ -669,6 +819,10 @@ function runLogged(cmd: string, args: readonly string[], cwd: string): Promise<R
       clearTimeout(timer)
       resolve({ code: code ?? -1, out, err })
     })
+    if (input !== undefined) {
+      child.stdin?.on('error', () => { /* EPIPE when the child exits early — the close handler decides */ })
+      child.stdin?.end(input)
+    }
   })
 }
 
@@ -852,21 +1006,61 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       return hit === null ? { kind: 'none' } : { kind: 'found', taskRef: hit[0] }
     },
 
-    async saveStatus(root: string, taskRef: string): Promise<string | null> {
+    // -- the task's own save-commit axis (案 B, archive-lamp-head-drift-1212) --
+    async taskCommits(root: string, taskRef: string): Promise<readonly string[] | null> {
+      const at = taskRef.indexOf('#')
+      if (at <= 0) return null
+      let text: string
+      try {
+        text = readFileSync(join(root, taskRef.slice(0, at)), 'utf8')
+      } catch {
+        // No board on disk (or unreadable) = 读不到该单提交 → fail-closed.
+        return null
+      }
+      const row = locateBoardRow(text, taskRef)
+      if (row === null) return null
+      const raw = extractRowCommits(row.block)
+      if (raw.length === 0) return null
+      // 落点头 实测多仓混列（harness / dsh-web / m-note 同行多枚）→ keep only
+      // commits that EXIST in this repo (外仓 hash 进 debt-scan/save-status =
+      // git 错 → 误 UNKNOWN), then order oldest→newest (debt-scan 的
+      // `commits[0]^..commits[-1]` 范围语义). Nothing survives the filter =
+      // 读不到 (all-foreign) → fail-closed null, ⛔ never a staged-leg pass.
+      const check = await runLogged('git', ['-C', root, 'cat-file', '--batch-check'], root, `${raw.join('\n')}\n`)
+      if (check === null || check.code !== 0) return null
+      const checked = check.out.split(/\r?\n/)
+      const valid: string[] = []
+      raw.forEach((hash, i) => {
+        const fields = (checked[i] ?? '').split(' ')
+        if (fields[1] === 'commit' && fields[0] !== undefined && fields[0] !== '') valid.push(fields[0])
+      })
+      if (valid.length === 0) return null
+      if (valid.length === 1) return valid
+      const log = await run('git', ['-C', root, 'log', '--no-walk', '--format=%H %ct', ...valid], root)
+      if (log === null || log.trim() === '') return null
+      const dated: Array<{ readonly hash: string; readonly ct: number }> = []
+      for (const line of log.split(/\r?\n/)) {
+        const [hash, ct] = line.split(' ')
+        if (hash !== undefined && ct !== undefined && /^\d+$/.test(ct)) dated.push({ hash, ct: Number(ct) })
+      }
+      if (dated.length !== valid.length) return null
+      dated.sort((a, b) => a.ct - b.ct)
+      return dated.map((entry) => entry.hash)
+    },
+
+    async saveStatus(root: string, taskRef: string, hashes: readonly string[]): Promise<string | null> {
       const script = join(root, 'scripts', 'git', 'save-status.py')
       if (!existsSync(script)) return null
-      // The output tip: the workspace's HEAD travels as the hash axis, so the
-      // current repo's `pushedMain` reading answers "is this task's tip at a
-      // push line" (§8.4 会话 hash 可达 push_lines) without the gate having
-      // to know the session's batch hashes.
+      if (hashes.length === 0) return null
+      // The output tip: `--hashes` = 该单自己的 save 提交（board-row axis, 案 B
+      // archive-lamp-head-drift-1212）— the old workspace-HEAD feed made the
+      // pushed/debt readings follow whoever committed last (probe: 22 红含
+      // 14 debt 假红、同指标几分钟 10→0 漂移). HEAD axis retired with it.
       // ⛔ NO `--session`: the save-status 会话轴 was retired by m-note
       // `8f1a9df7f`（2026-11-27 taskRef 轴单轨）; passing it makes argparse
       // exit 2 with empty stdout and this leg read `null` forever
       // (archive-reliable-managed-1128 子任务A 定罪②, UNKNOWN 永续事故).
-      const head = await run('git', ['-C', root, 'rev-parse', 'HEAD'], root)
-      const hash = head?.trim()
-      if (hash === undefined || hash === '' || !/^[0-9a-f]{7,64}$/i.test(hash)) return null
-      const out = await run('python', [script, '--taskref', taskRef, '--hashes', hash], root)
+      const out = await run('python', [script, '--taskref', taskRef, '--hashes', hashes.join(',')], root)
       return out === null || out.trim() === '' ? null : out
     },
 
