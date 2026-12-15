@@ -21,8 +21,9 @@
  * 「托管不放图标」 quiet-absence rule is overturned on this seat). Failures
  * render loud inside the open menu and, once it closes, as a 行上持久位
  * (freeze-halfopen-1207 ② —— that leg's assertions live in
- * `freeze-atomic.spec.ts`); the master switch off hides the whole button
- * (关态三面同关).
+ * `freeze-atomic.spec.ts`) that now carries its own ROW_ERROR_DISMISS_MS
+ * window (③ 到点自消, 2026-12-16 报障「永不消失」); the master switch off
+ * hides the whole button (关态三面同关).
  *
  * 人冻半开态修复 (freeze-halfopen-1207 ①): the 人冻 chain on a not-yet-frozen
  * row is ONE `POST /api/task-fsm/freeze` — the host lands `freezeControl` +
@@ -47,7 +48,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { FsmTriStateButton } from '../src/client/FsmTriStateButton.tsx'
+import { FsmTriStateButton, ROW_ERROR_DISMISS_MS } from '../src/client/FsmTriStateButton.tsx'
 import { FsmFreezeMark } from '../src/client/FsmFreezeMark.tsx'
 import { resetFsmLookup } from '../src/client/api.ts'
 import { resetSummaryStore } from '../src/client/freezeSummary.ts'
@@ -662,6 +663,46 @@ describe('失败必须响亮 (loud in the open menu) + 行上持久位 (freeze-h
     await flush()
     expect(screen.getAllByRole('menu')).toHaveLength(1)
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('行上持久位到点自消 (2026-12-16 报障「永不消失」): 8s window starts at menu-close, the menu line itself is not counted down', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      fetchMock.mockImplementation(async (url: unknown) => {
+        const u = String(url)
+        if (u.startsWith('/api/task-fsm/session')) return jsonOk(viewBody({ control: 'auto', mode: 'active' }))
+        if (u === '/api/task-fsm/freeze') {
+          return { ok: false, status: 409, json: async () => ({ ok: false, kind: 'not-applicable', detail: '非排队态' }) } as Response
+        }
+        return jsonOk({ ok: false })
+      })
+      render(<FsmTriStateButton sessionId="session-1" />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      fireEvent.click(glyph())
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      const items = screen.getAllByRole('menuitemradio')
+      await act(async () => { fireEvent.click(items[1] as HTMLElement) }) // 人冻 → 409
+
+      // The menu line is loud and carries NO countdown while the menu is up
+      // (the user is inside the menu: retry / reopen / close own the line).
+      expect(screen.getAllByRole('alert')).toHaveLength(1)
+      await act(async () => { await vi.advanceTimersByTimeAsync(ROW_ERROR_DISMISS_MS * 2) })
+      expect(screen.getAllByRole('alert')).toHaveLength(1)
+
+      // Menu closes (outside press) → the pinned bubble mounts, ITS window starts.
+      fireEvent.mouseDown(document.body)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(screen.getAllByRole('alert')).toHaveLength(1)
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(ROW_ERROR_DISMISS_MS - 1) })
+      expect(screen.getAllByRole('alert')).toHaveLength(1) // 7999ms: still there, 可截图取证
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+      expect(screen.queryByRole('alert')).toBeNull() // 8000ms: 自消 — no trip back to the button
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('a busy wake (写柄占用) on the 人解 chain surfaces LOUD — single write, zero bit-first residue', async () => {

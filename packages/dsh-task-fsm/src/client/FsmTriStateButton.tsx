@@ -39,7 +39,11 @@
  *    `control:'human-thaw'` — the bit-first order retired with it.
  *  · **② 失败可见** — a refusal stays loud INSIDE the open menu and, once the
  *    menu closes, as a body-portal bubble pinned to this button: the failure
- *    no longer dies with the dropdown (可截图取证).
+ *    no longer dies with the dropdown (可截图取证). The pinned bubble carries
+ *    its OWN window (③ 到点自消, 2026-12-16 用户报障「【action failed】提示,
+ *    永不消失」): it lives ROW_ERROR_DISMISS_MS from the moment it appears —
+ *    long enough to read and screenshot — then drops itself, instead of
+ *    pinning to the row until someone trips back to this button.
  * @module @linxin666/dsh-task-fsm/client/FsmTriStateButton
  */
 
@@ -116,6 +120,11 @@ const MENU_H = 230
 const ERR_W = 300
 /** Persistent-failure bubble height guess for the flip-up clamp (two text lines + padding). */
 const ERR_H = 44
+/** ③ 到点自消 window (2026-12-16 用户报障「【action failed】提示, 永不消失」):
+ *  the pinned bubble's own countdown, long enough to read and screenshot.
+ *  Matches the app's failed-toast convention (PairFailedNotice 8000ms).
+ *  Exported as the single source for the acceptance test's clock. */
+export const ROW_ERROR_DISMISS_MS = 8000
 
 /**
  * The row-end 常驻三态按钮 (整钮下拉: click = menu, glyph = state face).
@@ -157,6 +166,24 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   useEffect(() => subscribeFsmViews((id, value) => {
     if (id === sessionId) setView(value)
   }), [sessionId])
+
+  // ③ 到点自消 (2026-12-16 用户报障「【action failed】提示, 永不消失」): the
+  // pinned 行上持久位 bubble starts its own countdown the moment it appears
+  // (menu closed) and drops after ROW_ERROR_DISMISS_MS — the freeze-halfopen-
+  // 1207 ② guarantee (the failure outlives the dropdown, 可截图取证) keeps its
+  // full window, but the bubble no longer pins to the row forever. No countdown
+  // runs while the MENU holds the error (the user is inside the menu: retry /
+  // reopen / close own the line there), so the window never starts behind
+  // their back. Reopening the menu or retrying still clears it early (原有两
+  // 条清错路径零改).
+  useEffect(() => {
+    if (error === null || anchor !== null) return
+    const timer = setTimeout(() => {
+      setError(null)
+      setErrorRect(null)
+    }, ROW_ERROR_DISMISS_MS)
+    return () => clearTimeout(timer)
+  }, [error, anchor])
 
   const open = anchor !== null
 
@@ -395,12 +422,13 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
 
   // ② 行上持久位 (freeze-halfopen-1207): the menu's loud line dies with the
   // menu — this body-portal bubble keeps the SAME text pinned to this button
-  // until the user reopens the menu or retries. Exactly ONE `role="alert"` is
-  // ever mounted (menu open → the menu's own line; menu closed → this one),
-  // so a screenshot taken after closing the dropdown still carries the
-  // failure (可截图取证). Body-portal + fixed, exactly like .triMenu: the row
-  // list scrolls with overflow-x/overflow-y, so an in-row absolute box would
-  // be clipped the moment it left the 32px row.
+  // until the user reopens the menu or retries, AND drops itself after
+  // ROW_ERROR_DISMISS_MS (③ 到点自消, 2026-12-16 报障「永不消失」). Exactly ONE
+  // `role="alert"` is ever mounted (menu open → the menu's own line; menu
+  // closed → this one), so a screenshot taken after closing the dropdown still
+  // carries the failure (可截图取证). Body-portal + fixed, exactly like
+  // .triMenu: the row list scrolls with overflow-x/overflow-y, so an in-row
+  // absolute box would be clipped the moment it left the 32px row.
   let rowError: ReactNode = null
   if (error !== null && anchor === null) {
     const left = errorRect === null ? 8 : Math.max(8, Math.min(errorRect.left, window.innerWidth - ERR_W - 8))
