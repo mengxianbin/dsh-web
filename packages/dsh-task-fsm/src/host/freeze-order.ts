@@ -35,6 +35,7 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { join } from 'node:path'
 import type { FreezeControl, TaskRecord } from '../core/schema.ts'
+import type { FrozenState } from './freeze-side.ts'
 import { mayAutoFreeze, type AttentionTable } from './freeze-permission.ts'
 import { attributeFromCmd, type PidSessionTable } from './pid-session-map.ts'
 
@@ -60,6 +61,14 @@ export interface FreezeOrderContext {
    * 记录侧残值兜底 `?? record.freezeControl` 已随 Wave 2 下岗（裁决：偏离④）。
    */
   readonly sessionControl?: (sessionId: string | undefined) => FreezeControl | undefined
+  /**
+   * 「已冻/已锁跳过」的读源（读源改道收尾：冻结态单源 = 会话侧 `frozen` 投影，
+   * `freeze-side.frozenOf`）——记录镜像 `session.mode` 不再参与准入：镜像与
+   * 会话侧一旦脱钩（2026-12-15 实证的 save 丢写），按镜像判会把已冻行误判成
+   * 可冻、把已解行误判成已冻。注入缺席 = 不跳（fail-open 到可冻，与
+   * `sessionControl` 缺席同款直落既有路径；生产由 watcher 注入 `freezeSide.frozenOf`）。
+   */
+  readonly sessionFrozen?: (sessionId: string) => FrozenState | null
 }
 
 /** All-empty context — ordering degrades to taskRef order, never blocks. */
@@ -94,8 +103,12 @@ export function isFreezeEligible(
   // 记录生命周期资格退役 (freeze-gate-retire-1209): `state !== 'active' → false`
   // （老 E7 只从 active 转移）撤除 —— 自动冻准入只看会话侧与 §6.2 豁免，
   // 任务记到哪一格与这个进程占不占内存无关。
-  if (record.session?.mode !== 'active' || record.session.id === '') return false // already frozen/locked or session-less
-  const control = ctx.sessionControl?.(record.session?.id)
+  const sessionId = record.session?.id
+  if (record.session === undefined || sessionId === undefined || sessionId === '') return false // session-less
+  // 已冻/已锁跳过读会话侧单源（记录镜像 session.mode 只是展示残留，⛔ 不作判据）。
+  const frozen = ctx.sessionFrozen?.(sessionId)
+  if (frozen !== undefined && frozen !== null) return false // already frozen/locked on the session side
+  const control = ctx.sessionControl?.(sessionId)
   if (control === 'human-thaw') return false // §6.4 三态: 豁免期不入自动冻列（A案单源读口）
   if (!mayAutoFreeze(record, attention, declaredScopes)) return false // §6.2: human 不入列 / scope 外不入列
   if (ctx.grace.has(record.session.id)) return false // 写入·git 中走 grace（§6.6.3 豁免）

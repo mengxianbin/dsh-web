@@ -776,7 +776,13 @@ export function createFreezeSide(
         const snapshot = await store.stat(sessionId)
         // Never materialized / already gone (janitor): nothing to own. The
         // migration treats this as a skip; a route write answers loud.
-        if (snapshot === undefined) return { ok: false, reason: 'session-not-found' }
+        if (snapshot === undefined) {
+          // 会话已消失 → 它的冻结态无主：清掉陈旧 index 行（迁移 deadSkipped
+          // 同款立场）。不清则 `frozenOf` 对死会话永远答 frozen，读源改道后的
+          // 唤醒腿会每拍重选同一死行、写面每拍 REFUSED（防打转腿）。
+          index.delete(sessionId)
+          return { ok: false, reason: 'session-not-found' }
+        }
         const header = snapshot.header
         const handle = await open('write')
         try {

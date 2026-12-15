@@ -73,6 +73,15 @@ function seed(tasks: TaskRecord[], opts: SeedOptions = {}): void {
       .map((s): [string, ScopeDecl] => [s, { intent: '', prio: 'yellow', declaredAt: '2026-11-27T00:00:00.000Z' }]),
   )
   store.save({ version: 1, scopes, tasks: Object.fromEntries(tasks.map((t) => [t.taskRef, t])) })
+  // 读源改道夹具：种子行标 frozen/locked 的，会话侧同值种上（生产 = 冻腿双写
+  // 同拍落；判据读 `frozenOf` 单源）。要构造「单侧脱钩」的回归用例在 seed 后
+  // 直接改 `freezeSide.state`。
+  for (const task of tasks) {
+    const sid = task.session?.id
+    const mode = task.session?.mode
+    if (sid === undefined || sid === '' || (mode !== 'frozen' && mode !== 'locked')) continue
+    freezeSide.state.set(sid, { control: null, frozen: { mode, reason: task.session?.reason ?? '' } })
+  }
   const classes = opts.classes ?? Object.fromEntries(
     tasks.flatMap((t): [string, SessionClass][] => (t.session?.id ? [[t.session.id, 'bot-worker']] : [])),
   )
@@ -248,6 +257,26 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
     expect(file.tasks['t-active'].state).toBe('active')
     expect(file.tasks['t-done'].history).toHaveLength(0) // 零 E 发射（事件集 diff = 0）
   })
+
+  it('读源改道：会话侧冻着、镜像停 active 的行不入列（不重冻、不重镜像）', () => {
+    seed([record('t-frozen-side', { session: { id: 's-fs', mode: 'active', reason: '' } })])
+    // 单侧脱钩：会话侧权威在案、记录镜像停 active（2026-12-15 save 丢写形态）
+    freezeSide.state.set('s-fs', { control: null, frozen: { mode: 'frozen', reason: '内存让路' } })
+    free = BELOW
+
+    expect(tickSustained(makeWatcher()).frozen).toEqual([])
+    expect(freezeSide.freezeCalls).toHaveLength(0)
+  })
+
+  it('读源改道：镜像喊冻、会话侧已解的行照常入列并重冻（反向脱钩随冻自愈）', () => {
+    seed([record('t-reverse', { session: { id: 's-rev', mode: 'frozen', reason: 'stale' }, cause: 'quota-wait' })])
+    freezeSide.state.set('s-rev', { control: null, frozen: null }) // 只留镜像残值
+    free = BELOW
+
+    expect(tickSustained(makeWatcher()).frozen).toEqual(['t-reverse'])
+    expect(freezeSide.freezeCalls).toHaveLength(1)
+    expect(store.load().tasks['t-reverse'].session?.mode).toBe('frozen') // 镜像随重冻治愈
+  })
 })
 
 describe('唤醒边界（⛔ 不动唤醒两触发语义）', () => {
@@ -271,6 +300,34 @@ describe('唤醒边界（⛔ 不动唤醒两触发语义）', () => {
     expect(file.tasks['t-prereq'].session?.mode).toBe('frozen') // 前置等待只走 E6 唤醒
     expect(file.tasks['t-prereq'].history).toHaveLength(0)
     expect(cellFor('deferred', 'E4')?.kind).toBe('na')
+  })
+
+  it('读源改道回归：会话侧冻着、镜像停 active 的行照常醒（12-15「冻得进醒不出」病灶）', () => {
+    seed([record('t-diverge', { session: { id: 's-div', mode: 'active', reason: '' }, cause: 'quota-wait' })])
+    // 单侧脱钩：会话侧权威在案、记录镜像停 active —— 旧判据按镜像筛永远跳过它
+    freezeSide.state.set('s-div', { control: null, frozen: { mode: 'frozen', reason: '内存让路' } })
+    free = HEALTHY
+    const watcher = makeWatcher()
+
+    expect(watcher.tick().verdict).toBe('above-wake')
+    now += TIME_AXIS_MS
+    const info = watcher.tick()
+    expect(info.woken).toEqual(['t-diverge'])
+    expect(freezeSide.setFrozenCalls).toEqual([{ sessionId: 's-div', frozen: null }])
+    expect(store.load().tasks['t-diverge'].session?.mode).toBe('active') // 镜像随醒清
+  })
+
+  it('读源改道：镜像喊冻、会话侧已解的行不醒（权威单源，镜像复活不了唤醒）', () => {
+    seed([record('t-mirror', { session: { id: 's-mir', mode: 'frozen', reason: 'stale' }, cause: 'quota-wait' })])
+    freezeSide.state.set('s-mir', { control: null, frozen: null }) // 只留镜像残值
+    free = HEALTHY
+    const watcher = makeWatcher()
+
+    expect(watcher.tick().verdict).toBe('above-wake')
+    now += TIME_AXIS_MS
+    expect(watcher.tick().woken).toEqual([])
+    expect(freezeSide.setFrozenCalls).toEqual([])
+    expect(store.load().tasks['t-mirror'].session?.mode).toBe('frozen') // 镜像原样（本拍没碰它）
   })
 
   it('quota recovery never releases an E1 queue-position freeze (cause ≠ quota-wait)', () => {

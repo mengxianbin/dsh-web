@@ -284,6 +284,25 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
     side.dispose()
   })
 
+  it('session-not-found 拒写顺手清 index 陈旧行——死会话读口不再答 frozen（读源改道防打转）', async () => {
+    const host = makeFakeHost()
+    seedStored(host, SID)
+    const side = createFreezeSide(host.ctx)
+    await side.mount()
+
+    // 先冻上：index 留下 frozen 行
+    expect(await side.freeze(SID, '内存让路', undefined, 'mem-reclaim')).toEqual({ ok: true, changed: true })
+    expect(side.frozenOf(SID)).toEqual({ mode: 'frozen', reason: '内存让路' })
+
+    // 会话随后被 janitor 消掉（stat → undefined）：写面拒 session-not-found
+    host.stored.delete(SID)
+    const miss = await side.setFrozen(SID, null)
+    expect(miss).toEqual({ ok: false, reason: 'session-not-found' })
+    // 陈旧行已清：读口答 null —— 否则唤醒腿（frozenOf 单源）会每拍重选同一死行
+    expect(side.frozenOf(SID)).toBeNull()
+    side.dispose()
+  })
+
   it('backfill seeds the index from checkpoints and never clobbers a newer write', async () => {
     const host = makeFakeHost()
     seedStored(host, SID, [], { freezeControl: 'human-thaw', frozen: { mode: 'frozen', reason: 'boot' }, sessionClass: 'bot-worker' })

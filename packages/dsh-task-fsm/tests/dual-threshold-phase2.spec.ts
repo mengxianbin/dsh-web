@@ -66,6 +66,14 @@ function seed(tasks: TaskRecord[], classOverrides: Partial<Record<string, Sessio
       .map((s): [string, ScopeDecl] => [s, { intent: '', prio: 'yellow', declaredAt: '2026-11-27T00:00:00.000Z' }]),
   )
   store.save({ version: 1, scopes, tasks: Object.fromEntries(tasks.map((t) => [t.taskRef, t])) })
+  // 读源改道夹具：种子行标 frozen/locked 的，会话侧同值种上（判据读 `frozenOf`
+  // 单源）——要构造单侧脱钩的回归用例在 seed 后直接改 `freezeSide.state`。
+  for (const task of tasks) {
+    const sid = task.session?.id
+    const mode = task.session?.mode
+    if (sid === undefined || sid === '' || (mode !== 'frozen' && mode !== 'locked')) continue
+    freezeSide.state.set(sid, { control: null, frozen: { mode, reason: task.session?.reason ?? '' } })
+  }
   // Default: every session id → bot-worker (permission table always eligible,
   // so the only variable under test is the threshold / 三态 gate itself);
   // `classOverrides` exists for the §6.2 分档 default case (human → human-thaw).

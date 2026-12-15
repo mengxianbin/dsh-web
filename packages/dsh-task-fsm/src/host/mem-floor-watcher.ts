@@ -39,7 +39,10 @@
  * (§6.7.2 E 留表停发) both legs write the SESSION side through
  * `freezeSide.freeze` / `freezeSide.setFrozen` and only keep a zero-history
  * structural mirror on the record (`session.mode` / `cause` / `queue`) for
- * the readers that still read `view.session.mode`; no state-machine event is
+ * the readers that still read `view.session.mode`; the mirror is DISPLAY-ONLY
+ * — both passes judge frozen-state through the session side
+ * (`freezeSide.frozenOf`), never through `record.session.mode`（读源改道：
+ * 镜像脱钩 = 2026-12-15「冻得进醒不出」病灶，判据只信单源）; no state-machine event is
  * emitted, no history row, no new event — and no session body is killed
  * (freeze = mark + input hiding; reclamation of already-spawned subprocesses
  * is natural drain, documented in the construction doc).
@@ -450,6 +453,8 @@ export class MemFloorWatcher {
       const orderCtx: FreezeOrderContext = {
         ...this.readOrderContextSafe(),
         sessionControl: (sid) => this.controlOfSession(sid),
+        // 已冻跳过同走会话侧单源（读源改道，与唤醒腿同一判据面）。
+        sessionFrozen: (sid) => (sid !== undefined && sid !== '' ? this.freezeSide.frozenOf(sid) : null),
       }
       const rows: FreezeRow[] = Object.entries(file.tasks).map(([taskRef, record]) => ({ taskRef, record }))
       const ordered = freezeOrder(rows, attention, declaredScopes, orderCtx)
@@ -503,10 +508,17 @@ export class MemFloorWatcher {
     // ——— ④ 唤醒线之上（持续满轴）→ 会话侧置醒（⛔ E4 零发射；只放 quota-wait 冻结行、非人工冻结锁行）———
     // 每拍取头 1 个（D3）；行序 = 同一 §6.6.3 键（持闸者优先醒 —— 先放行全机唯一大鼠）。
     const wakeTargets: FreezeRow[] = Object.entries(file.tasks)
-      .filter(([, record]) =>
-        record.cause === 'quota-wait'
-        && (record.session?.mode === 'frozen' || record.session?.mode === 'locked')
-        && this.controlOfSession(record.session?.id) !== 'human-freeze') // §6.4 三态: 只有人能解（会话侧读口）
+      .filter(([, record]) => {
+        if (record.cause !== 'quota-wait') return false
+        const sessionId = record.session?.id
+        if (sessionId === undefined || sessionId === '') return false
+        // 冻结态读源 = 会话侧 `frozenOf` 单源（读源改道：⛔ 记录镜像
+        // `record.session.mode` 不作判据——镜像与会话侧脱钩的行（2026-12-15
+        // save 丢写实证）按镜像筛会被永远跳过 =「冻得进醒不出」病灶）。
+        const frozen = this.freezeSide.frozenOf(sessionId)
+        if (frozen === null || (frozen.mode !== 'frozen' && frozen.mode !== 'locked')) return false
+        return this.controlOfSession(sessionId) !== 'human-freeze' // §6.4 三态: 只有人能解（会话侧读口）
+      })
       .map(([taskRef, record]) => ({ taskRef, record }))
     const orderedWake = wakeOrder(wakeTargets, this.readOrderContextSafe())
     const woken: string[] = []
@@ -514,8 +526,9 @@ export class MemFloorWatcher {
       const record = file.tasks[taskRef]
       const sessionId = record.session?.id ?? ''
       // 格判退役 (freeze-gate-retire-1209, 判据源 = ask `retire-e7-gate`「全退」):
-      // 老 E4 `cellFor` 撤除 —— 醒的准入就是上面 wakeTargets 的会话侧三问
-      // （cause quota-wait ∧ mode frozen/locked ∧ 非 human-freeze），与任务生命周期
+      // 老 E4 `cellFor` 撤除 —— 醒的准入就是上面 wakeTargets 的三问
+      // （cause quota-wait〔记录维〕∧ 会话侧 frozen/locked ∧ 非 human-freeze
+      // 〔会话侧〕，冻结态两问读 `frozenOf` 单源 = 读源改道），与任务生命周期
       // 解耦；⛔ 记录镜像不再改写 record.state（与冻腿对称，防「冻得进醒不出」）。
       if (sessionId === '') continue
       // 置醒单源 = 会话侧清冻（幂等）；记录镜像同拍只清 session 面（mode → active、reason 清空）。

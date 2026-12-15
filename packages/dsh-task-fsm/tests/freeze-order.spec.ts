@@ -120,6 +120,13 @@ describe('冻结序 freezeOrder（§6.6.3 D14：持闸者 → 运行中 → 空�
     expect(isFreezeEligible(record('t-x', 'session-a', { state: 'done' }), ATTENTION, SCOPES, ctx())).toBe(true)
     expect(isFreezeEligible(record('t-x', 'session-a', { state: 'backlog' }), ATTENTION, SCOPES, ctx())).toBe(true)
     expect(isFreezeEligible(record('t-x', 'session-a', { state: 'done', session: undefined }), ATTENTION, SCOPES, ctx())).toBe(false)
+    // 读源改道（冻结态单源 = 会话侧 `sessionFrozen` 注入，镜像不作判据）：
+    expect(isFreezeEligible(record('t-x', 'session-a'), ATTENTION, SCOPES, ctx({ sessionFrozen: () => ({ mode: 'frozen', reason: 'r' }) }))).toBe(false) // 会话侧已冻 → 跳过
+    expect(isFreezeEligible(record('t-x', 'session-a'), ATTENTION, SCOPES, ctx({ sessionFrozen: () => ({ mode: 'locked', reason: 'r' }) }))).toBe(false) // locked 同跳
+    // 镜像喊冻、会话侧已解 → 照常入列（反向脱钩不挡冻）
+    expect(isFreezeEligible(record('t-x', 'session-a', { session: { id: 'session-a', mode: 'frozen', reason: 'stale' } }), ATTENTION, SCOPES, ctx({ sessionFrozen: () => null }))).toBe(true)
+    // 注入缺席 = 不跳（fail-open 到可冻，与 sessionControl 缺席同款）
+    expect(isFreezeEligible(record('t-x', 'session-a', { session: { id: 'session-a', mode: 'frozen', reason: 'stale' } }), ATTENTION, SCOPES, ctx())).toBe(true)
   })
 })
 
