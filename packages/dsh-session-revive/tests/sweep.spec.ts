@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { LogRecord, PolicyRecord } from '../src/policy.ts'
-import { classifySweepRow, makeListRows, runBootSweep, scanOpenTurn, type BootSweepDeps, type SweepListApi, type SweepRow } from '../src/sweep.ts'
+import { classifySweepRow, makeListRows, openBgJobsOpen, runBootSweep, scanOpenTurn, type BootSweepDeps, type SweepListApi, type SweepRow } from '../src/sweep.ts'
 
 function row(sessionId: string, extra: Partial<SweepRow> = {}): SweepRow {
   return { sessionId, running: false, agentAvailable: false, ...extra }
@@ -18,6 +18,22 @@ const TB_CLOSED_ERROR = { values: { turnBoundary: { openTurnStartSeq: null }, la
 /** Restart-killed leg's screen: checkpoint-proven closed with the crash `interrupted` outcome projection. */
 const TB_CLOSED_INTERRUPTED = {
   values: { turnBoundary: { openTurnStartSeq: null }, lastTurnOutcome: { kind: 'interrupted', at: 5 } },
+}
+/** bgjob-receipt-wake-1216's screen: checkpoint-proven closed + completed outcome + a pending receipt (`openBgJobs.open` non-empty). */
+const TB_CLOSED_BGJOB = {
+  values: {
+    turnBoundary: { openTurnStartSeq: null },
+    lastTurnOutcome: { kind: 'completed', at: 5 },
+    openBgJobs: { open: ['job-1'] },
+  },
+}
+/** Same closed shape with the key PRESENT but `open: []` — no signal, must not widen anything. */
+const TB_CLOSED_BGJOB_EMPTY = {
+  values: {
+    turnBoundary: { openTurnStartSeq: null },
+    lastTurnOutcome: { kind: 'completed', at: 5 },
+    openBgJobs: { open: [] },
+  },
 }
 
 interface Sinks {
@@ -562,6 +578,106 @@ describe('restart-killed leg screen + raw confirm (restart-killed-no-revive-1130
     await runBootSweep(deps)
     expect(sinks.decided).toHaveLength(1)
     expect(summary(sinks)?.detail).toMatchObject({ revived: 0, parked: 1, confirmedClosed: 0 })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+})
+
+describe('unsettled bg jobs = candidate cause (bgjob-receipt-wake-1216, 回执待投)', () => {
+  it('正例: a checkpoint-closed + completed tail with `openBgJobs.open` non-empty rides the decide chain', async () => {
+    // Screen: checkpoint proves the turn closed and the outcome reads
+    // `completed`, but the pending-receipt signal re-opens the row — the raw
+    // confirm then admits the completed tail past the closed-tail gate (the
+    // third admission beside error / interrupted).
+    expect(classifySweepRow(row('bg', { projections: TB_CLOSED_BGJOB }))).toBe('candidate')
+    expect(openBgJobsOpen(row('bg', { projections: TB_CLOSED_BGJOB }))).toEqual(['job-1'])
+    const { deps, sinks } = makeDeps(async () => [row('bg', { projections: TB_CLOSED_BGJOB })])
+    deps.readEvents = async (sessionId) => {
+      sinks.reads.push(sessionId)
+      return [ev('turn/start'), ev('turn/end', { reason: { kind: 'completed' } })]
+    }
+    await runBootSweep(deps)
+    expect(sinks.reads).toEqual(['bg'])
+    expect(sinks.decided).toEqual([{ sessionId: 'bg', at: 1000, contextTokens: undefined }])
+    expect(sinks.applied).toHaveLength(1)
+    expect(summary(sinks)?.detail).toMatchObject({
+      rows: 1,
+      candidates: 1,
+      reads: 1,
+      revived: 1,
+      confirmedClosed: 0,
+    })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
+  it('负例1: `open: []` is no signal — screen stays closed and a confirmed tail stays confirmed-closed', async () => {
+    // Screen face: the key present but empty never widens the screen.
+    expect(classifySweepRow(row('bg0s', { projections: TB_CLOSED_BGJOB_EMPTY }))).toBe('closed')
+    expect(openBgJobsOpen(row('bg0s', { projections: TB_CLOSED_BGJOB_EMPTY }))).toEqual([])
+    // Confirm face: a screen over-call (`error` projection) with `open: []`
+    // and a raw completed tail lands confirmed-closed, exactly as before.
+    const overcall = {
+      values: {
+        turnBoundary: { openTurnStartSeq: null },
+        lastTurnOutcome: { kind: 'error', at: 5 },
+        openBgJobs: { open: [] },
+      },
+    }
+    const { deps, sinks } = makeDeps(async () => [row('bg0', { projections: overcall })], { reviveClass: () => true })
+    deps.readEvents = async () => [ev('turn/start'), ev('turn/end', { reason: { kind: 'completed' } })]
+    await runBootSweep(deps)
+    expect(sinks.decided).toHaveLength(0)
+    expect(summary(sinks)?.detail).toMatchObject({ reads: 1, revived: 0, confirmedClosed: 1 })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
+  it('负例2: the `openBgJobs` key absent (无信号) changes nothing — confirmed-closed as before', async () => {
+    // Screen over-calls `interrupted`, the raw tail is a plain completed
+    // closer, and no openBgJobs key exists anywhere: confirmed-closed.
+    expect(classifySweepRow(row('bgabs', { projections: TB_CLOSED }))).toBe('closed')
+    expect(openBgJobsOpen(row('bgabs', { projections: TB_CLOSED }))).toEqual([])
+    expect(openBgJobsOpen(row('bgabs2'))).toEqual([])
+    const { deps, sinks } = makeDeps(async () => [row('bgabs', { projections: TB_CLOSED_INTERRUPTED })], {
+      reviveClass: () => true,
+    })
+    deps.readEvents = async () => [ev('turn/start'), ev('turn/end', { reason: { kind: 'completed' } })]
+    await runBootSweep(deps)
+    expect(sinks.decided).toHaveLength(0)
+    expect(summary(sinks)?.detail).toMatchObject({ reads: 1, revived: 0, confirmedClosed: 1 })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
+  it('形状不对 = 无信号: a malformed `openBgJobs` reads as `[]` (fail-closed, 不劣化)', () => {
+    const stringOpen = { values: { turnBoundary: { openTurnStartSeq: null }, openBgJobs: { open: 'job-1' } } }
+    const nonStringIds = { values: { turnBoundary: { openTurnStartSeq: null }, openBgJobs: { open: [1, 2] } } }
+    const noOpenField = { values: { turnBoundary: { openTurnStartSeq: null }, openBgJobs: {} } }
+    expect(openBgJobsOpen(row('s1', { projections: stringOpen }))).toEqual([])
+    expect(openBgJobsOpen(row('s2', { projections: nonStringIds }))).toEqual([])
+    expect(openBgJobsOpen(row('s3', { projections: noOpenField }))).toEqual([])
+    // A malformed signal alone never makes the row a candidate.
+    expect(classifySweepRow(row('s1', { projections: stringOpen }))).toBe('closed')
+    expect(classifySweepRow(row('s2', { projections: nonStringIds }))).toBe('closed')
+  })
+
+  it('反态: an aborted tail with no open job stays confirmed-closed (人为打断不唤醒，回执因不救它)', async () => {
+    // The receipt cause admits `completed` tails — never the human-stop
+    // closer: aborted raw tail + `open: []` + an interrupted screen over-call
+    // → confirmed-closed, decide never runs.
+    const screen = {
+      values: {
+        turnBoundary: { openTurnStartSeq: null },
+        lastTurnOutcome: { kind: 'interrupted', at: 5 },
+        openBgJobs: { open: [] },
+      },
+    }
+    const { deps, sinks } = makeDeps(async () => [row('esc3', { projections: screen })], { reviveClass: () => true })
+    deps.readEvents = async () => [
+      ev('turn/start'),
+      ev('turn/end', { reason: { kind: 'aborted', reason: { kind: 'user' } } }),
+    ]
+    await runBootSweep(deps)
+    expect(sinks.decided).toHaveLength(0)
+    expect(sinks.applied).toHaveLength(0)
+    expect(summary(sinks)?.detail).toMatchObject({ reads: 1, revived: 0, confirmedClosed: 1 })
     expect(failures(sinks)).toHaveLength(0)
   })
 })

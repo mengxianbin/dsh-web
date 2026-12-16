@@ -135,6 +135,36 @@ interface TurnBoundaryValue {
   readonly openTurnStartSeq?: number | null
 }
 
+/** Wire shape of the `openBgJobs` projection value the screen reads (the pending-receipt signal). */
+interface OpenBgJobsValue {
+  readonly open?: unknown
+}
+
+/**
+ * Read the unsettled-background-job signal off one list row
+ * (bgjob-receipt-wake-1216): `projections.values.openBgJobs.open` carries the
+ * ids of registered, undelivered background jobs — a host restart kills those
+ * jobs and the tool-jobs plugin re-delivers the broken-link receipt the next
+ * time the session resumes, so a row carrying one has a machine wake-up
+ * pending that no event path can deliver on its own (the 11-minute post-thaw
+ * gap this cause exists for).
+ *
+ * The key may be absent (no signal) and any unexpected shape reads as no
+ * signal: 无信号 = 不改变现状 — the helper never widens the screen by itself,
+ * it only reports ids when the pinned contract `{ open: string[] }` is exactly
+ * there (fail-closed, 不劣化).
+ * @param row - summary row from `sessionController.list`.
+ * @returns the open job ids, or `[]` when the signal is absent or malformed.
+ */
+export function openBgJobsOpen(row: SweepRow): readonly string[] {
+  const value = row.projections?.values.openBgJobs as OpenBgJobsValue | undefined
+  const open = value?.open
+  if (!Array.isArray(open)) return []
+  const ids: readonly unknown[] = open
+  if (ids.some((id) => typeof id !== 'string')) return []
+  return ids as readonly string[]
+}
+
 /**
  * Classify one list row for the sweep.
  * @param row - summary row from `sessionController.list`.
@@ -142,10 +172,11 @@ interface TurnBoundaryValue {
  *   an orphan), `candidate` when the checkpoint says a turn is open OR its
  *   `lastTurnOutcome` projection reads `error` (design §4.2 rule two) OR
  *   `interrupted` (restart-killed leg: the crash closer a graceful restart
- *   already committed — the raw confirm still owns the verdict), `closed`
- *   when the checkpoint proves another non-error turn ended or no outcome
- *   projection exists (宁漏: no signal, no sweep), `unknown` when no usable
- *   checkpoint exists (the raw read decides).
+ *   already committed — the raw confirm still owns the verdict) OR the row
+ *   carries unsettled background jobs (回执待投, bgjob-receipt-wake-1216),
+ *   `closed` when the checkpoint proves another non-error turn ended and no
+ *   pending-receipt signal exists (宁漏: no signal, no sweep), `unknown` when
+ *   no usable checkpoint exists (the raw read decides).
  */
 export function classifySweepRow(row: SweepRow): SweepClass {
   if (row.running || row.agentAvailable) return 'live'
@@ -157,9 +188,13 @@ export function classifySweepRow(row: SweepRow): SweepClass {
     // Screen: an `error` outcome (rule two) or the crash `interrupted`
     // closer (restart-killed leg) re-opens a closed row; every other closer
     // (completed/aborted/blocked/max-tokens/forked — a human stop lands as
-    // `aborted`) and a missing projection keep it closed.
+    // `aborted`) and a missing projection keep it closed. A row whose
+    // `openBgJobs.open` is non-empty (回执待投, bgjob-receipt-wake-1216) is
+    // a candidate too — the receipt can only ride the next resume, so
+    // 宁漏不误 must not park it: 任一命中即 candidate.
     const outcome = values?.lastTurnOutcome as { kind?: string } | null | undefined
     if (outcome?.kind === 'error' || outcome?.kind === 'interrupted') return 'candidate'
+    if (openBgJobsOpen(row).length > 0) return 'candidate'
     return 'closed'
   }
   return 'unknown'
@@ -428,14 +463,18 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
           // machine death closed on disk (the loop never emits it live, so a
           // human stop `aborted` never lands here). Any other closer — and
           // any wall/other-class or evicted code, or an unbound classifier —
-          // stays confirmed-closed (宁漏不误复活). The admitted tail rides
-          // the SAME zero-quota decide chain: breaker/wall/watermark/stagger
-          // in `onBootSweep`, then the frozen/ask-card/cooldown v2 gates —
-          // no gate is exempted.
+          // stays confirmed-closed (宁漏不误复活), UNLESS the row carries an
+          // unsettled background job (回执待投): the receipt only rides the
+          // next resume and no event path wakes the session for it, so that
+          // third admission rides the decide chain too —
+          // taskRef content/tech/ai/dsh/tasks.md#bgjob-receipt-wake-1216.
+          // The admitted tail rides the SAME zero-quota decide chain:
+          // breaker/wall/watermark/stagger in `onBootSweep`, then the
+          // frozen/ask-card/cooldown v2 gates — no gate is exempted.
           const tail = scan.lastError
           const errorRevivable =
             tail !== undefined && deps.reviveClass !== undefined && deps.reviveClass(tail.code, tail.message)
-          if (!errorRevivable && scan.interruptedTail !== true) {
+          if (!errorRevivable && scan.interruptedTail !== true && openBgJobsOpen(row).length === 0) {
             confirmedClosed += 1
             continue
           }
