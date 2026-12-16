@@ -210,6 +210,42 @@ describe('turnOpen probe (缺项② 回合开但静默 ≥30min, turnOpen 第二
     expect(again[0]?.detail.silentMs).toBeGreaterThanOrEqual(TURN)
   })
 
+  it('an ignorable side-band record clears nothing (unfreeze-stall-race-1216)', () => {
+    const h = makeHarness(undefined)
+    openTurn(h)
+    h.now = T0 + TURN + 500
+    expect(h.tracker.sweep(h.now)).toHaveLength(1)
+    // The unfreeze record lands while the episode is stalled — the shape of
+    // 2026-12-16 14:21:11 for session-96873025 (freeze-side appends
+    // `plugin:dsh-task-fsm/freeze` with `ignorable: true`).
+    const unfreezeAt = h.now + 1_000
+    expect(h.tracker.onEvent('s1', 'plugin:dsh-task-fsm/freeze', unfreezeAt, true)).toHaveLength(0)
+    // No stall-cleared flip: the episode stays armed and the 第 16 条 premise stays false.
+    expect(h.tracker.isStallCleared('s1')).toBe(false)
+    expect(h.tracker.snapshot().stalledTurns).toBe(1)
+    // The non-ignorable path is untouched: real activity still clears it.
+    const cleared = h.tracker.onEvent('s1', 'tool/call', unfreezeAt + 1_000)
+    expect(cleared).toHaveLength(1)
+    expect(cleared[0]?.event).toBe('stall-cleared')
+    expect(cleared[0]?.detail.reason).toBe('activity')
+    expect(h.tracker.isStallCleared('s1')).toBe(true)
+  })
+
+  it('an ignorable side-band record does not refresh the silence clock (unfreeze-stall-race-1216)', () => {
+    const h = makeHarness(undefined)
+    openTurn(h)
+    // The record lands just under the line…
+    const unfreezeAt = T0 + TURN + 400
+    expect(h.tracker.onEvent('s1', 'plugin:dsh-task-fsm/freeze', unfreezeAt, true)).toHaveLength(0)
+    // …and the sweep still reads measured from the last REAL activity. Had
+    // the record bumped `lastAt`, the silence would read 100ms and stay quiet.
+    h.now = T0 + TURN + 500
+    const records = h.tracker.sweep(h.now)
+    expect(records).toHaveLength(1)
+    expect(records[0]?.event).toBe('stall-detected')
+    expect(records[0]?.detail.silentMs).toBeGreaterThanOrEqual(TURN)
+  })
+
   it('turn/end closes the episode with an evidence line', () => {
     const h = makeHarness(undefined)
     openTurn(h)
