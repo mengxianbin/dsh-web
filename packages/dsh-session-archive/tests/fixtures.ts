@@ -433,6 +433,13 @@ export function fixtureSources(spec: {
    * declared their batch there, so they keep their axis).
    */
   commits?: readonly string[] | null
+  /**
+   * 本会话自己 save 的那一批 (seal-axis-marker-absorb-1216, 转录背书行 axis):
+   * the PRIMARY axis dims 3+4 read first. `null`/omitted = no declaration →
+   * the gate falls back to `commits` above (status quo), `[]` behaves the same
+   * (an empty batch is not an axis).
+   */
+  batch?: readonly string[] | null
   /** debt-scan reading; `null` = unreadable; omitted = zero markers. */
   debt?: { readonly count: number } | { readonly error: string } | null
   /**
@@ -495,6 +502,13 @@ export function fixtureSources(spec: {
     async taskCommits() {
       if (spec.commits === undefined) return saveHashesOf(save)
       return spec.commits
+    },
+    async sessionSaveHashes() {
+      // No declaration by default → the gate falls back to `taskCommits`
+      // above, so every pre-existing fixture keeps its axis byte-identically.
+      const batch = spec.batch
+      if (batch === undefined || batch === null || batch.length === 0) return null
+      return batch
     },
     async saveStatus() {
       return save

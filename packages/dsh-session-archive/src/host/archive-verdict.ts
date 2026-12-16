@@ -204,12 +204,36 @@ export interface VerdictSources {
   commitTaskRef(root: string): Promise<TaskRefEvidence | null>
   /**
    * 该单自己的 save 提交 — the shared debt/pushed commit axis (案 B,
-   * archive-lamp-head-drift-1212): read from the task's board row (落点头 /
-   * 行内背书行), filtered to commits that exist in `root` and ordered
-   * oldest→newest. `null` = 读不到（无板行 / 两源皆无 / 全不在本仓）→ the
-   * caller folds BOTH dims `task-commits-unreadable` → UNKNOWN 拦.
+   * archive-lamp-head-drift-1212): read from the task's board row, filtered
+   * to commits that exist in `root` and ordered oldest→newest. Since
+   * seal-axis-marker-absorb-1216 the row read is the **末段落点头** only
+   * ({@link extractRowLatestCommits}) — a multi-round row's whole list is the
+   * unbounded accumulation the structural red came from. `null` = 读不到（无
+   * 板行 / 两源皆无 / 全不在本仓）→ the caller folds BOTH dims
+   * `task-commits-unreadable` → UNKNOWN 拦.
    */
   taskCommits(root: string, taskRef: string): Promise<readonly string[] | null>
+  /**
+   * 本会话自己 save 的那一**批**提交 — the PRIMARY axis (seal-axis-marker-
+   * absorb-1216): the `hashes=` cell of the transcript's last `SAVE_STATUS=
+   * DONE` endorsement line ({@link declaredBatchOf}), resolved against `root`
+   * (exist-filter + oldest→newest, the same resolution {@link taskCommits}
+   * applies to the board row).
+   *
+   * Why this source exists: the board row accumulates a 落点头 per round, so
+   * its axis grows monotonically and the `first^..last` debt window walks
+   * through OTHER sessions' commits — their legitimate 登记词 (另立单/待施
+   * 工…) then read as this task's own debt (结构性常红; measured on the
+   * #auto-repair-duty-exec row: 189-commit window, count=6, all six hits in
+   * foreign档). The endorsement is written by the save chain for exactly the
+   * commits that save committed → 与 save 欠步同源 (same batch, same words).
+   *
+   * `null` = 无可用声明（转录读不到 / 末行背书格式不全 / 批内 hash 全不在本仓）
+   * → the caller falls back to the board row ({@link taskCommits}); when BOTH
+   * legs answer `null` the dims fold `task-commits-unreadable` → UNKNOWN 拦
+   * (读不到不放绿 — unchanged).
+   */
+  sessionSaveHashes(root: string, sessionId: string): Promise<readonly string[] | null>
   /**
    * `save-status.py` stdout for one (root, taskRef) on the task's own commit
    * axis (`--hashes <taskCommits…>` — ⛔ never the workspace HEAD,
@@ -286,6 +310,86 @@ export function saveHashesOf(line: string | null | undefined): readonly string[]
   const cell = /(?:^|\s)hashes=([^\s]*)/.exec(line)?.[1]
   if (cell === undefined) return []
   return cell.split(',').map((hash) => hash.trim()).filter((hash) => hash !== '')
+}
+
+/**
+ * The declared save batch of a decoded transcript — the PRIMARY axis reader
+ * (seal-axis-marker-absorb-1216, 方案 A 批次净 diff · A2 逐提交).
+ *
+ * The reader walks the transcript as JSONL records (the decode is the raw
+ * `session.vN.jsonl.zstd` text, so a message's newlines are still escaped
+ * inside the JSON — grepping the flat text would never see a line start),
+ * collects every string leaf of a record that mentions the sentinel, and
+ * applies one narrow rule to its real lines:
+ *
+ * - only a line that **starts with** `SAVE_STATUS=DONE` counts — the save
+ *   chain's own stdout line. A quoted endorsement mid-sentence (`… 背书
+ *   DONE…: \`SAVE_STATUS=DONE …\``) and the model's own prose variants
+ *   (`**SAVE_STATUS=DONE**（4/4 四格全过）`) never start a line, so neither
+ *   can move this axis;
+ * - the LAST such line in the whole transcript wins (the newest save = the
+ *   batch this session last committed), and a malformed newest line answers
+ *   `null` instead of reaching back to an older, cleaner batch (⛔ never
+ *   dodge a red by scanning backwards);
+ * - the line must carry `commits=n/n` with `n === hashes= 清单长度` and every
+ *   item a 7–40 hex after the same lexical stripping `seal.ts
+ *   checkEndorsement` applies (leading backticks/whitespace, then truncate at
+ *   the first non-hex — formatting tolerance only, never content): a
+ *   self-inconsistent declaration is not an axis.
+ *
+ * Absent/legacy line (no `hashes=` cell) → `null` = 无可用声明 → the caller
+ * falls back to the board row (status quo), never a guessed batch.
+ * @param text - the decoded transcript (`decodeBuffer` output).
+ * @returns the declared list, or `null` when no usable declaration exists.
+ */
+export function declaredBatchOf(text: string): readonly string[] | null {
+  let found: readonly string[] | null = null
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('{')) continue
+    if (!trimmed.includes('SAVE_STATUS=DONE')) continue
+    let event: { type?: unknown } | null = null
+    try {
+      event = JSON.parse(trimmed) as { type?: unknown }
+    } catch {
+      continue
+    }
+    // ONLY the tool output face declares a batch: `save-status.py` prints the
+    // sentinel as its own line. Assistant prose (`**SAVE_STATUS=DONE**（4/4
+    // 四格全过）`) and streaming fragments (`SAVE_STATUS=DONE for the new
+    // batch…`) are quotes of it — a well-formed quote must not move the axis,
+    // and a truncated stream fragment must not null out a real declaration.
+    if (event?.type !== 'tool/result') continue
+    for (const value of stringLeaves(event)) {
+      for (const candidate of value.split(/\r?\n/)) {
+        if (!candidate.startsWith('SAVE_STATUS=DONE')) continue
+        // Newest candidate wins, valid OR not: a malformed newest declaration
+        // answers `null` (fallback), it never falls through to an older one.
+        found = parseDeclaration(candidate)
+      }
+    }
+  }
+  return found
+}
+
+/** Every string leaf of a parsed JSONL record (records are prefiltered to the sentinel). */
+function stringLeaves(value: unknown): string[] {
+  if (typeof value === 'string') return [value]
+  if (Array.isArray(value)) return value.flatMap((item) => stringLeaves(item))
+  if (value !== null && typeof value === 'object') return Object.values(value).flatMap((item) => stringLeaves(item))
+  return []
+}
+
+/** One sentinel line's declared list; `null` = the declaration is not usable as an axis. */
+function parseDeclaration(line: string): readonly string[] | null {
+  const commits = /\bcommits=(\d+)\/(\d+)/.exec(line)
+  const cell = /\bhashes=([^\s]*)/.exec(line)?.[1]
+  if (commits === null || commits[1] !== commits[2] || cell === undefined) return null
+  const list = cell.split(',').filter((item) => item !== '')
+    .map((item) => (item.replace(/^[`\s]+/, '').match(/^[0-9a-f]*/) ?? [''])[0])
+  if (list.length === 0 || list.some((item) => !/^[0-9a-f]{7,40}$/.test(item))) return null
+  if (Number(commits[2]) !== list.length) return null
+  return [...new Set(list)]
 }
 
 /**
@@ -395,6 +499,31 @@ export function extractRowCommits(block: readonly string[]): readonly string[] {
     if (hashes.length > 0) return hashes
   }
   return []
+}
+
+/**
+ * The row's LAST 落点头 segment — 末段落点头, the board link of the approved
+ * 读源链 (seal-axis-marker-absorb-1216). A multi-round row (常设锚行) appends
+ * a 落点头 per round, so the WHOLE-row list is exactly the accumulation that
+ * made the debt window grow without bound (measured: `first^..last` = 189
+ * commits, count=6, all six hits in OTHER sessions' 档). The last occurrence
+ * is this task's latest recorded save — round-scoped, task-scoped, and still
+ * the row's own record (案 B 的读源没换，只换了段).
+ *
+ * Delegates to {@link extractRowCommits} on the tail slice: one parser, the
+ * python parity fixture keeps pinning it (⛔ never a second extraction
+ * dialect). No 落点头 anywhere = `[]` (→ the source's `null` fail-closed).
+ */
+export function extractRowLatestCommits(block: readonly string[]): readonly string[] {
+  let last = -1
+  for (let index = block.length - 1; index >= 0; index--) {
+    if ((block[index] ?? '').includes('落点头')) {
+      last = index
+      break
+    }
+  }
+  if (last < 0) return []
+  return extractRowCommits(block.slice(last))
 }
 
 /** Memoize one source load for the duration of one request; failures stay inside the promise. */
@@ -625,16 +754,44 @@ export async function computeFourTuple(
     }
   }
 
-  // -- the task's own save-commit axis (案 B, archive-lamp-head-drift-1212): --
-  // -- board row 落点头/背书行 → root-repo commits, oldest→newest; replaces --
-  // -- the workspace HEAD feed that red-flagged whoever committed last.
-  const axisRaw = taskRef !== undefined && root !== undefined
-    ? await guarded(() =>
-      // Keyed root|taskRef (NOT the session): one axis read per distinct task
-      // per request — several sessions bound to the same task share it.
-      memoized(memo, `axis:${root as string}|${taskRef as string}`, () => sources.taskCommits(root as string, taskRef as string)))
-    : undefined
-  const axis: readonly string[] | null = axisRaw ?? null
+  // -- the task's own save-commit axis -------------------------------------
+  // 案 B (archive-lamp-head-drift-1212) replaced the workspace HEAD feed that
+  // red-flagged whoever committed last; seal-axis-marker-absorb-1216 then
+  // stopped the BOARD ROW list from growing without bound — the row now
+  // answers its 末段落点头 only, and the transcript's save batch (与 save 欠步
+  // 同源) reads FIRST. A batch wins only when this task's row corroborates it:
+  // one session may save SEVERAL tasks' work (the duty-exec rows 立行 other
+  // tasks inside their own 收口 round), and an uncorroborated newest
+  // endorsement would key ANOTHER task's batch — and its prose — onto this
+  // task's axis. Both legs run together (the decode is off-loop), and 两源皆无
+  // → `null` → BOTH dims `task-commits-unreadable` → UNKNOWN 拦 (读不到不放绿).
+  let axis: readonly string[] | null = null
+  if (taskRef !== undefined && root !== undefined) {
+    const [batchRaw, rowRaw] = await Promise.all([
+      guarded(() =>
+        // Keyed by session: the endorsement is per save, one decode per session
+        // per request (the worker cell answers taskRef + batch in one spawn).
+        memoized(memo, `batch:${id}`, () => sources.sessionSaveHashes(root as string, id))),
+      guarded(() =>
+        // Keyed root|taskRef (NOT the session): one axis read per distinct task
+        // per request — several sessions bound to the same task share it.
+        memoized(memo, `axis:${root as string}|${taskRef as string}`, () => sources.taskCommits(root as string, taskRef as string))),
+    ])
+    const batch = batchRaw
+    const row = rowRaw
+    // Three-way fold, keeping the readable-empty axis distinct from unreadable:
+    // `[]` is a real answer (nothing declared → the staged leg / no-changed-
+    // repos readings), `null` from BOTH legs is 读不到 → UNKNOWN below.
+    axis = batch !== null && batch.length > 0 && row !== null && row.some((hash) => batch.includes(hash))
+      ? batch
+      : row !== null && row.length > 0
+        ? row
+        : batch !== null && batch.length > 0
+          ? batch
+          : batch !== null || row !== null
+            ? []
+            : null
+  }
 
   // Dim 3 and dim 4 legs fire TOGETHER, both keyed on the same axis (the
   // board read itself is in-process): the wall clock becomes
@@ -854,24 +1011,35 @@ const TASKREF_WORKER_CANDIDATES = [
 ] as const
 
 /**
- * Grep one transcript file's first taskRef on a worker thread
- * (archive-stall-fix-1209 ②): the multi-frame zstd decode plus the 7–24MB
- * string build ran inline here and measured 0.3–0.7s of event-loop stall
- * (dump frame `decodeBuffer → transcriptTaskRef`), so the CPU half moved into
- * the same isolation cell form as `computeSealInWorker` (seal-light-host-
+ * One transcript decode's two answers — the off-loop cell's single round trip
+ * answers BOTH the third-source taskRef leg and the axis primary source
+ * (seal-axis-marker-absorb-1216), so one 0.3–0.7s zstd build feeds both.
+ * `saveHashes: null` = no usable `SAVE_STATUS=DONE` declaration in the text.
+ */
+interface TranscriptLegs {
+  readonly taskRef: TaskRefEvidence
+  readonly saveHashes: readonly string[] | null
+}
+
+/**
+ * Grep one transcript file's first taskRef AND declared save batch on a worker
+ * thread (archive-stall-fix-1209 ②): the multi-frame zstd decode plus the
+ * 7–24MB string build ran inline here and measured 0.3–0.7s of event-loop
+ * stall (dump frame `decodeBuffer → transcriptTaskRef`), so the CPU half moved
+ * into the same isolation cell form as `computeSealInWorker` (seal-light-host-
  * state-1109 护栏 ②; why this is a sibling worker file rather than that cell
  * is documented in {@link transcript-taskref-worker}).
  *
- * The three answers stay byte-identical to the old sync path: a decoded text
- * without a hit → `{ kind: 'none' }`, a hit → `{ kind: 'found', taskRef }`,
- * an unreadable file → `null` (fail-closed). Every INFRA failure (worker
- * script missing, timeout, crash, malformed answer) folds to that same
+ * The three taskRef answers stay byte-identical to the old sync path: a
+ * decoded text without a hit → `{ kind: 'none' }`, a hit → `{ kind: 'found',
+ * taskRef }`, an unreadable file → `null` (fail-closed). Every INFRA failure
+ * (worker script missing, timeout, crash, malformed answer) folds to that same
  * `null` — the gate cannot tell it apart from an unreadable transcript, and
  * both read `third-source-unreadable` → UNKNOWN, never a pass.
  * @param file - absolute path of the transcript `latestTranscriptPath` resolved.
- * @returns the evidence, or `null` when the leg could not be read (fail-closed).
+ * @returns both legs, or `null` when the leg could not be read (fail-closed).
  */
-function transcriptTaskRefInWorker(file: string): Promise<TaskRefEvidence | null> {
+function transcriptLegsInWorker(file: string): Promise<TranscriptLegs | null> {
   const base = new URL('.', import.meta.url)
   const entry = TASKREF_WORKER_CANDIDATES.map((candidate) => new URL(candidate, base))
     .find((url) => existsSync(fileURLToPath(url)))
@@ -880,9 +1048,9 @@ function transcriptTaskRefInWorker(file: string): Promise<TaskRefEvidence | null
     return Promise.resolve(null)
   }
   const worker = new Worker(entry)
-  return new Promise<TaskRefEvidence | null>((resolve) => {
+  return new Promise<TranscriptLegs | null>((resolve) => {
     let settled = false
-    const settle = (answer: TaskRefEvidence | null): void => {
+    const settle = (answer: TranscriptLegs | null): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
@@ -891,16 +1059,21 @@ function transcriptTaskRefInWorker(file: string): Promise<TaskRefEvidence | null
     }
     const timer = setTimeout(() => settle(null), TRANSCRIPT_WORKER_TIMEOUT_MS)
     worker.once('message', (message: unknown) => {
-      const result = (message as { result?: unknown } | null)?.result
+      const frame = (message ?? {}) as { result?: unknown; saveHashes?: unknown }
+      const result = frame.result
       if (result !== null && typeof result === 'object') {
         const kind = (result as { kind?: unknown }).kind
-        if (kind === 'none') {
-          settle({ kind: 'none' })
-          return
-        }
         const taskRef = (result as { taskRef?: unknown }).taskRef
-        if (kind === 'found' && typeof taskRef === 'string') {
-          settle({ kind: 'found', taskRef })
+        const evidence: TaskRefEvidence | null = kind === 'none'
+          ? { kind: 'none' }
+          : kind === 'found' && typeof taskRef === 'string' ? { kind: 'found', taskRef } : null
+        if (evidence !== null) {
+          // A malformed batch answer degrades to `null` (无声明 → board-row
+          // fallback), never to a guessed axis.
+          const batch = Array.isArray(frame.saveHashes)
+            ? frame.saveHashes.filter((item): item is string => typeof item === 'string')
+            : null
+          settle({ taskRef: evidence, saveHashes: batch === null || batch.length === 0 ? null : batch })
           return
         }
       }
@@ -912,6 +1085,112 @@ function transcriptTaskRefInWorker(file: string): Promise<TaskRefEvidence | null
     // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Worker postMessage has no window targetOrigin.
     worker.postMessage({ file })
   })
+}
+
+/**
+ * Resolve a raw hash list against one repo — the shared axis reader behind
+ * BOTH axis sources ({@link VerdictSources.taskCommits} board row and
+ * {@link VerdictSources.sessionSaveHashes} endorsement batch): 落点头 实测
+ * 多仓混列（harness / dsh-web / m-note 同行多枚）and a `repo=A+B` save names
+ * both repos' commits, so keep only commits that EXIST in `root` (外仓 hash
+ * 进 debt-scan/save-status = git 错 → 误 UNKNOWN), then order oldest→newest
+ * (debt-scan 的 `commits[0]^..commits[-1]` 范围语义). Nothing survives the
+ * filter = `null` (all-foreign → fail-closed, ⛔ never a staged-leg pass).
+ */
+async function resolveAxisCommits(root: string, raw: readonly string[]): Promise<readonly string[] | null> {
+  if (raw.length === 0) return null
+  const check = await runLogged('git', ['-C', root, 'cat-file', '--batch-check'], root, `${raw.join('\n')}\n`)
+  if (check === null || check.code !== 0) return null
+  const checked = check.out.split(/\r?\n/)
+  const valid: string[] = []
+  raw.forEach((hash, i) => {
+    const fields = (checked[i] ?? '').split(' ')
+    if (fields[1] === 'commit' && fields[0] !== undefined && fields[0] !== '') valid.push(fields[0])
+  })
+  if (valid.length === 0) return null
+  if (valid.length === 1) return valid
+  const log = await run('git', ['-C', root, 'log', '--no-walk', '--format=%H %ct', ...valid], root)
+  if (log === null || log.trim() === '') return null
+  const dated: Array<{ readonly hash: string; readonly ct: number }> = []
+  for (const line of log.split(/\r?\n/)) {
+    const [hash, ct] = line.split(' ')
+    if (hash !== undefined && ct !== undefined && /^\d+$/.test(ct)) dated.push({ hash, ct: Number(ct) })
+  }
+  if (dated.length !== valid.length) return null
+  dated.sort((a, b) => a.ct - b.ct)
+  return dated.map((entry) => entry.hash)
+}
+
+/** Concurrent `debt-scan.py` spawns allowed for one axis (A2 逐提交): a batch
+ * archive checks many sessions in parallel, so each axis keeps its own spawns
+ * small — wall clock ≈ one python round trip, CPU面 stays bounded. */
+const DEBT_SCAN_CONCURRENCY = 4
+
+/** One `debt-scan.py` run's parsed reading: `{count}` / fail-open `{error}` / `null` unreadable. */
+async function runDebtScan(root: string, script: string, commits: readonly string[]): Promise<{ readonly count: number } | { readonly error: string } | null> {
+  const out = await run('python', debtScanArgs(script, root, commits), root)
+  if (out === null || out.trim() === '') return null
+  try {
+    const parsed = JSON.parse(out) as { count?: unknown; error?: unknown }
+    if (typeof parsed.error === 'string') return { error: parsed.error }
+    if (typeof parsed.count === 'number') return { count: parsed.count }
+    return null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The commits of one axis that are NOT merges — the debt face's own-content
+ * scope (A2 逐提交, seal-axis-marker-absorb-1216). `debt-scan --commits h`
+ * reads `h^..h`, and for a merge that is the FIRST-parent diff = everything
+ * the merge brought in from the other side — other sessions' commits whose
+ * legitimate 登记词 would read as this task's debt (the structural red). A
+ * merge adds no content of its own, so skipping it still scans every line the
+ * session actually added.
+ * @param root - the repo the axis commits must live in (same resolve as the axis).
+ * @param axis - the axis, abbreviated or full hashes.
+ * @returns the non-merge subset (full hashes, deduped), or `null` when git
+ *   could not answer for a requested hash → the whole dim fails closed.
+ */
+async function ownCommitsOf(root: string, axis: readonly string[]): Promise<readonly string[] | null> {
+  const out = await run('git', ['-C', root, 'rev-list', '--no-walk', '--parents', ...axis], root)
+  if (out === null) return null
+  const rows = out.split(/\r?\n/).filter((line) => line.trim() !== '')
+  if (rows.length === 0) return null
+  const seen: string[] = []
+  const own: string[] = []
+  for (const row of rows) {
+    const parts = row.split(' ')
+    const hash = parts[0]
+    if (hash === undefined || hash === '') continue
+    seen.push(hash)
+    // `rev-list --parents` prints every parent after the hash: ≤1 parent = not a merge.
+    if (parts.length <= 2) own.push(hash)
+  }
+  // rev-list echoes FULL hashes while an axis entry may be abbreviated, so
+  // match in either direction; an unanswered entry = git could not read it.
+  for (const wanted of new Set(axis)) {
+    if (!seen.some((hash) => hash === wanted || hash.startsWith(wanted) || wanted.startsWith(hash))) return null
+  }
+  return [...new Set(own)]
+}
+
+/** Bounded-parallel map preserving input order (the per-commit debt spawns). */
+async function mapLimit<T, R>(items: readonly T[], limit: number, task: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Map<number, R>()
+  let cursor = 0
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    for (;;) {
+      const index = cursor
+      cursor += 1
+      if (index >= items.length) return
+      // oxlint-disable-next-line eslint/no-await-in-loop -- the await-in-sequence IS the feature: a bounded pool keeps the per-axis python spawns ≤ limit (an unbounded Promise.all here is the load spike the gate exists to avoid).
+      results.set(index, await task(items[index] as T))
+    }
+  })
+  await Promise.all(workers)
+  return items.map((_, index) => results.get(index) as R)
 }
 
 /**
@@ -989,7 +1268,32 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       // never spawn anything); the CPU-heavy read + decode + grep runs on
       // the worker (archive-stall-fix-1209 ②) and answers the same three
       // values the inline `decodeBuffer(file, readFileSync(file))` did.
-      return transcriptTaskRefInWorker(file)
+      const legs = await transcriptLegsInWorker(file)
+      return legs === null ? null : legs.taskRef
+    },
+
+    // -- the axis primary source: this session's own save batch ------------
+    // (seal-axis-marker-absorb-1216, 方案 A 批次净 diff · A2 逐提交)
+    async sessionSaveHashes(root: string, sessionId: string): Promise<readonly string[] | null> {
+      let dir: string | undefined | null
+      try {
+        dir = await options.sessionDir(sessionId)
+      } catch {
+        return null
+      }
+      if (dir === null || dir === undefined) return null
+      const file = latestTranscriptPath(dir)
+      if (file === undefined) return null
+      // Same decode cell as the taskRef leg: one spawn answers both when both
+      // legs run for a session (the third-source path), and this leg's memo
+      // key in `computeFourTuple` keeps a bound session to exactly one.
+      const legs = await transcriptLegsInWorker(file)
+      const declared = legs === null ? null : legs.saveHashes
+      if (declared === null || declared.length === 0) return null
+      // The endorsement may name commits of ANOTHER repo of the same save
+      // (`repo=A+B`): resolve against THIS root, so a batch that has nothing
+      // here reads `null` → board-row fallback (never a foreign axis).
+      return resolveAxisCommits(root, declared)
     },
 
     // -- third source, leg 2: the workspace's git commit messages (裁定 C) --
@@ -1007,6 +1311,8 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
     },
 
     // -- the task's own save-commit axis (案 B, archive-lamp-head-drift-1212) --
+    // Board-row leg = the FALLBACK axis since seal-axis-marker-absorb-1216
+    // (the endorsement batch above is primary); its reader is unchanged.
     async taskCommits(root: string, taskRef: string): Promise<readonly string[] | null> {
       const at = taskRef.indexOf('#')
       if (at <= 0) return null
@@ -1019,33 +1325,7 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       }
       const row = locateBoardRow(text, taskRef)
       if (row === null) return null
-      const raw = extractRowCommits(row.block)
-      if (raw.length === 0) return null
-      // 落点头 实测多仓混列（harness / dsh-web / m-note 同行多枚）→ keep only
-      // commits that EXIST in this repo (外仓 hash 进 debt-scan/save-status =
-      // git 错 → 误 UNKNOWN), then order oldest→newest (debt-scan 的
-      // `commits[0]^..commits[-1]` 范围语义). Nothing survives the filter =
-      // 读不到 (all-foreign) → fail-closed null, ⛔ never a staged-leg pass.
-      const check = await runLogged('git', ['-C', root, 'cat-file', '--batch-check'], root, `${raw.join('\n')}\n`)
-      if (check === null || check.code !== 0) return null
-      const checked = check.out.split(/\r?\n/)
-      const valid: string[] = []
-      raw.forEach((hash, i) => {
-        const fields = (checked[i] ?? '').split(' ')
-        if (fields[1] === 'commit' && fields[0] !== undefined && fields[0] !== '') valid.push(fields[0])
-      })
-      if (valid.length === 0) return null
-      if (valid.length === 1) return valid
-      const log = await run('git', ['-C', root, 'log', '--no-walk', '--format=%H %ct', ...valid], root)
-      if (log === null || log.trim() === '') return null
-      const dated: Array<{ readonly hash: string; readonly ct: number }> = []
-      for (const line of log.split(/\r?\n/)) {
-        const [hash, ct] = line.split(' ')
-        if (hash !== undefined && ct !== undefined && /^\d+$/.test(ct)) dated.push({ hash, ct: Number(ct) })
-      }
-      if (dated.length !== valid.length) return null
-      dated.sort((a, b) => a.ct - b.ct)
-      return dated.map((entry) => entry.hash)
+      return resolveAxisCommits(root, extractRowLatestCommits(row.block))
     },
 
     async saveStatus(root: string, taskRef: string, hashes: readonly string[]): Promise<string | null> {
@@ -1067,16 +1347,42 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
     async debtScan(root: string, commits: readonly string[]): Promise<{ readonly count: number } | { readonly error: string } | null> {
       const script = join(root, 'scripts', 'dsh', 'debt-scan.py')
       if (!existsSync(script)) return null
-      const out = await run('python', debtScanArgs(script, root, commits), root)
-      if (out === null || out.trim() === '') return null
-      try {
-        const parsed = JSON.parse(out) as { count?: unknown; error?: unknown }
-        if (typeof parsed.error === 'string') return { error: parsed.error }
-        if (typeof parsed.count === 'number') return { count: parsed.count }
-        return null
-      } catch {
-        return null
+      // The staged leg (axis empty) is untouched: the script's own default
+      // reads the staging area and answers with its own wording.
+      if (commits.length === 0) return runDebtScan(root, script, [])
+      // A2 逐提交 (方案 A 批次净 diff, seal-axis-marker-absorb-1216): scan each
+      // OWN commit separately instead of one `first^..last` range. Two things
+      // that buys: a multi-commit axis no longer spans the window BETWEEN its
+      // ends (other sessions' commits in that span are out of scope), and a
+      // merge never scans `h^..h` — that diff is everything the merge brought
+      // in from the other side (他方内容), the exact absorption this task
+      // removes. `debt-scan.py` itself is untouched (词表/判定/save 链零影响).
+      const own = await ownCommitsOf(root, commits)
+      if (own === null) return null
+      if (own.length === 0) return { count: 0 }
+      const readings = await mapLimit(own, DEBT_SCAN_CONCURRENCY, (hash) => runDebtScan(root, script, [hash]))
+      let total = 0
+      let sawScan = false
+      let emptyOnly: string | undefined
+      for (const reading of readings) {
+        if (reading === null) return null
+        if ('error' in reading) {
+          // debt-scan is fail-open by contract; the gate reads its error shape
+          // narrowly — an empty diff is a legitimate "nothing to scan", any
+          // other error could not be read. Per commit: an empty diff just
+          // contributes 0, a real git error fails the whole dim closed.
+          if (!reading.error.includes('diff 为空')) return reading
+          emptyOnly ??= reading.error
+          continue
+        }
+        sawScan = true
+        total += reading.count
       }
+      // Every commit had no md diff at all → keep the script's own wording so
+      // the gate still folds it to `no-diff-to-scan` (note-identical to the
+      // old single-range read); otherwise the summed own-commit count.
+      if (!sawScan && emptyOnly !== undefined) return { error: emptyOnly }
+      return { count: total }
     },
   }
 }
