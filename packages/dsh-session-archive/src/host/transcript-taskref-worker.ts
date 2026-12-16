@@ -19,17 +19,21 @@
  * ALWAYS answers so the parent never waits on a silent worker.
  *
  * Protocol (structured clone both ways): parent posts `{ file: string }`,
- * this worker answers `{ result: TaskRefEvidence | null }` — `null` = the
- * file could not be read or decoded (fail-closed: the parent folds it to the
- * third source's `null` = unreadable → UNKNOWN). The `TASK_REF_RE` 口径 is
- * imported from archive-verdict so both third-source legs grep with one
- * byte-identical pattern (never a copy).
+ * this worker answers `{ result: TaskRefEvidence | null, saveHashes:
+ * readonly string[] | null }` — `result: null` = the file could not be read
+ * or decoded (fail-closed: the parent folds it to the third source's `null`
+ * = unreadable → UNKNOWN), `saveHashes: null` = the decoded text carries no
+ * usable `SAVE_STATUS=DONE` declaration ({@link declaredBatchOf}, the axis
+ * primary source of seal-axis-marker-absorb-1216) — one decode answers both
+ * legs so the four-tuple never pays the 0.3–0.7s zstd build twice. The
+ * `TASK_REF_RE` 口径 is imported from archive-verdict so both third-source
+ * legs grep with one byte-identical pattern (never a copy).
  * @module @linxin666/dsh-session-archive/host/transcript-taskref-worker
  */
 
 import { readFileSync } from 'node:fs'
 import { parentPort } from 'node:worker_threads'
-import { TASK_REF_RE, type TaskRefEvidence } from './archive-verdict.ts'
+import { declaredBatchOf, TASK_REF_RE, type TaskRefEvidence } from './archive-verdict.ts'
 import { decodeBuffer } from './seal.ts'
 
 /** One request frame from the spawning parent. */
@@ -46,15 +50,17 @@ if (port !== null) {
     // verbatim with the old sync `readFileSync` catch), a clean read without
     // a hit reads `{ kind: 'none' }`, a hit reads `{ kind: 'found', taskRef }`.
     let result: TaskRefEvidence | null = null
+    let saveHashes: readonly string[] | null = null
     if (typeof request.file === 'string') {
       try {
         const text = decodeBuffer(request.file, readFileSync(request.file))
         const hit = TASK_REF_RE.exec(text)
         result = hit === null ? { kind: 'none' } : { kind: 'found', taskRef: hit[0] }
+        saveHashes = declaredBatchOf(text)
       } catch {
         result = null
       }
     }
-    port.postMessage({ result })
+    port.postMessage({ result, saveHashes })
   })
 }

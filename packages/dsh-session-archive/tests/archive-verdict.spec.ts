@@ -26,7 +26,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { Session } from '@deepseek-ai/dsh-session'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
-import { computeFourTuple, createVerdictSources, debtScanArgs, extractRowCommits, foldFourTuple, fourTupleRefOf, locateBoardRow, saveHashesOf, type FourTuple, type VerdictSources } from '../src/host/archive-verdict.ts'
+import { computeFourTuple, createVerdictSources, declaredBatchOf, debtScanArgs, extractRowCommits, extractRowLatestCommits, foldFourTuple, fourTupleRefOf, locateBoardRow, saveHashesOf, type FourTuple, type VerdictSources } from '../src/host/archive-verdict.ts'
 import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService } from '../src/host/janitor.ts'
 import { analyzeSeal, clearSealMemo } from '../src/host/seal.ts'
@@ -650,8 +650,8 @@ const REAL_VERDICT_SOURCES = () => createVerdictSources({
   sessionDir: () => undefined,
 })
 
-function gitIn(args: readonly string[], cwd: string): string {
-  return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim()
+function gitIn(args: readonly string[], cwd: string, env: NodeJS.ProcessEnv = {}): string {
+  return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: { ...process.env, ...env } }).trim()
 }
 
 function tempRepo(): string {
@@ -968,4 +968,226 @@ describe.runIf(existsSync(REAL_PREDICATE_CHECK))('board-row extraction parity �
       expect(pyHashes).toEqual(c.expect)
     })
   })
+})
+
+// -- seal-axis-marker-absorb-1216: 轴读源换代 --------------------------------
+// -- 转录背书批（须与板行互证）→ 板行末段落点头 → UNKNOWN；A2 逐提交 ------------
+
+/** One transcript record carrying `text` as its message body (the JSONL shape the reader walks). */
+function jsonlEvent(type: string, text: string): string {
+  return JSON.stringify({ type, data: { message: { content: [{ type: 'text', text }] } } })
+}
+
+/** The tool-output-face record (the only face that may declare a batch), as a transcript event. */
+function toolResultMsg(text: string): Record<string, unknown> {
+  return { type: 'tool/result', seq: 1, time: 1, data: { message: { source: { kind: 'tool', callId: 'c1' }, content: [{ type: 'text', text }] } } }
+}
+
+/** A well-formed endorsement line (save-status.py's declared face). */
+function endorse(hashes: string): string {
+  const n = hashes.split(',').filter(Boolean).length
+  return `SAVE_STATUS=DONE repo=/x commits=${n}/${n} pushedBranch=${n}/${n} merged=${n}/${n} pushedMain=${n}/${n} auditCleaned=yes dirty=0 hashes=${hashes}`
+}
+
+describe('declaredBatchOf — 转录背书批读源（方案 A 主读源，纯函数）', () => {
+  it('取整份转录里最后一条行首背书的 hashes= 清单（JSONL 行还原后按行首判）', () => {
+    const text = [
+      jsonlEvent('tool/result', endorse('aaa1111')),
+      jsonlEvent('tool/result', `收口完成\n${endorse('bbb2222,ccc3333')}`),
+    ].join('\n')
+    expect(declaredBatchOf(text)).toEqual(['bbb2222', 'ccc3333'])
+  })
+
+  it('assistant 正文与流式残片只是引用，不构成轴（只有 tool/result 宣告批）', () => {
+    // 正文引用一条完好背书：搬不动轴，轴仍是早前那条 tool/result。
+    const quoted = jsonlEvent('assistant/message', `背书：\`${endorse('aaa1111')}\`\n**SAVE_STATUS=DONE**（4/4 四格全过）`)
+    const withTool = [jsonlEvent('tool/result', endorse('bbb2222')), quoted].join('\n')
+    expect(declaredBatchOf(withTool)).toEqual(['bbb2222'])
+    // 纯正文引用（无 tool/result）→ null，回落板行。
+    expect(declaredBatchOf(quoted)).toBeNull()
+    // 流式残片（缺 commits=）截断在半句：不得把整份转录判成 null。
+    const fragment = jsonlEvent('assistant/stream', 'SAVE_STATUS=DONE for the new batch')
+    expect(declaredBatchOf([jsonlEvent('tool/result', endorse('ccc3333')), fragment].join('\n'))).toEqual(['ccc3333'])
+    expect(declaredBatchOf(fragment)).toBeNull()
+  })
+
+  it('末条背书格式不全 → null（⛔ 不回退去挑更早的干净批）', () => {
+    const text = [
+      jsonlEvent('tool/result', endorse('aaa1111')),
+      jsonlEvent('tool/result', 'SAVE_STATUS=DONE 口头说绿了'),
+    ].join('\n')
+    expect(declaredBatchOf(text)).toBeNull()
+  })
+
+  it('commits=n/n 与清单长度不符 / 非 hex 项 → null（自洽才成轴）', () => {
+    expect(declaredBatchOf(jsonlEvent('tool/result', 'SAVE_STATUS=DONE repo=/x commits=3/3 hashes=aaa1111,bbb2222'))).toBeNull()
+    expect(declaredBatchOf(jsonlEvent('tool/result', 'SAVE_STATUS=DONE repo=/x commits=1/1 hashes=not-a-hex'))).toBeNull()
+  })
+
+  it('无背书行 → null（legacy 会话回落板行）；反引号清单项按 seal 同口径剥壳', () => {
+    expect(declaredBatchOf(jsonlEvent('user/message', '今天天气怎么样'))).toBeNull()
+    expect(declaredBatchOf(jsonlEvent('tool/result', 'SAVE_STATUS=DONE repo=/x commits=1/1 hashes=`aaa1111`'))).toEqual(['aaa1111'])
+  })
+})
+
+describe('extractRowLatestCommits — 板行末段落点头（多轮行不再整行入轴）', () => {
+  const block = [
+    '- [x] **任务（taskRef 锚 = `content/tech/ai/dsh/tasks.md#tail-task`）** — 定义行',
+    '  **【收口随注·第一轮】** 落点头 `aaa1111`',
+    '  **【收口随注·第二轮】** 落点头 `bbb2222`',
+  ]
+
+  it('整行读取（parity面，python 同源）仍取全部；末段读取只取最后一轮', () => {
+    expect(extractRowCommits(block)).toEqual(['aaa1111', 'bbb2222'])
+    expect(extractRowLatestCommits(block)).toEqual(['bbb2222'])
+  })
+
+  it('行内无任何落点头 → []（源侧折 null → 读不到拦，不猜）', () => {
+    expect(extractRowLatestCommits(['- [x] 定义行', '  本行无任何提交指针'])).toEqual([])
+  })
+})
+
+describe('axis chain — 转录背书批须与板行互证，末段落点头兜底（方案 A 接线）', () => {
+  const base = { bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } } }
+
+  function recordingGate(spec: { batch?: readonly string[] | null; commits?: readonly string[] | null }): { sources: VerdictSources; seen: Array<readonly string[]> } {
+    const seen: Array<readonly string[]> = []
+    const sources: VerdictSources = {
+      ...fixtureSources({ ...base, ...spec }),
+      debtScan: (_root, commits) => {
+        seen.push(commits)
+        return Promise.resolve({ count: 0 })
+      },
+    }
+    return { sources, seen }
+  }
+
+  it('与板行互证的背书批成轴（批内 hash 可多于板行末段）', async () => {
+    const { sources, seen } = recordingGate({ batch: ['aaa1111', 'ccc3333'], commits: ['aaa1111'] })
+    const result = await verdict(sources)
+    expect(seen).toEqual([['aaa1111', 'ccc3333']])
+    expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-pass' }))
+  })
+
+  it('未互证的背书批不入本单轴（多任务会话防串轴）→ 用板行末段', async () => {
+    const { sources, seen } = recordingGate({ batch: ['ddd4444'], commits: ['aaa1111'] })
+    await verdict(sources)
+    expect(seen).toEqual([['aaa1111']])
+  })
+
+  it('板行无指针时背书批单源成轴（行缺不等于读不到）', async () => {
+    const { sources, seen } = recordingGate({ batch: ['aaa1111'], commits: null })
+    await verdict(sources)
+    expect(seen).toEqual([['aaa1111']])
+  })
+
+  it('两源皆读不到 → task-commits-unreadable → UNKNOWN 拦（读不到不放绿）', async () => {
+    const { sources } = recordingGate({ batch: null, commits: null })
+    const result = await verdict(sources)
+    expect(result).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-pushed' }))
+    expect(result.readings.debt.note).toBe('task-commits-unreadable')
+  })
+})
+
+/** A real repo where main carries two clean own commits, `side` carries a debt marker, and the merge brings the marker into main. */
+function mergeRepo(): { dir: string; base: string; side: string; merge: string } {
+  const dir = tempRepo()
+  mkdirSync(join(dir, 'scripts', 'dsh'), { recursive: true })
+  writeFileSync(join(dir, 'scripts', 'dsh', 'debt-scan.py'), readFileSync(REAL_DEBT_SCAN, 'utf8'))
+  writeFileSync(join(dir, 'seed.md'), '种子提交（给后续提交一个 parent，debt-scan 的 h^..h 才成立）。\n')
+  gitIn(['add', '.'], dir)
+  gitIn(['commit', '-q', '-m', 'seed'], dir)
+  writeFileSync(join(dir, 'clean.md'), '本单改动已入仓。\n')
+  gitIn(['add', 'clean.md'], dir)
+  gitIn(['commit', '-q', '-m', 'base'], dir)
+  const base = gitIn(['rev-parse', 'HEAD'], dir)
+  const main = gitIn(['rev-parse', '--abbrev-ref', 'HEAD'], dir)
+  gitIn(['checkout', '-q', '-b', 'side'], dir)
+  writeFileSync(join(dir, 'intruder.md'), '排期里那条 待施工 还没立单。\n')
+  gitIn(['add', 'intruder.md'], dir)
+  gitIn(['commit', '-q', '-m', 'other: carries a debt marker'], dir)
+  const side = gitIn(['rev-parse', 'HEAD'], dir)
+  gitIn(['checkout', '-q', main], dir)
+  writeFileSync(join(dir, 'round2.md'), '第二轮改动已入仓。\n')
+  gitIn(['add', 'round2.md'], dir)
+  gitIn(['commit', '-q', '-m', 'task: round two'], dir)
+  gitIn(['merge', '-q', '--no-ff', '-m', 'merge side', 'side'], dir)
+  const merge = gitIn(['rev-parse', 'HEAD'], dir)
+  return { dir, base, side, merge }
+}
+
+/** The gate on that repo with a declared batch axis: fixture dims, production debtScan (A2 逐提交). */
+function batchGate(dir: string, batch: readonly string[]): VerdictSources {
+  const prod = createVerdictSources({
+    origin: () => undefined,
+    workspacePath: () => dir,
+    workspaceOwner: () => 'ws-axis',
+    sessionDir: () => undefined,
+  })
+  return {
+    ...fixtureSources({
+      bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-axis' } },
+      root: dir,
+      save: 'SAVE_STATUS=DONE repo=/x repos=1/1 hashes=fixture',
+      batch,
+      commits: null,
+    }),
+    debtScan: (root, commits) => prod.debtScan(root, commits),
+  }
+}
+
+describe.runIf(existsSync(REAL_DEBT_SCAN))('A2 逐提交 — 合并提交不扫他方带入内容（seal-axis-marker-absorb-1216，真 git + 真 debt-scan）', () => {
+  it('轴含合并提交 → 绿（合并带入的他方词不入本单）；轴含被并分支本体 → 红（扫描器没松）', async () => {
+    const { dir, side, merge } = mergeRepo()
+    const merged = await verdict(batchGate(dir, [merge]))
+    expect(merged.readings.debt).toEqual({ state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'no-debt-markers' })
+    const control = await verdict(batchGate(dir, [side]))
+    expect(control.readings.debt).toEqual({ state: 'fail', source: 'scripts/dsh/debt-scan.py --json', note: 'debt-markers-1' })
+    expect(control).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-debt' }))
+  }, 30_000)
+
+  it('夹在两枚轴提交之间的他方提交不被吸入（旧 first^..last 区间会读红）；放进轴即红', async () => {
+    const { dir, base, side, merge } = mergeRepo()
+    // `side` sits in the history BETWEEN base and the merge: the old range
+    // `base^..merge` walked through it, the per-commit axis never does.
+    const clean = await verdict(batchGate(dir, [base, merge]))
+    expect(clean.readings.debt.note).toBe('no-debt-markers')
+    const withIntruder = await verdict(batchGate(dir, [base, side, merge]))
+    expect(withIntruder.readings.debt.note).toBe('debt-markers-1')
+  }, 30_000)
+})
+
+describe('production sessionSaveHashes — 真转录背书批 → 过滤本仓外 hash 并旧→新排', () => {
+  it('背书批按本仓解析（他仓 hash 滤掉）、按提交时间排序；无转录 → null', async () => {
+    const dir = tempRepo()
+    writeFileSync(join(dir, 'a.md'), 'a\n')
+    gitIn(['add', '.'], dir)
+    // Pin distinct committer times: two saves in the same second tie on %ct
+    // (axis order then falls back to declaration order — the verdict is
+    // unaffected because A2 sums per commit), and this test asserts the
+    // oldest→newest reading, so its fixture must not be a coin flip.
+    gitIn(['commit', '-q', '-m', 'a'], dir, { GIT_COMMITTER_DATE: '2026-01-01T00:00:00 +0000', GIT_AUTHOR_DATE: '2026-01-01T00:00:00 +0000' })
+    const first = gitIn(['rev-parse', 'HEAD'], dir)
+    writeFileSync(join(dir, 'b.md'), 'b\n')
+    gitIn(['add', 'b.md'], dir)
+    gitIn(['commit', '-q', '-m', 'b'], dir, { GIT_COMMITTER_DATE: '2026-01-01T00:00:10 +0000', GIT_AUTHOR_DATE: '2026-01-01T00:00:10 +0000' })
+    const second = gitIn(['rev-parse', 'HEAD'], dir)
+    const host = createFakeHost({ feedItems: [{ sessionId: SID, updatedAt: 1 }], persistedIds: [SID] })
+    // Declared newest-first + one hash of ANOTHER repo: the reader must keep
+    // only what exists here and answer oldest→newest (debt-scan range order).
+    // The trailing assistant quote declares a DIFFERENT batch: prose quotes of
+    // the sentinel must not move the axis (only the tool face declares).
+    writeTranscript(host, SID, [
+      toolResultMsg(`收口 save\n${endorse(`${second},${first},ffffffffffffffff`)}`),
+      assistantMsg(`背书贴文\n${endorse('deadbeef')}`),
+    ])
+    const prod = createVerdictSources({
+      origin: () => undefined,
+      workspacePath: () => dir,
+      workspaceOwner: () => 'ws-axis',
+      sessionDir: (id) => (id === SID ? sessionDirOf(host, id) : undefined),
+    })
+    expect(await prod.sessionSaveHashes(dir, SID)).toEqual([first, second])
+    expect(await prod.sessionSaveHashes(dir, 'session-absent')).toBeNull()
+  }, 30_000)
 })
