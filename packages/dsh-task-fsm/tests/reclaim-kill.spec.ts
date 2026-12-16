@@ -76,6 +76,11 @@ const metric = (pid: number, cmd: string, peakWS_MB: number, heldMs: number): Re
 const acquire = (pid: number, cmd: string, agoMs: number): string =>
   `${new Date(NOW - agoMs).toISOString()} acquire pid=${pid} cmd=${cmd}`
 const release = (pid: number): string => `${new Date(NOW).toISOString()} release pid=${pid} heldMs=60000`
+/** 闸历史里的「正排队证据」行（waiting / tier1-hold），供排队中候选不入池用例拼 history。 */
+const queuedWait = (pid: number, cmd: string, agoMs: number): string =>
+  `${new Date(NOW - agoMs).toISOString()} waiting pid=${pid} waitedMs=60000 holderPid=none cmd=${cmd}`
+const queuedHold = (pid: number, cmd: string, agoMs: number): string =>
+  `${new Date(NOW - agoMs).toISOString()} tier1-hold pid=${pid} waitedMs=60000 cmd=${cmd}`
 
 /** 自账写入同时登记「该进程的身份」——正常情况两读必然一致。 */
 function rememberLive(f: Fixture, pid: number, cmd: string): void {
@@ -620,5 +625,79 @@ describe('B 类重定位 reclaim-skipmismatch-1208（重定位后再过同一身
 
     expect(relocateRecordedTarget(candidate, [{ pid: 101, ppid: 0, cmdline: INNOCENT }])).toBeNull() // A 类：真身已死
     expect(relocateRecordedTarget(candidate, [])).toBeNull() // 读不到表 = 不重定位
+  })
+})
+
+/* ——— 排队中候选不入池（auto-repair linked-build 4b6c0d881 · 2026-12-17）————
+ * 事故形 = stage1 放锁后 stage2 在闸里排队 26 分钟，metrics 里的 1857.8MB
+ * stage1 树峰被当现值排到杀序头部 → 整树被杀（回收近零、毁 33 分钟在建作业，
+ * 信号死亡 → exit=1 → failure-class=unknown 报警）。准入谓词只认「最近一次闸
+ * 事件 = waiting / tier1-hold」的正排队证据；live（正持有）与尾内查无照旧。
+ */
+describe('排队中候选不入池（auto-repair linked-build 4b6c0d881 · 2026-12-17）', () => {
+  it('metrics 行 pid 最近事件 = waiting → 不准入池（排队树已解体，陈旧峰值非现值）', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(5820, 'pnpm run build:stage-packages', 1857.8, 52_684)])
+    appendHistory(f, [
+      acquire(5820, 'pnpm run build:stage-packages', 1_800_000),
+      release(5820),
+      queuedWait(5820, 'pnpm run build:stage-aggregate', 60_000),
+    ])
+    const pool = collectKillPool({ dshHome: f.dshHome, env: f.env, now: NOW, isAlive: () => true })
+    expect(pool).toEqual([])
+  })
+
+  it('最近事件 = tier1-hold（软地板排队信号）→ 同样不准入', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(5820, 'pnpm run build:stage-packages', 1857.8, 52_684)])
+    appendHistory(f, [
+      acquire(5820, 'pnpm run build:stage-packages', 1_800_000),
+      release(5820),
+      queuedHold(5820, 'pnpm run build:stage-aggregate', 30_000),
+    ])
+    const pool = collectKillPool({ dshHome: f.dshHome, env: f.env, now: NOW, isAlive: () => true })
+    expect(pool).toEqual([])
+  })
+
+  it('最近事件 = release（无排队证据）→ 照旧准入（谓词只认正证据、不缩面）', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
+    appendHistory(f, [acquire(101, 'pnpm run build', 180_000), release(101)])
+    const pool = collectKillPool({ dshHome: f.dshHome, env: f.env, now: NOW, isAlive: () => true })
+    expect(pool.map((c) => c.pid)).toEqual([101])
+    expect(pool.find((c) => c.pid === 101)).toMatchObject({ releaseMB: 500, heldMs: 120_000 })
+  })
+
+  it('history 尾查无该 pid（滚出尾）→ 照旧准入（保守，不因缺证据缩面）', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
+    const pool = collectKillPool({ dshHome: f.dshHome, env: f.env, now: NOW, isAlive: () => true })
+    expect(pool.map((c) => c.pid)).toEqual([101])
+  })
+
+  it('live 持有者（acquire 未 release）→ 照旧准入（树已装配 = 真回收面）', () => {
+    const f = makeFixture()
+    appendHistory(f, [acquire(8816, 'scripts/build.ts --scope typecheck', 300_000)])
+    const pool = collectKillPool({ dshHome: f.dshHome, env: f.env, now: NOW, isAlive: () => true })
+    expect(pool.map((c) => c.pid)).toEqual([8816])
+    expect(pool.find((c) => c.pid === 8816)).toMatchObject({ releaseMB: 0, heldMs: 300_000 }) // 无 metrics 行 → 0 → 垫底（既有 safe direction）
+  })
+
+  it('事故形回归：queued 大峰(1857.8) + live 无峰(0) → 杀 live、queued 零接触', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(5820, 'pnpm run build:stage-packages', 1857.8, 52_684)])
+    appendHistory(f, [
+      acquire(5820, 'pnpm run build:stage-packages', 1_800_000),
+      release(5820),
+      queuedWait(5820, 'pnpm run build:stage-aggregate', 60_000),
+      acquire(8816, 'scripts/build.ts --scope typecheck', 300_000),
+    ])
+    armSignal(f)
+    const killPid = vi.fn(() => true)
+    const result = reclaimKillTick(makeTick(f, { killPid }))
+    expect(result.killed).toBe(8816)
+    expect(killPid).toHaveBeenCalledTimes(1)
+    expect(killPid).toHaveBeenCalledWith(8816)
+    expect(killPid).not.toHaveBeenCalledWith(5820)
   })
 })
