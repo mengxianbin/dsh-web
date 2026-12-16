@@ -48,7 +48,7 @@ export interface FreezeOrderContext {
   readonly holderSessionId: string | null
   /** session → 足迹 MB（序②③ 分子: metrics cmd 级 peakWS 归属求和）. */
   readonly footprint: ReadonlyMap<string, number>
-  /** 回合运行中 ∪ 近窗 spawn 活动的 session（序②; 其余 = 空闲, D11 合取派生）. */
+  /** 回合运行中 ∪ 近窗 spawn 活动的 session（2026-12-16 甲案起 = 准入门：非运行中即豁免，见 `isFreezeEligible`; 其余 = 停轮, D11 合取派生）. */
   readonly running: ReadonlySet<string>
   /** 写入·git grace 中的 session（豁免,恒前置于排序）. */
   readonly grace: ReadonlySet<string>
@@ -71,7 +71,11 @@ export interface FreezeOrderContext {
   readonly sessionFrozen?: (sessionId: string) => FrozenState | null
 }
 
-/** All-empty context — ordering degrades to taskRef order, never blocks. */
+/**
+ * All-empty context — with the running-only gate（2026-12-16 甲案）an empty
+ * `running` set yields zero candidates (the pass acts on nothing = fail-open
+ * 同向, watcher 读失败同款); the sort itself still never throws.
+ */
 export const EMPTY_ORDER_CONTEXT: FreezeOrderContext = Object.freeze({
   holderSessionId: null,
   footprint: new Map<string, number>(),
@@ -105,6 +109,14 @@ export function isFreezeEligible(
   // 任务记到哪一格与这个进程占不占内存无关。
   const sessionId = record.session?.id
   if (record.session === undefined || sessionId === undefined || sessionId === '') return false // session-less
+  // 只冻结运行中（2026-12-16 甲案改判，m-note #freeze-running-only-1216）：一切
+  // 停轮行（红/黄/绿灯待处理、灰空闲、💤 待唤醒）一律豁免——它们都带待处理语义，
+  // 冻上后 = 只读快照 + 输入预冻结、灯仍亮 = 吸引注意力却处理不了（无效注意力调度，
+  // 冻结不解则持续）；且 freeze 对停轮行零收益（mark-only：无可停之轮、无活闸命令
+  // 可由冻结回收，watcher 头注「no session body is killed」）。判据源 = ask 回执
+  // id=`freeze-exempt-scope` custom「甲。 灰与 zzz 也需要被处理，只是 优先级 相对低。」
+  // （date 实读 2026-12-16）。人冻 🔒 不经此口（豁免只约束机器自动冻）。
+  if (!ctx.running.has(sessionId)) return false
   // 已冻/已锁跳过读会话侧单源（记录镜像 session.mode 只是展示残留，⛔ 不作判据）。
   const frozen = ctx.sessionFrozen?.(sessionId)
   if (frozen !== undefined && frozen !== null) return false // already frozen/locked on the session side
@@ -142,8 +154,11 @@ function byOrder(ctx: FreezeOrderContext): (a: FreezeRow, b: FreezeRow) => numbe
 }
 
 /**
- * 冻结序 (§6.6.3): filter the exemptions first, then sort
- * 持闸者 → 运行中（足迹降序）→ 空闲（足迹降序）.
+ * 冻结序 (§6.6.3): filter the exemptions first — §6.2 权限表 + grace +
+ * 2026-12-16 甲案停轮豁免（只冻结运行中, `isFreezeEligible` 的 running 门,
+ * m-note #freeze-running-only-1216）— then sort 持闸者 → 运行中（足迹降序）。
+ * 原「空闲足迹降序」档已废止：停轮行在过滤段出局, 深线阀 D5 全冻同此漏斗
+ * （watcher `take = deepValve ? ordered : …`）。
  * @param rows - candidate rows (any state; the filter is the caller's gate too).
  * @param attention - §6.2 class ledger.
  * @param declaredScopes - human-declared scopes.

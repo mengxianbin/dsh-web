@@ -108,6 +108,17 @@ function makeWatcher(overrides: Partial<ConstructorParameters<typeof MemFloorWat
     now: () => now,
     // 档1 信号座钉进本测试 tmp（sustained 测试会写信号——绝不落真机 LOCALAPPDATA）
     tier1SignalPath: join(dir, TIER1_SIGNAL_NAME),
+    // 甲案默认（m-note #freeze-running-only-1216, 2026-12-16 只冻结运行中）：
+    // 种子行会话一律视为运行中——候选谓词（停轮豁免）本体的正/负例归
+    // freeze-order.spec 与本档「停轮豁免」专例；本档其余用例钉的是水位/时间轴/
+    // 镜像等机制面，不重述谓词。每 tick 现读 store = 对 re-seed 活。
+    readOrderContext: () => orderContext({
+      running: new Set(
+        Object.values(store.load().tasks)
+          .map((t) => t.session?.id)
+          .filter((id): id is string => typeof id === 'string' && id !== ''),
+      ),
+    }),
     ...overrides,
   })
 }
@@ -649,6 +660,24 @@ describe('400M 深线全冻阀（§6.6 验收②：D5 纯水位零状态）', ()
     expect(freezeSide.freezeCalls.map((call) => call.sessionId).sort()).toEqual(['s-1', 's-2']) // 深线阀 = 会话侧全冻
   })
 
+  it('深线阀候选 = 运行中（2026-12-16 甲案 m-note #freeze-running-only-1216）：停轮行足迹再大也不入全冻面', () => {
+    seed([
+      record('t-run', { session: { id: 's-run', mode: 'active', reason: '' } }),
+      record('t-stop-pending', { session: { id: 's-stop', mode: 'active', reason: '' } }),
+    ])
+    free = 300 * MB
+    const watcher = makeWatcher({
+      readOrderContext: () => orderContext({
+        footprint: new Map([['s-run', 100], ['s-stop', 9999]]),
+        running: new Set(['s-run']), // s-stop = 停轮待处理行
+      }),
+    })
+    const info = watcher.tick() // 深线阀第一拍即动作（时间轴旁路）
+    expect([...info.frozen]).toEqual(['t-run']) // 停轮豁免先于全冻面
+    expect(freezeSide.freezeCalls.map((call) => call.sessionId)).toEqual(['s-run'])
+    expect(store.load().tasks['t-stop-pending'].session?.mode).toBe('active') // 停轮行没被冻
+  })
+
   it('D5/D9 零状态源 grep：watcher 与排序源无持久写、无阀状态字段', () => {
     const orderSrc = readFileSync(fileURLToPath(new URL('../src/host/freeze-order.ts', import.meta.url)), 'utf8')
     for (const src of [WATCHER_SRC, orderSrc]) {
@@ -674,12 +703,13 @@ describe('§6.6.3 冻结序（§6.6 验收③：D14 认稿三断言 + D10 出生
       readOrderContext: () => orderContext({
         holderSessionId: 's-holder',
         footprint: new Map([['s-holder', 100], ['s-big', 2000]]),
+        running: new Set(['s-holder', 's-big']), // 甲案：两行都须运行中才入候选
       }),
     })
     expect(tickSustained(watcher).frozen).toEqual(['t-holder'])
   })
 
-  it('② 运行中组先于空闲组，组内足迹降序（三拍取头递进 = 完整序）', () => {
+  it('② 运行中组按足迹降序，停轮（空闲）行不入列（2026-12-16 甲案改判）；每拍取头递进 = 完整序', () => {
     seed([
       record('t-idle-hi', { session: { id: 's-idle-hi', mode: 'active', reason: '' } }),
       record('t-run-lo', { session: { id: 's-run-lo', mode: 'active', reason: '' } }),
@@ -698,7 +728,9 @@ describe('§6.6.3 冻结序（§6.6 验收③：D14 认稿三断言 + D10 出生
     order.push(...watcher.tick().frozen)
     now += TIME_AXIS_MS
     order.push(...watcher.tick().frozen)
-    expect(order).toEqual(['t-run-hi', 't-run-lo', 't-idle-hi']) // 运行中 1500 → 运行中 500 → 空闲 3000
+    // 运行中 1500 → 运行中 500；空闲 3000 永不入列（原第三拍 = t-idle-hi，甲案废止空闲档）
+    expect(order).toEqual(['t-run-hi', 't-run-lo'])
+    expect(store.load().tasks['t-idle-hi'].session?.mode).toBe('active') // 停轮行没被冻
   })
 
   it('③ 豁免恒前置于排序：human / human-thaw / grace 足迹再大也不入冻列', () => {
@@ -715,6 +747,7 @@ describe('§6.6.3 冻结序（§6.6 验收③：D14 认稿三断言 + D10 出生
       readOrderContext: () => orderContext({
         footprint: new Map([['s-human', 9999], ['s-thaw', 9999], ['s-grace', 9999], ['s-ok', 1]]),
         grace: new Set(['s-grace']),
+        running: new Set(['s-human', 's-thaw', 's-grace', 's-ok']), // 甲案：四行都运行中，出局原因才专属各自豁免
       }),
     })
     // 若豁免没前置于排序，9999 足迹的三行之一会排头 —— 断言只放行 t-ok

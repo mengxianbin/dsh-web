@@ -171,6 +171,18 @@ describe('fsm-save-eperm-1212 判据①: transient EPERM degrades loudly, never 
       readTotalMem: () => TOTAL,
       now: () => now,
       tier1SignalPath: join(dir, TIER1_SIGNAL_NAME),
+      // 甲案（m-note #freeze-running-only-1216）：种子行会话视为运行中——本档钉
+      // 的是 store EPERM 降级面，不重述候选谓词（谓词本体归 freeze-order.spec）。
+      readOrderContext: () => ({
+        holderSessionId: null,
+        footprint: new Map(),
+        running: new Set(
+          Object.values(store.load().tasks)
+            .map((t) => t.session?.id)
+            .filter((id): id is string => typeof id === 'string' && id !== ''),
+        ),
+        grace: new Set(),
+      }),
     })
 
     // 首拍时间轴未满 → 零动作；第二拍才真正走到 store.save。

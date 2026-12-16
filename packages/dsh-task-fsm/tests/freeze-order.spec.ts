@@ -57,7 +57,16 @@ const ATTENTION: AttentionTable = {
 const SCOPES = new Set(['content/tech/ai/dsh'])
 
 function ctx(over: Partial<FreezeOrderContext> = {}): FreezeOrderContext {
-  return { holderSessionId: null, footprint: new Map(), running: new Set(), grace: new Set(), ...over }
+  // 基底（2026-12-16 甲案 m-note #freeze-running-only-1216）：四个 bot 会话默认
+  // 运行中 = 各豁免专例的前置（出局原因才专属 human/thaw/grace/lifecycle）；
+  // 需要「停轮」语义的用例显式传 running 覆盖（负例见停轮豁免专例）。
+  return {
+    holderSessionId: null,
+    footprint: new Map(),
+    running: new Set(['session-a', 'session-b', 'session-c', 'session-d']),
+    grace: new Set(),
+    ...over,
+  }
 }
 
 beforeEach(() => {
@@ -87,19 +96,20 @@ describe('冻结序 freezeOrder（§6.6.3 D14：持闸者 → 运行中 → 空�
     expect(order).toEqual(['t-backlog', 't-ok'])
   })
 
-  it('持闸者排头 → 运行中按足迹降序 → 空闲按足迹降序；taskRef 定序兜底', () => {
+  it('持闸者排头 → 运行中按足迹降序；停轮（空闲）行不入列（2026-12-16 甲案改判）；taskRef 定序兜底', () => {
     const rows: FreezeRow[] = [
-      row('t-idle-1', 'session-c'), // 空闲 3000
+      row('t-idle-1', 'session-c'), // 停轮 3000 —— 甲案豁免，不再入候选
       row('t-run-1', 'session-b'), // 运行中 500
       row('t-run-2', 'session-a'), // 运行中 1500
-      row('t-holder', 'session-d'), // 持闸者 50（最小足迹仍最优先）
+      row('t-holder', 'session-d'), // 持闸者 50（最小足迹仍最优先；持闸者自身须运行中）
     ]
     const order = freezeOrder(rows, ATTENTION, SCOPES, ctx({
       holderSessionId: 'session-d',
       footprint: new Map([['session-c', 3000], ['session-b', 500], ['session-a', 1500], ['session-d', 50]]),
-      running: new Set(['session-a', 'session-b']),
+      running: new Set(['session-a', 'session-b', 'session-d']), // session-c 停轮
     }))
-    expect(order).toEqual(['t-holder', 't-run-2', 't-run-1', 't-idle-1'])
+    expect(order).toEqual(['t-holder', 't-run-2', 't-run-1'])
+    expect(order).not.toContain('t-idle-1') // 停轮行豁免（甲案）
   })
 
   it('同键行按 taskRef 字典序（D10：出生/资历不进排序键，序可复算）', () => {
@@ -127,6 +137,34 @@ describe('冻结序 freezeOrder（§6.6.3 D14：持闸者 → 运行中 → 空�
     expect(isFreezeEligible(record('t-x', 'session-a', { session: { id: 'session-a', mode: 'frozen', reason: 'stale' } }), ATTENTION, SCOPES, ctx({ sessionFrozen: () => null }))).toBe(true)
     // 注入缺席 = 不跳（fail-open 到可冻，与 sessionControl 缺席同款）
     expect(isFreezeEligible(record('t-x', 'session-a', { session: { id: 'session-a', mode: 'frozen', reason: 'stale' } }), ATTENTION, SCOPES, ctx())).toBe(true)
+  })
+
+  it('停轮行全豁免（红/黄/绿/灰/💤 各一）——候选谓词 = ∈ ctx.running（2026-12-16 甲案 m-note #freeze-running-only-1216）', () => {
+    const stopped = ['session-red', 'session-yellow', 'session-green', 'session-gray', 'session-zzz']
+    // 停轮五行 + 运行中 session-a 全部 bot-worker、scope 内、未冻、无 grace ——
+    // 出局原因只可能是「停轮」这一个门（漏分会把 session-a 误判 human 而假绿）。
+    const attention: AttentionTable = {
+      ...Object.fromEntries(stopped.map((id) => [id, 'bot-worker'])),
+      'session-a': 'bot-worker',
+    }
+    const rows: FreezeRow[] = [
+      row('t-red', 'session-red'), // 🔴 上轮失败待处理
+      row('t-yellow', 'session-yellow'), // 🟡 ask 待答
+      row('t-green', 'session-green'), // 🟢 完成待收讫
+      row('t-gray', 'session-gray'), // 灰 空闲
+      row('t-zzz', 'session-zzz'), // 💤 待唤醒
+      row('t-run', 'session-a'), // 运行中
+    ]
+    const order = freezeOrder(rows, attention, SCOPES, ctx({
+      footprint: new Map([...stopped.map((id): [string, number] => [id, 9999]), ['session-a', 100]]),
+      running: new Set(['session-a']),
+    }))
+    expect(order).toEqual(['t-run']) // 足迹最大的五行全是停轮行——照样一个不入
+    for (const id of stopped) {
+      expect(isFreezeEligible(record('t-x', id), attention, SCOPES, ctx({ running: new Set(['session-a']) }))).toBe(false)
+    }
+    // 豁免随状态动态：同一行一旦运行中即可入列（待处理被消费后回到可冻池）
+    expect(isFreezeEligible(record('t-x', 'session-red'), attention, SCOPES, ctx({ running: new Set(['session-red']) }))).toBe(true)
   })
 })
 
