@@ -173,18 +173,19 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
     expect(info.frozen).toEqual(['t-freeze'])
 
     const after = store.load().tasks['t-freeze']
-    expect(after.state).toBe('active') // E7 keeps the state; the D axis carries the freeze
-    expect(after.session).toMatchObject({ id: 'session-a', mode: 'frozen' })
-    expect(after.session?.reason).toContain('内存让路')
-    expect(after.cause).toBe('quota-wait')
+    expect(after.state).toBe('active') // 冻结不动任务生命周期（格判退役）
+    // Phase A（摘镜像写, freeze-out-fsm-1216）: 记录面零碰 —— mode/cause/queue
+    // 保持种子原值（active / 无 cause / none），冻结只落会话侧单源。
+    expect(after.session).toMatchObject({ id: 'session-a', mode: 'active', reason: '' })
+    expect(after.cause).toBeUndefined()
+    expect(after.queue).toBe('none')
     expect(after.history).toHaveLength(0) // 分期 3: 冻结腿⛔ 零 E 发射 = 零 history 行
-    expect(after.queue).toBe('none') // 配额排队不占红黄位（§4.1 不入）
     // 写面单源 = 会话侧 freezeSide（机冻不带档位参数 ⇒ 三态不动）。
     expect(freezeSide.freezeCalls).toHaveLength(1)
     expect(freezeSide.freezeCalls[0]).toMatchObject({ sessionId: 'session-a', control: undefined, actor: 'mem-reclaim' })
     expect(freezeSide.freezeCalls[0].reason).toContain('内存让路')
-    expect(freezeSide.frozenOf('session-a')).toMatchObject({ mode: 'frozen' })
-    expect(freezeSide.freezeCalls[0].reason).toBe(after.session?.reason) // 镜像 reason 与会话侧同值
+    expect(freezeSide.frozenOf('session-a')).toMatchObject({ mode: 'frozen', by: 'mem-reclaim' })
+    expect(freezeSide.frozenOf('session-a')?.reason).toContain('内存让路') // reason 只活在会话侧
   })
 
   it('中带 keeps the freeze; 唤醒线 held ≥30s fires the quota-free wake (E4)', () => {
@@ -203,14 +204,14 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
     expect(midHeld.verdict).toBe('mid-band')
     expect(midHeld.frozen).toEqual([])
     expect(midHeld.woken).toEqual([])
-    expect(store.load().tasks['t-freeze'].session?.mode).toBe('frozen')
+    expect(freezeSide.frozenOf('session-a')).toMatchObject({ mode: 'frozen' }) // 冻结保持在会话侧（Phase A 判据单源）
 
     // 唤醒线：时间轴起数 → 满轴才放行
     free = HEALTHY
     const wakePending = watcher.tick()
     expect(wakePending.verdict).toBe('above-wake')
     expect(wakePending.woken).toEqual([])
-    expect(store.load().tasks['t-freeze'].session?.mode).toBe('frozen')
+    expect(freezeSide.frozenOf('session-a')).toMatchObject({ mode: 'frozen' })
 
     now += TIME_AXIS_MS - 1
     expect(watcher.tick().woken).toEqual([])
@@ -220,8 +221,9 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
     expect(info.woken).toEqual(['t-freeze'])
 
     const after = store.load().tasks['t-freeze']
-    expect(after.session?.mode).toBe('active')
-    expect(after.session?.reason).toBe('') // 镜像清两处: mode → active + reason 空
+    // Phase A: 记录面两腿零碰 —— 种子即 active/''，冻·醒全程不改写。
+    expect(after.session).toMatchObject({ id: 'session-a', mode: 'active', reason: '' })
+    expect(after.cause).toBeUndefined()
     expect(after.history).toHaveLength(0) // 分期 3: 唤醒腿⛔ 零 E 发射 = 零 history 行
     // 写面单源 = 会话侧清冻（一记整值）。
     expect(freezeSide.setFrozenCalls).toEqual([{ sessionId: 'session-a', frozen: null }])
@@ -240,6 +242,29 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
     expect(freezeSide.freezeCalls).toHaveLength(1) // 幂等：会话侧不重冻、记录侧不重镜像
     expect(freezeSide.state.get('session-a')?.frozen).toMatchObject({ mode: 'frozen' })
     expect(store.load().tasks['t-freeze'].history).toHaveLength(0)
+  })
+
+  it('Phase A 摘镜像写：冻·醒两腿零记录写（store.save 零调用、记录面逐键原样）', () => {
+    seed([record('t-mirrorless', { session: { id: 's-ml', mode: 'active', reason: '' } })])
+    const saveSpy = vi.spyOn(store, 'save') // seed() 自身写过一次 —— 只数 watcher 拍
+    const watcher = makeWatcher()
+
+    free = BELOW
+    expect(tickSustained(watcher).frozen).toEqual(['t-mirrorless'])
+    expect(saveSpy).not.toHaveBeenCalled() // 冻腿零 store.save（session.mode/cause/queue 镜像已摘）
+
+    free = HEALTHY
+    watcher.tick() // 越区即重数时间轴（本拍不动作）
+    now += TIME_AXIS_MS
+    expect(watcher.tick().woken).toEqual(['t-mirrorless'])
+    expect(saveSpy).not.toHaveBeenCalled() // 醒腿同样零 store.save
+
+    const after = store.load().tasks['t-mirrorless']
+    expect(after.session).toMatchObject({ id: 's-ml', mode: 'active', reason: '' }) // 逐键原样（种子值）
+    expect(after.cause).toBeUndefined()
+    expect(after.queue).toBe('none')
+    expect(after.history).toHaveLength(0)
+    expect(freezeSide.frozenOf('s-ml')).toBeNull() // 冻·醒权威全程只在会话侧
   })
 
   it('生命周期状态不再挡自动冻；已冻/无会话行仍出局 (freeze-gate-retire-1209)', () => {
@@ -286,31 +311,34 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
 
     expect(tickSustained(makeWatcher()).frozen).toEqual(['t-reverse'])
     expect(freezeSide.freezeCalls).toHaveLength(1)
-    expect(store.load().tasks['t-reverse'].session?.mode).toBe('frozen') // 镜像随重冻治愈
+    // Phase A: 记录面零碰 —— 镜像残值既不再被治愈、也不再被读（判据只信会话侧）。
+    expect(store.load().tasks['t-reverse'].session?.mode).toBe('frozen')
   })
 })
 
 describe('唤醒边界（⛔ 不动唤醒两触发语义）', () => {
-  it('quota recovery never wakes a prereq-frozen deferred row (cause 不是 quota-wait — 醒只看会话侧三问, 格判已退役)', () => {
+  it('by 来源问（Phase A 取代 cause quota-wait）：机冻 by=mem-reclaim 才醒，非机冻来源不醒', () => {
     seed([
-      record('t-prereq', { state: 'deferred', cause: 'prereq-unruled', session: { id: 's2', mode: 'frozen', reason: '等前置' } }),
-      record('t-quota', { session: { id: 's1', mode: 'frozen', reason: '内存地板' }, cause: 'quota-wait' }),
+      record('t-mem', { session: { id: 's-mem', mode: 'frozen', reason: '内存让路' } }),
+      record('t-ui', { session: { id: 's-ui', mode: 'frozen', reason: '人冻' } }),
     ])
+    // 单侧构造来源标记（生产 = freezeSide.freeze 盖 by: 机冻 mem-reclaim / 人冻 actor）。
+    freezeSide.state.set('s-mem', { control: null, frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' } })
+    freezeSide.state.set('s-ui', { control: 'human-freeze', frozen: { mode: 'frozen', reason: '人冻', by: 'web-ui' } })
     free = HEALTHY
     const watcher = makeWatcher()
 
-    const pending = watcher.tick()
-    expect(pending.verdict).toBe('above-wake') // 唤醒线越线, 时间轴起数
-    expect(pending.woken).toEqual([])
+    expect(watcher.tick().verdict).toBe('above-wake')
     now += TIME_AXIS_MS
     const info = watcher.tick()
     expect(info.verdict).toBe('above-wake')
-    expect(info.woken).toEqual(['t-quota'])
+    expect(info.woken).toEqual(['t-mem'])
 
     const file = store.load()
-    expect(file.tasks['t-prereq'].session?.mode).toBe('frozen') // 前置等待只走 E6 唤醒
-    expect(file.tasks['t-prereq'].history).toHaveLength(0)
-    expect(cellFor('deferred', 'E4')?.kind).toBe('na')
+    expect(file.tasks['t-ui'].session?.mode).toBe('frozen') // 记录面零碰（Phase A）
+    expect(freezeSide.frozenOf('s-ui')).toMatchObject({ mode: 'frozen', by: 'web-ui' }) // 人冻仍冻着
+    expect(file.tasks['t-ui'].history).toHaveLength(0)
+    expect(cellFor('deferred', 'E4')?.kind).toBe('na') // 格判退役：E4 对 deferred恒 na
   })
 
   it('读源改道回归：会话侧冻着、镜像停 active 的行照常醒（12-15「冻得进醒不出」病灶）', () => {
@@ -325,7 +353,8 @@ describe('唤醒边界（⛔ 不动唤醒两触发语义）', () => {
     const info = watcher.tick()
     expect(info.woken).toEqual(['t-diverge'])
     expect(freezeSide.setFrozenCalls).toEqual([{ sessionId: 's-div', frozen: null }])
-    expect(store.load().tasks['t-diverge'].session?.mode).toBe('active') // 镜像随醒清
+    // Phase A: 记录面零碰（种子即 active，两腿都不改写）。
+    expect(store.load().tasks['t-diverge'].session?.mode).toBe('active')
   })
 
   it('读源改道：镜像喊冻、会话侧已解的行不醒（权威单源，镜像复活不了唤醒）', () => {
@@ -341,18 +370,26 @@ describe('唤醒边界（⛔ 不动唤醒两触发语义）', () => {
     expect(store.load().tasks['t-mirror'].session?.mode).toBe('frozen') // 镜像原样（本拍没碰它）
   })
 
-  it('quota recovery never releases an E1 queue-position freeze (cause ≠ quota-wait)', () => {
-    seed([record('t-queue', { session: { id: 's3', mode: 'frozen', reason: '排队位：等待开工核验' } })])
+  it('遗留无 by 行按 control 兜底：人冻（human-freeze）不被内存线放行、存量机冻（auto 档）照醒（Phase A 兼容承诺）', () => {
+    seed([
+      record('t-legacy-ui', { session: { id: 's-lui', mode: 'frozen', reason: '人冻' } }),
+      record('t-legacy-mem', { session: { id: 's-lmem', mode: 'frozen', reason: '内存让路' } }),
+    ])
+    // 遗留形态 = `by` 字段上线前冻结（无 by）：来源问退化为 control 兜底 ——
+    // human-freeze 挡人冻、其余（存量机冻）放行 = 存量自动解冻承诺。
+    freezeSide.state.set('s-lui', { control: 'human-freeze', frozen: { mode: 'frozen', reason: '人冻' } })
+    freezeSide.state.set('s-lmem', { control: null, frozen: { mode: 'frozen', reason: '内存让路' } })
     free = HEALTHY
     const watcher = makeWatcher()
 
     watcher.tick()
     now += TIME_AXIS_MS * 2
     const info = watcher.tick()
-    expect(info.woken).toEqual([])
-    const after = store.load().tasks['t-queue']
-    expect(after.session?.mode).toBe('frozen') // 排队位的放行归开工核验面（E3；核验过事件已退役），不归内存
-    expect(after.history).toHaveLength(0)
+    expect(info.woken).toEqual(['t-legacy-mem'])
+    expect(freezeSide.frozenOf('s-lui')).toMatchObject({ mode: 'frozen' }) // 遗留人冻仍冻着
+    const after = store.load()
+    expect(after.tasks['t-legacy-ui'].session?.mode).toBe('frozen') // 记录面零碰（Phase A）
+    expect(after.tasks['t-legacy-ui'].history).toHaveLength(0)
   })
 })
 
@@ -545,7 +582,9 @@ describe('权限表 §6.2（分期4 选行夹具，回执 q-perm）', () => {
     const info = watcher.tick()
     expect(info.verdict).toBe('above-wake')
     expect(info.woken).toEqual(['t-human-wake'])
-    expect(store.load().tasks['t-human-wake'].session?.mode).toBe('active')
+    expect(freezeSide.frozenOf('sess-h')).toBeNull() // 会话侧清冻（权威单源）
+    // Phase A: 记录面零碰（种子 frozen 原样，两腿不改写）。
+    expect(store.load().tasks['t-human-wake'].session?.mode).toBe('frozen')
   })
 })
 
@@ -611,9 +650,11 @@ describe('Phase-3 每拍 1（§6.6 验收①：D3 解冻 / D4 冻结各每拍 1�
 
     now += TIME_AXIS_MS
     expect(watcher.tick().frozen).toEqual([]) // 全部已冻 → 无行可冻
-    expect(store.load().tasks['t-a'].session?.mode).toBe('frozen')
-    expect(store.load().tasks['t-b'].session?.mode).toBe('frozen')
-    expect(store.load().tasks['t-c'].session?.mode).toBe('frozen')
+    // Phase A: 记录面零碰（种子 active 原样）；冻结判据读会话侧单源。
+    expect(store.load().tasks['t-a'].session?.mode).toBe('active')
+    expect(freezeSide.frozenOf('s-a')).toMatchObject({ mode: 'frozen' })
+    expect(freezeSide.frozenOf('s-b')).toMatchObject({ mode: 'frozen' })
+    expect(freezeSide.frozenOf('s-c')).toMatchObject({ mode: 'frozen' })
   })
 
   it('解冻每拍 1：三个 quota-wait 冻结行逐拍各放一个（全醒 = 反例）', () => {
@@ -635,9 +676,11 @@ describe('Phase-3 每拍 1（§6.6 验收①：D3 解冻 / D4 冻结各每拍 1�
     expect(watcher.tick().woken).toHaveLength(1)
     now += TIME_AXIS_MS
     expect(watcher.tick().woken).toEqual([]) // 全部已醒 → 无行可放
-    expect(store.load().tasks['t-q1'].session?.mode).toBe('active')
-    expect(store.load().tasks['t-q2'].session?.mode).toBe('active')
-    expect(store.load().tasks['t-q3'].session?.mode).toBe('active')
+    // Phase A: 记录面零碰（种子 frozen 原样）；置醒判据读会话侧单源。
+    expect(store.load().tasks['t-q1'].session?.mode).toBe('frozen')
+    expect(freezeSide.frozenOf('q1')).toBeNull()
+    expect(freezeSide.frozenOf('q2')).toBeNull()
+    expect(freezeSide.frozenOf('q3')).toBeNull()
   })
 })
 
@@ -653,10 +696,13 @@ describe('400M 深线全冻阀（§6.6 验收②：D5 纯水位零状态）', ()
     expect(info.zoneHeldMs).toBe(0)
     expect([...info.frozen].sort()).toEqual(['t-1', 't-2']) // 当拍全冻 = D5 唯一 documented 全冻形态
     const after = store.load()
-    expect(after.tasks['t-1'].session?.mode).toBe('frozen')
-    expect(after.tasks['t-2'].session?.mode).toBe('frozen')
-    expect(after.tasks['t-1'].cause).toBe('quota-wait')
-    expect(after.tasks['t-1'].history).toHaveLength(0) // 仍只镜像冻结标，零 E 发射（事件集 diff = 0）
+    // Phase A（摘镜像写）: 记录面零碰（种子 active 原样），深线阀全冻只落会话侧。
+    expect(after.tasks['t-1'].session?.mode).toBe('active')
+    expect(after.tasks['t-2'].session?.mode).toBe('active')
+    expect(after.tasks['t-1'].cause).toBeUndefined()
+    expect(after.tasks['t-1'].history).toHaveLength(0) // 零 E 发射（事件集 diff = 0）
+    expect(freezeSide.frozenOf('s-1')).toMatchObject({ mode: 'frozen' })
+    expect(freezeSide.frozenOf('s-2')).toMatchObject({ mode: 'frozen' })
     expect(freezeSide.freezeCalls.map((call) => call.sessionId).sort()).toEqual(['s-1', 's-2']) // 深线阀 = 会话侧全冻
   })
 

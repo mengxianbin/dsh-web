@@ -218,7 +218,8 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
     expect(froze).toEqual({ ok: true, changed: true })
     expect(session.appended).toHaveLength(2)
     const both = session.appended[1]?.data as FreezeRecordPayload
-    expect(both.frozen).toEqual({ mode: 'frozen', reason: '人工冻结' })
+    // Phase A (freeze-out-fsm-1216): 冻结态盖来源 actor（by; 本调用缺省 = web-ui）。
+    expect(both.frozen).toEqual({ mode: 'frozen', reason: '人工冻结', by: 'web-ui' })
     expect(both.freezeControl).toBe('human-freeze')
     expect(both.controlAudit).toHaveLength(2)
 
@@ -290,9 +291,9 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
     const side = createFreezeSide(host.ctx)
     await side.mount()
 
-    // 先冻上：index 留下 frozen 行
+    // 先冻上：index 留下 frozen 行（Phase A: 冻结态盖来源 actor = mem-reclaim）
     expect(await side.freeze(SID, '内存让路', undefined, 'mem-reclaim')).toEqual({ ok: true, changed: true })
-    expect(side.frozenOf(SID)).toEqual({ mode: 'frozen', reason: '内存让路' })
+    expect(side.frozenOf(SID)).toEqual({ mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' })
 
     // 会话随后被 janitor 消掉（stat → undefined）：写面拒 session-not-found
     host.stored.delete(SID)

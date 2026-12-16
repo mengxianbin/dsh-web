@@ -9,8 +9,9 @@
  * 类分档 — `defaultFreezeControl` 单源: bot 类 → auto, human 类 → human-thaw)
  * are asserted on the real sustained pass. Wave 2 (freeze-exit-fsm-1203
  * 分期 3): the gates read `freezeSide.controlOf` and both legs WRITE the
- * session side — zero E emission, zero history rows (the record keeps only
- * the structural mirror).
+ * session side — zero E emission, zero history rows. Phase A
+ * (freeze-out-fsm-1216, 摘镜像写): the record face keeps ONLY the binding —
+ * zero mirror writes, frozen-state assertions read `frozenOf`单源.
  *
  * test-standards-allow: dsh-task-fsm machine-behavior fixture — no user role
  * exists for a memory-threshold reading (bdd-title would be fiction, the
@@ -170,8 +171,10 @@ describe('三线各构读数（验收②：进场 / 中带 / 唤醒 → §6.4 �
     const fired = watcher.tick()
     expect(fired.zoneHeldMs).toBe(TIME_AXIS)
     expect(fired.frozen).toEqual(['t-run'])
-    expect(store.load().tasks['t-run'].session?.mode).toBe('frozen')
-    expect(store.load().tasks['t-run'].cause).toBe('quota-wait')
+    // Phase A（摘镜像写）: 冻结只落会话侧（by=mem-reclaim），记录面零碰。
+    expect(freezeSide.frozenOf('s-run')).toMatchObject({ mode: 'frozen', by: 'mem-reclaim' })
+    expect(store.load().tasks['t-run'].session?.mode).toBe('active')
+    expect(store.load().tasks['t-run'].cause).toBeUndefined()
   })
 
   it('中带 800–1600M: 新照常旧排队 — active runs, frozen queues, no action ever', () => {
@@ -204,8 +207,8 @@ describe('三线各构读数（验收②：进场 / 中带 / 唤醒 → §6.4 �
 
     const first = watcher.tick()
     expect(first.verdict).toBe('above-wake')
-    expect(first.woken).toEqual([]) // 时间轴未满 → 冻结保持
-    expect(store.load().tasks['t-old'].session?.mode).toBe('frozen')
+    expect(first.woken).toEqual([]) // 时间轴未满 → 冻结保持（判据读会话侧）
+    expect(freezeSide.frozenOf('s-old')).toMatchObject({ mode: 'frozen' })
 
     now += TIME_AXIS - 1
     expect(watcher.tick().woken).toEqual([])
@@ -214,8 +217,8 @@ describe('三线各构读数（验收②：进场 / 中带 / 唤醒 → §6.4 �
     const fired = watcher.tick()
     expect(fired.woken).toEqual(['t-old'])
     const after = store.load().tasks['t-old']
-    expect(after.session?.mode).toBe('active')
-    expect(after.session?.reason).toBe('')
+    // Phase A（摘镜像写）: 记录面零碰（种子 frozen 原样），置醒只清会话侧。
+    expect(after.session?.mode).toBe('frozen')
     expect(after.history).toHaveLength(0) // 分期 3: 唤醒腿⛔ 零 E 发射 = 零 history 行
     expect(freezeSide.setFrozenCalls).toEqual([{ sessionId: 's-old', frozen: null }])
     expect(freezeSide.frozenOf('s-old')).toBeNull()
@@ -238,7 +241,7 @@ describe('滞回不来回抖（验收②：死区 + 时间轴双防）', () => {
       const info = watcher.tick()
       expect(info.verdict).toBe('mid-band')
       expect(info.woken).toEqual([])
-      expect(store.load().tasks['t-run'].session?.mode).toBe('frozen')
+      expect(freezeSide.frozenOf('s-run')).toMatchObject({ mode: 'frozen' }) // 判据读会话侧（Phase A 单源）
     }
 
     free = ABOVE_WAKE
@@ -304,7 +307,8 @@ describe('滞回不来回抖（验收②：死区 + 时间轴双防）', () => {
     }
     const info = watcher.tick()
     expect(info.woken).toEqual([])
-    expect(store.load().tasks['t-old'].session?.mode).toBe('frozen')
+    expect(freezeSide.frozenOf('s-old')).toMatchObject({ mode: 'frozen' }) // 判据读会话侧（Phase A 单源）
+    expect(store.load().tasks['t-old'].session?.mode).toBe('frozen') // 记录面零碰（种子原值）
     expect(store.load().tasks['t-old'].history).toHaveLength(0)
   })
 })

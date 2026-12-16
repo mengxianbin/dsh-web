@@ -351,15 +351,17 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
         control: 'human-freeze',
         actor: 'row-menu',
       })
-      // 同落自证: 档位与冻结态在同一个 state 里一起可见（半开态 = 只有其一）。
+      // 同落自证: 档位与冻结态在同一个 state 里一起可见（半开态 = 只有其一）；
+      // Phase A (freeze-out-fsm-1216): 冻结态盖来源 actor（by, 与真身同形）。
       expect(server.side.state.get(E2E_SID)?.control).toBe('human-freeze')
       expect(server.side.state.get(E2E_SID)?.frozen).toEqual({
         mode: 'frozen',
         reason: '人工冻结（人冻 · 行尾三态下拉）',
+        by: 'row-menu',
       })
 
-      // FSM 文件: 档位键零写（A案键退役, 拼装形过 closeout grep）, 记录只留
-      // 零 history 结构镜像。
+      // FSM 文件: 档位键零写（A案键退役, 拼装形过 closeout grep）；Phase A
+      // 摘镜像写后记录面零碰 —— session.mode/cause 镜像整体摘除、history 零追加。
       // oxlint-disable-next-line eslint/no-useless-concat -- 刻意拼装：判据③ B 口径要求 `sessionControls` 字面全仓恒 0（closeout grep 扫测试文件），字面直写即破读数
       const LEGACY_GEAR = 'session' + 'Controls'
       const onDisk = JSON.parse(readFileSync(server.statePath, 'utf8')) as Record<string, unknown> & {
@@ -367,8 +369,8 @@ describe('字形三态齐全 (§九④ 拍板: ☀人解 / ⚙托管 / 🔒人�
       }
       expect(onDisk[LEGACY_GEAR]).toBeUndefined()
       expect(onDisk.tasks?.[E2E_REF]?.freezeControl).toBeUndefined()
-      expect(onDisk.tasks?.[E2E_REF]?.session?.mode).toBe('frozen') // 展示镜像
-      expect(onDisk.tasks?.[E2E_REF]?.cause).toBe('quota-wait')
+      expect(onDisk.tasks?.[E2E_REF]?.session?.mode).toBe('active') // 记录面零碰（种子原值, E1 绑定形）
+      expect(onDisk.tasks?.[E2E_REF]?.cause).toBeUndefined()
       expect(onDisk.tasks?.[E2E_REF]?.history).toHaveLength(historyLen) // E7 零 history
       expect(screen.queryByRole('menu')).toBeNull() // 成功关菜单
     } finally {

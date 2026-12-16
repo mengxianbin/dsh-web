@@ -219,17 +219,18 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
       expect(h.side.freezeCalls).toHaveLength(1)
       expect(h.side.freezeCalls[0]).toMatchObject({ sessionId: SID, control: 'human-freeze', actor: 'row-menu' })
       expect(h.side.state.get(SID)?.control).toBe('human-freeze')
-      expect(h.side.state.get(SID)?.frozen).toEqual({ mode: 'frozen', reason: FREEZE_REASON })
+      expect(h.side.state.get(SID)?.frozen).toEqual({ mode: 'frozen', reason: FREEZE_REASON, by: 'row-menu' })
       expect(screen.queryByRole('alert')).toBeNull() // 成功 = 无失败提示
       expect(screen.queryByRole('menu')).toBeNull() // 成功关菜单
-      // Raw-ledger proof: mirror landed session-side AND `state` stayed `done`
-      // (⛔ 不再被 cell.to 改写 — 生命周期与冻结解耦).
+      // Raw-ledger proof (Phase A 摘镜像写, freeze-out-fsm-1216): session-side
+      // write landed (above), record face untouched — ⛔ 不再写 session.mode/
+      // cause 镜像，state 也不被 cell.to 改写（生命周期与冻结解耦）。
       const ledger = JSON.parse(readFileSync(h.statePath, 'utf8')) as {
         tasks: Record<string, { state: string; session?: { mode?: string }; cause?: string }>
       }
       expect(ledger.tasks[REF]?.state).toBe('done')
-      expect(ledger.tasks[REF]?.session?.mode).toBe('frozen')
-      expect(ledger.tasks[REF]?.cause).toBe('quota-wait')
+      expect(ledger.tasks[REF]?.session?.mode).toBe('active')
+      expect(ledger.tasks[REF]?.cause).toBeUndefined()
     } finally {
       h.cleanup()
     }
@@ -262,7 +263,7 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
       expect(h.side.freezeCalls).toHaveLength(1)
       expect(h.side.freezeCalls[0]).toMatchObject({ sessionId: SID, control: 'human-freeze', actor: 'row-menu' })
       expect(h.side.state.get(SID)?.control).toBe('human-freeze')
-      expect(h.side.state.get(SID)?.frozen).toEqual({ mode: 'frozen', reason: FREEZE_REASON })
+      expect(h.side.state.get(SID)?.frozen).toEqual({ mode: 'frozen', reason: FREEZE_REASON, by: 'row-menu' })
       expect(screen.queryByRole('alert')).toBeNull() // 成功 = 无失败提示
       expect(screen.queryByRole('menu')).toBeNull() // 成功关菜单
     } finally {
@@ -293,7 +294,7 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
       expect(h.side.freezeCalls).toHaveLength(1)
       expect(h.side.freezeCalls[0]).toMatchObject({ sessionId: SID, control: 'human-freeze', actor: 'row-menu' })
       expect(h.side.state.get(SID)?.control).toBe('human-freeze')
-      expect(h.side.state.get(SID)?.frozen).toEqual({ mode: 'frozen', reason: FREEZE_REASON })
+      expect(h.side.state.get(SID)?.frozen).toEqual({ mode: 'frozen', reason: FREEZE_REASON, by: 'row-menu' })
       expect(screen.queryByRole('alert')).toBeNull()
       expect(screen.queryByRole('menu')).toBeNull()
       expect(h.store.load().tasks[REF]?.state).toBe('done') // 生命周期 state 不动
@@ -364,7 +365,7 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
       expect(h.side.frozenOf(SID)).toBeNull()
       const after = h.store.load().tasks[REF]
       expect(after?.state).toBe('done') // ⛔ 逐字不变（cell.to 回写随格判退役撤除）
-      expect(after?.session?.mode).toBe('active') // 镜像只清 session 面
+      expect(after?.session?.mode).toBe('active') // Phase A: 记录面零碰（种子原值，醒腿不改写）
       expect(after?.history).toHaveLength(historyBefore) // 零 history 追加（零 E 发射）
     } finally {
       h.cleanup()
@@ -390,7 +391,7 @@ describe('人冻半开态 (freeze-halfopen-1207): control 与 frozen 同落 / �
       expect(h.side.frozenOf(SID)).toBeNull()
       expect(h.side.controlOf(SID)).toBe('human-thaw')
       expect(h.side.auditOf(SID).at(-1)).toMatchObject({ who: 'row-menu', from: 'human-freeze', to: 'human-thaw' })
-      // 记录镜像零改 (格判退役 freeze-gate-retire-1209): state / history 逐字不动。
+      // 记录面零写 (Phase A 摘镜像写 + 格判退役): state / session.mode / history 逐字不动。
       const after = h.store.load().tasks[REF]
       expect(after?.state).toBe('done')
       expect(after?.session?.mode).toBe('active')

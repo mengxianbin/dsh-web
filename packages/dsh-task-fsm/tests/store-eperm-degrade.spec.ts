@@ -12,7 +12,9 @@
  *   1. (判据①) rename EPERM → `save()` does not throw, one loud
  *      `console.error` is on the face, disk stays byte-identical, temp is
  *      cleaned — the process cannot die of it (also asserted through the
- *      real crash path: `MemFloorWatcher.tick`).
+ *      former crash path `MemFloorWatcher.tick`: since Phase A
+ *      freeze-out-fsm-1216 the freeze leg carries ZERO store writes, so the
+ *      EPERM seam is never reached — stronger than surviving it).
  *   2. (判据②) a rename that fails continuously stops **bounded** — exactly
  *      3 attempts, wall time ≤ the 150 ms backoff cap, no infinite retry.
  *   3. (判据③) a schema violation still throws with the ledger untouched,
@@ -141,7 +143,7 @@ describe('fsm-save-eperm-1212 判据①: transient EPERM degrades loudly, never 
     expect(store.load().tasks['content/tech/ai/dsh/tasks.md#another']).toBeUndefined() // 丢弃的写没进读面
   })
 
-  it('the real crash path: MemFloorWatcher.tick (freeze below-enter) survives the same EPERM and keeps ticking', () => {
+  it('former crash path: MemFloorWatcher.tick (freeze below-enter) never touches the store face — EPERM unreachable (Phase A 摘镜像写), keeps ticking', () => {
     // —— 夹具 = watcher 规格同构：一颗绑定会话的活跃行 + attention 账 ——
     const doc = emptyFsmFile()
     doc.scopes['content/tech/ai/dsh'] = { intent: '', prio: 'yellow', declaredAt: '2026-12-12T00:00:00.000Z' }
@@ -185,18 +187,18 @@ describe('fsm-save-eperm-1212 判据①: transient EPERM degrades loudly, never 
       }),
     })
 
-    // 首拍时间轴未满 → 零动作；第二拍才真正走到 store.save。
+    // 首拍时间轴未满 → 零动作；第二拍真正走冻腿（Phase A 摘镜像写后零 store 面）。
     watcher.tick()
     now += DEFAULT_TIME_AXIS_MS
     fsControl.failRename = true
     fsControl.renameCalls = 0
 
-    const info = watcher.tick() // 崩溃栈原路径：tick → save → renameSync EPERM
+    const info = watcher.tick() // 崩溃栈原路径的 Phase A 形态：冻腿不再 save → EPERM 打不到 watcher
     expect(info.verdict).toBe('below-enter')
     expect(info.frozen).toEqual(['content/tech/ai/dsh/tasks.md#t-freeze']) // 决策照常产出
-    expect(degradedCalls()).toBe(1) // 响亮日志在场
-    expect(fsControl.renameCalls).toBe(3) // 有界
-    // 磁盘仍是冻结前的账本（写被丢弃），进程活着且能继续 tick：
+    expect(degradedCalls()).toBe(0) // 镜像写已摘 → 零 store.save → 零降级日志（比「幸存」更强 = 根本没碰）
+    expect(fsControl.renameCalls).toBe(0) // 注入武装下 rename 零调 = 记录面零写自证
+    // 磁盘仍是原账本（冻腿不写盘），进程活着且能继续 tick：
     expect(JSON.parse(readFileSync(ledgerPath, 'utf8')).tasks['content/tech/ai/dsh/tasks.md#t-freeze'].session.mode).toBe('active')
     expect(() => watcher.tick()).not.toThrow()
   })

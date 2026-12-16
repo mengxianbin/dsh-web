@@ -179,9 +179,11 @@ export function freezeOrder(
 
 /**
  * 醒序 — the same §6.6.3 key applied to wake targets (D3 解冻每拍 1 取头).
- * Target selection (quota-wait / mode / human-freeze) stays with the caller:
- * the E4 semantics are pinned and untouched; this only ranks the survivors.
- * @param rows - wake-candidate rows (already E4-filtered by the caller).
+ * Target selection (session-side frozen / `by` 来源 / human-freeze) stays with
+ * the caller: the wake filter is the watcher's three questions (Phase A
+ * freeze-out-fsm-1216 后 `by` 来源问取代记录维 cause), this only ranks the
+ * survivors.
+ * @param rows - wake-candidate rows (already filtered by the caller).
  * @param ctx - injected ordering context.
  * @returns taskRefs in wake order (head = this tick's wake).
  */

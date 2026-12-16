@@ -116,7 +116,9 @@ export function makeFakeFreezeSide(): FakeFreezeSide {
         return { ok: false, reason: reason2 }
       }
       const current = entry(sessionId)
-      const next: FakeFreezeState = { ...current, frozen: { mode: 'frozen', reason } }
+      // Phase A (freeze-out-fsm-1216): 与真身同形 —— 冻结态盖来源 actor（by），
+      // 唤醒腿的 by 来源问按真身形状走（机冻 mem-reclaim / 人冻 web-ui 等）。
+      const next: FakeFreezeState = { ...current, frozen: { mode: 'frozen', reason, by: actor ?? 'web-ui' } }
       if (control !== undefined && current.control !== control) {
         const from = current.control ?? 'auto'
         const audit = [...(audits.get(sessionId) ?? []), { who: actor ?? 'web-ui', when: new Date().toISOString(), from, to: control }]

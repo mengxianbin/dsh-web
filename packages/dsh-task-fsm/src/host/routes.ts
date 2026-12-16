@@ -10,7 +10,7 @@
  *   POST /api/task-fsm/create           — pre-establish a task record (E1 预立)
  *   POST /api/task-fsm/transition       — apply the E set (E1, E3–E22) through the guard table（E7/E4/E6 退役 → 409 kind=retired — 人冻腿在 /freeze、置活腿在 /wake, 分期 3）
  *   POST /api/task-fsm/wake             — the two wake triggers (§3.3; 会话侧置活腿, 零 E4/E6 发射, 分期 3)
- *   POST /api/task-fsm/freeze           — 人冻腿 (freeze-exit-fsm-1203 分期 3): 会话侧冻结单源写 + 记录零 history 镜像（老 E7 整腿迁此, body {taskRef, reason?}）
+ *   POST /api/task-fsm/freeze           — 人冻腿 (freeze-exit-fsm-1203 分期 3): 会话侧冻结单源写（老 E7 整腿迁此, body {taskRef, reason?}；记录镜像 Phase A 已摘 = freeze-out-fsm-1216）
  *   POST /api/task-fsm/ack              — E19 human receipt
  *   POST /api/task-fsm/rebind           — 换绑原子事件 (fsm-rebind-1126 §3.1)
  *   POST /api/task-fsm/parent           — 板 → FSM parent 镜像最小写入口 (fsm-turnend-wire-1126)
@@ -271,7 +271,7 @@ function depsFor(services: FsmRouteServices, file: FsmFile, record: TaskRecord, 
  * （会话侧投影键经 `defaultFreezeControl` 分档后的答案，`null` 不上线 ——
  * 判据①「字段在场」）；`frozen` 只在冻结态在场时上浮（无冻 = 键缺席，
  * 无冻键集 = 9，净增不减）。两值的单源都是会话侧投影键，⛔ 不读记录
- * `session.mode`（记录镜像只是展示残留，Wave 2 退役）。
+ * `session.mode`（记录镜像已随 Phase A 摘除 = freeze-out-fsm-1216）。
  */
 export function sessionView(record: TaskRecord, freezeControl: FreezeControl, frozen?: FrozenState | null) {
   const verdict = deriveQueue(record)
@@ -800,7 +800,7 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
       }
       try {
         // 分期 3 (freeze-exit-fsm-1203): 置活单源在会话侧 —— ⛔ 不再 applyTransition
-        // （零 E4/E6 发射），记录侧只做零 history 结构镜像（Wave 2 退役）。
+        // （零 E4/E6 发射），记录侧零写（Phase A 摘镜像写 = freeze-out-fsm-1216）。
         // 双形键解析（裁定 B）: 会话形 → 本尊 + 按会话找记录；记录形 → 记录 +
         // 键 = record.session.id；非会话形查无 → 404 + hint（语义不变）。
         // 会话形无记录 → 会话侧直判放行（2026-12-05「依赖记录 = 旧判据」）。
@@ -838,8 +838,8 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
           writeJson(res, 404, { ok: false, error: 'unknown taskRef', hint: HINT_UNKNOWN_TASKREF })
           return
         }
-        // 409 = 没冻着 —— 只看会话侧（裁定 B：⛔ 不回落记录 mode，记录镜像
-        // 只是展示残留）。watcher 本波仍写记录侧 → 那些行在 Wave 2 前 409（已知窗口，见收口报告）。
+        // 409 = 没冻着 —— 只看会话侧（裁定 B：⛔ 不回落记录 mode；记录镜像已随
+        // Phase A 摘除 = freeze-out-fsm-1216，watcher/路由双侧零记录写）。
         if (freezeSide.frozenOf(sessionId) === null) {
           console.warn(`[task-fsm] wake REFUSED status=409 taskRef=${taskRef} trigger=${trigger} detail=not frozen (nothing to wake)`)
           writeJson(res, 409, { ok: false, error: 'not frozen (nothing to wake)' })
@@ -848,7 +848,7 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
         // 格判退役 (freeze-gate-retire-1209, 判据源 = ask `retire-e7-gate`「全退」):
         // 记录生命周期格判（老 E4/E6 `cellFor`）从 wake 撤除 —— 置活单源本就在会话侧,
         // 醒的全部准入就是上面那一问「冻着才许醒」; 有记录与无记录自此同一问。
-        // 记录镜像 ⛔ 不再改写 record.state（生命周期归任务事件面）。
+        // Phase A 摘镜像写后记录面零写（生命周期归任务事件面）。
         // 会话侧置活（权威写, 一记整值清 frozen 维度；幂等零写也算成功）。
         // 单写 (session-write-serialize-1209): human-thaw 一记同落 frozen→null +
         // 档位 + 审计（旧 wake 不带 control = 只清 frozen 维, 档位面零改）。
@@ -860,25 +860,12 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
           writeJson(res, 500, { ok: false, error: writeErrorText(`freeze-side write failed: ${thawed.reason}`) })
           return
         }
-        // 记录镜像（零 history, Wave 2 退役）: 只镜像 session 面 —— session
-        // active+''、prereq-terminal 触发 clearCause（老 E6）/ quota-free 保留
-        // cause（老 E4）；⛔ 不再改写 record.state（freeze-gate-retire-1209 格判
-        // 退役同批：冻结/置活与任务生命周期解耦）；best-effort（会话侧已是权威，
-        // 失败只响亮留痕）。
-        let mirrored = bound
-        try {
-          mirrored = store.update((f) => {
-            const live = f.tasks[bound.taskRef]
-            if (live === undefined) return bound
-            live.session = { id: sessionId, mode: 'active', reason: '' }
-            if (trigger === 'prereq-terminal') delete live.cause
-            live.queue = deriveQueue(live).tier
-            return live
-          })
-        } catch (error) {
-          console.warn(`[task-fsm] wake record mirror failed (session-side already thawed) taskRef=${taskRef}: ${error instanceof Error ? error.message : String(error)}`)
-        }
-        writeJson(res, 200, { ok: true, woke: true, sessionId, record: mirrored })
+        // Phase A（摘镜像写, freeze-out-fsm-1216）: ⛔ 本腿不再改写 record.session /
+        // cause / queue、不再 store.update —— 会话侧已是权威（上面 thaw 一记整值），
+        // 显示读者改读会话侧键（freezeSummary B2 换源）；记录面只留绑定，响应
+        // 回传 bound（未镜像原形）。遗留行的 cause='quota-wait' 残值不再由本腿
+        // 清理（标签面随 FSM 废弃走人，档位缺省同为「不入」零档差）。
+        writeJson(res, 200, { ok: true, woke: true, sessionId, record: bound })
       } catch (error) {
         // 错误面 (session-write-serialize-1209): 原始抛错（如存储层写柄占用
         // `already owned by an active write handle`）过去原样透传 = 用户看到
@@ -893,9 +880,9 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
   /**
    * 分期 3 (freeze-exit-fsm-1203) 人冻腿 —— 老 transition E7 整腿迁此（byte-parity
    * 逐字同源）: 冻结态单源在会话侧（`freezeSide.freeze` 一记整值），⛔ 不再
-   * applyTransition（零事件发射）；记录侧只做零 history 结构镜像（session.mode
-   * frozen + cause quota-wait + 队列重 derive，Wave 2 客户端改读 summary `frozen`
-   * 后退役）。随腿同迁: 403 总闸（关态三面全拒）、双形键解析（裁定 B）、会话侧
+   * applyTransition（零事件发射）；记录侧零写（Phase A 摘镜像写 =
+   * freeze-out-fsm-1216：session.mode / cause / queue 镜像整体摘除，显示读者
+   * 改读会话侧键）。随腿同迁: 403 总闸（关态三面全拒）、双形键解析（裁定 B）、会话侧
    * 写失败 500 响亮。body = `{taskRef, reason?, actor?}` ——
    * 老 E7 payload 的 reason 形（缺省 = 记录 session.reason）+ 分期④ 审计留痕的
    * 调用面（缺省 `web-ui`），零破坏。
@@ -1002,23 +989,11 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
           writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${frozen.reason}` })
           return
         }
-        // 记录镜像（零 history, Wave 2 退役）: 老 E7 的记录面效果 —— session.mode
-        // frozen + cause=quota-wait（C 轴派生输入，队列档「不入」）—— 除 history
-        // 行外逐字保留；镜像是 best-effort（会话侧已是权威，失败只响亮留痕）。
-        let mirrored = bound
-        try {
-          mirrored = store.update((f) => {
-            const live = f.tasks[bound.taskRef]
-            if (live === undefined) return bound
-            live.session = { id: sessionId, mode: 'frozen', reason }
-            live.cause = 'quota-wait'
-            live.queue = deriveQueue(live).tier
-            return live
-          })
-        } catch (error) {
-          console.warn(`[task-fsm] freeze record mirror failed (session-side already frozen) taskRef=${taskRef}: ${error instanceof Error ? error.message : String(error)}`)
-        }
-        writeJson(res, 200, { ok: true, record: mirrored, queue: deriveQueue(mirrored) })
+        // Phase A（摘镜像写, freeze-out-fsm-1216）: ⛔ 老 E7 的记录面效果
+        // （session.mode frozen + cause quota-wait + 队列重 derive）整体摘除 ——
+        // 冻结只落会话侧单源；queue 随记录面停更（active 缺省档本就是「不入」，
+        // quota-wait 只改标签不改档）。响应回传 bound（未镜像原形）+ 派生 queue。
+        writeJson(res, 200, { ok: true, record: bound, queue: deriveQueue(bound) })
       } catch (error) {
         // 错误面批3 (session-write-serialize-1209): raw throws (写柄占用 busy
         // 抛错正落此) — log the original, translate for the UI.

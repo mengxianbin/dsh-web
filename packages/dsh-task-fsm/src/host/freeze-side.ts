@@ -113,6 +113,14 @@ import type { FsmFile, FreezeControl } from '../core/schema.ts'
 export interface FrozenState {
   readonly mode: 'frozen' | 'locked'
   readonly reason: string
+  /**
+   * 冻结来源（freeze-out-fsm-1216 Phase A）：写入方 actor——机冻 = `mem-reclaim`
+   * （内存地板监视器）、人冻 = `web-ui`/用户名。唤醒腿按它判「内存回线该不该叫醒」，
+   * 取代原记录维 `cause === 'quota-wait'` 问（该值是镜像写产出，随镜像退役）。
+   * 缺席 = legacy 行（本字段之前冻结的存量）→ 唤醒腿回退 control 问，不判死。
+   * 可选字段 = 线形加法：老读者（mode/reason）零改。
+   */
+  readonly by?: string
 }
 
 /** The attention triclass this fold mirrors (keep spellings equal to dispatch's). */
@@ -231,6 +239,8 @@ const classSchema = z.union([z.literal('human'), z.literal('bot-boss'), z.litera
 const frozenSchema = z.object({
   mode: z.union([z.literal('frozen'), z.literal('locked')]),
   reason: z.string(),
+  // 加法可选（freeze-out-fsm-1216）：legacy 行无此键照常通过；老解析器读到也照常。
+  by: z.string().optional(),
 })
 const auditEntrySchema = z.object({
   who: z.string(),
@@ -839,7 +849,10 @@ export function createFreezeSide(
   ): Promise<FreezeWriteResult> =>
     writeState(sessionId, (current) => {
       let next = current
-      const target: FrozenState = { mode: 'frozen', reason }
+      // by = 冻结来源（actor）：机冻 mem-reclaim / 人冻 web-ui·用户名——唤醒腿的
+      // 资格判据（freeze-out-fsm-1216）；sameFrozen 只比 mode+reason（by 是附带
+      // 元数据，不值得为它制造重写）。
+      const target: FrozenState = { mode: 'frozen', reason, by: actor }
       if (!sameFrozen(current.frozen, target)) next = { ...next, frozen: target }
       if (control !== undefined && current.control !== control) {
         const entry: FreezeAuditEntry = { who: actor, when: new Date().toISOString(), from: current.control ?? 'auto', to: control }

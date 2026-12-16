@@ -6,14 +6,13 @@
  * One low-frequency tick reads system free memory with `os.freemem()` — a
  * cheap synchronous syscall, **no child process is ever started** (reading
  * memory by spawning a subprocess is the availability gate's anti-pattern):
- *   · free < 进场线 800M, held ≥ 时间轴 30s  →  the freeze leg (record-face
- *     mirror: D 轴 frozen mark, cause `quota-wait`), written session-side by
- *     `freezeSide.freeze` since 分期 3 (E7 零发射; 记录生命周期格判已退役 =
- *     freeze-gate-retire-1209 — 准入只剩绑定会话 + §6.2 豁免);
+ *   · free < 进场线 800M, held ≥ 时间轴 30s  →  the freeze leg, written
+ *     session-side ONLY by `freezeSide.freeze` since 分期 3 (E7 零发射;
+ *     记录生命周期格判已退役 = freeze-gate-retire-1209 — 准入只剩绑定会话
+ *     + §6.2 豁免; record-face mirror removed Phase A = freeze-out-fsm-1216);
  *   · 800M–1600M 中带 (dead band)  →  no action at all (新照常、旧排队);
- *   · free ≥ 唤醒线 1600M, held ≥ 30s  →  the wake leg (`quota-free`, §3.3
- *     唤醒两触发), written session-side by `freezeSide.setFrozen(id, null)`
- *     since 分期 3 (E4 零发射).
+ *   · free ≥ 唤醒线 1600M, held ≥ 30s  →  the wake leg, written session-side
+ *     ONLY by `freezeSide.setFrozen(id, null)` since 分期 3 (E4 零发射).
  * The 800M gap between the lines IS the hysteresis (进场与唤醒不来回抖,
  * 空间轴为主); the 30s hold is the anti-jitter auxiliary (时间轴为辅).
  * The old single line floor (total×10% = 1611M) is RETIRED (2026-12-09, date
@@ -37,12 +36,14 @@
  * Hard boundaries (board row ⛔): the E event set is untouched AND this
  * module **emits nothing any more** — since freeze-exit-fsm-1203 分期 3
  * (§6.7.2 E 留表停发) both legs write the SESSION side through
- * `freezeSide.freeze` / `freezeSide.setFrozen` and only keep a zero-history
- * structural mirror on the record (`session.mode` / `cause` / `queue`) for
- * the readers that still read `view.session.mode`; the mirror is DISPLAY-ONLY
- * — both passes judge frozen-state through the session side
- * (`freezeSide.frozenOf`), never through `record.session.mode`（读源改道：
- * 镜像脱钩 = 2026-12-15「冻得进醒不出」病灶，判据只信单源）; no state-machine event is
+ * `freezeSide.freeze` / `freezeSide.setFrozen`; since Phase A
+ * (freeze-out-fsm-1216, 摘镜像写) they keep **no record-face mirror at all**
+ * — the record face keeps only the binding `record.session.id` (candidate
+ * addressing), display readers read the session-side keys (`freezeSummary`
+ * B2 换源), and both passes judge frozen-state through the session side
+ * (`freezeSide.frozenOf`, source tag `by` on the wake pass) — ⛔ never through
+ * `record.session.mode`（读源改道：镜像脱钩 = 2026-12-15「冻得进醒不出」
+ * 病灶，判据只信单源）; no state-machine event is
  * emitted, no history row, no new event — and no session body is killed
  * (freeze = mark + input hiding; reclamation of already-spawned subprocesses
  * is natural drain, documented in the construction doc).
@@ -79,7 +80,6 @@
  */
 import { performance } from 'node:perf_hooks'
 import { freemem, totalmem } from 'node:os'
-import { deriveQueue } from '../core/queue.ts'
 import type { FsmFile, FreezeControl } from '../core/schema.ts'
 import type { FsmStore } from './store.ts'
 import { readAttentionTable, type AttentionTable } from './freeze-permission.ts'
@@ -476,16 +476,13 @@ export class MemFloorWatcher {
           `freeze taskRef=${taskRef} sessionId=${sessionId}`,
           this.freezeSide.freeze(sessionId, reason, undefined, 'mem-reclaim'),
         )
-        // 记录镜像（零 history 结构镜像，badge/composer 等现读者靠它活，Wave 2 后退役）:
-        // 只镜像 session 面 —— session.mode frozen + cause quota-wait + 队列重算；
-        // ⛔ 不再改写 record.state（格判退役同批：冻结与任务生命周期解耦）。
-        record.session = { id: sessionId, mode: 'frozen', reason }
-        record.cause = 'quota-wait'
-        record.queue = deriveQueue(record).tier
-        file.tasks[taskRef] = record
+        // Phase A（摘镜像写, freeze-out-fsm-1216, 2026-12-16）: ⛔ 本腿不再改写
+        // record.session / record.cause / record.queue、不再 store.save —— 显示读者
+        // 已改读会话侧键（freezeSummary B2 换源 + fail-open 兜底），FSM 文件对
+        // 冻结链只留绑定（record.session.id）。冻结只落会话侧单源。
         frozen.push(taskRef)
       }
-      if (frozen.length > 0) this.store.save(file) // no write when nothing changed
+      // 镜像写已摘: 本腿零 store.save（写面只有 freezeSide.fire-and-forget）。
       // 档2 kill (D7 K=3 / D12 每杀回读=下一拍水位 / #4 白名单 / #15 自账池)：
       // armed（档1 信号在 ∧ 持续满轴）与预算判定都在 reclaimKillTick 内——每拍
       // 至多 1 杀，连 3 杀未回进场线 → 停手升级（§5.4 审计留痕）。本文件零 spawn。
@@ -507,11 +504,10 @@ export class MemFloorWatcher {
       return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: 'below-enter', frozen })
     }
 
-    // ——— ④ 唤醒线之上（持续满轴）→ 会话侧置醒（⛔ E4 零发射；只放 quota-wait 冻结行、非人工冻结锁行）———
+    // ——— ④ 唤醒线之上（持续满轴）→ 会话侧置醒（⛔ E4 零发射；只放机冻行、非人工冻结锁行）———
     // 每拍取头 1 个（D3）；行序 = 同一 §6.6.3 键（持闸者优先醒 —— 先放行全机唯一大鼠）。
     const wakeTargets: FreezeRow[] = Object.entries(file.tasks)
       .filter(([, record]) => {
-        if (record.cause !== 'quota-wait') return false
         const sessionId = record.session?.id
         if (sessionId === undefined || sessionId === '') return false
         // 冻结态读源 = 会话侧 `frozenOf` 单源（读源改道：⛔ 记录镜像
@@ -519,6 +515,13 @@ export class MemFloorWatcher {
         // save 丢写实证）按镜像筛会被永远跳过 =「冻得进醒不出」病灶）。
         const frozen = this.freezeSide.frozenOf(sessionId)
         if (frozen === null || (frozen.mode !== 'frozen' && frozen.mode !== 'locked')) return false
+        // 冻结来源过滤（Phase A, freeze-out-fsm-1216）: 取代原记录维 cause
+        // （quota-wait 标签）判据 —— 镜像写已摘, cause 不再产生、本腿零读取。
+        // `by` = 冻结时登记的来源 actor: 机冻（mem-floor watcher）= 'mem-reclaim'
+        // 才由内存线自动醒; 人冻（web-ui 等）在下一行 control 问兜底。
+        // 遗留行（by 缺席 = 本字段上线前冻结）→ 放行, 由 control 问兜底
+        // （human-freeze 挡住人冻, 存量机冻保自动解冻）。
+        if (frozen.by !== undefined && frozen.by !== 'mem-reclaim') return false
         return this.controlOfSession(sessionId) !== 'human-freeze' // §6.4 三态: 只有人能解（会话侧读口）
       })
       .map(([taskRef, record]) => ({ taskRef, record }))
@@ -529,22 +532,20 @@ export class MemFloorWatcher {
       const sessionId = record.session?.id ?? ''
       // 格判退役 (freeze-gate-retire-1209, 判据源 = ask `retire-e7-gate`「全退」):
       // 老 E4 `cellFor` 撤除 —— 醒的准入就是上面 wakeTargets 的三问
-      // （cause quota-wait〔记录维〕∧ 会话侧 frozen/locked ∧ 非 human-freeze
+      // （会话侧 frozen/locked ∧ by 来源〔会话侧, Phase A 新增〕∧ 非 human-freeze
       // 〔会话侧〕，冻结态两问读 `frozenOf` 单源 = 读源改道），与任务生命周期
       // 解耦；⛔ 记录镜像不再改写 record.state（与冻腿对称，防「冻得进醒不出」）。
       if (sessionId === '') continue
-      // 置醒单源 = 会话侧清冻（幂等）；记录镜像同拍只清 session 面（mode → active、reason 清空）。
+      // 置醒单源 = 会话侧清冻（幂等）。
+      // Phase A（摘镜像写）: ⛔ 不再改写 record.session.mode/cause、不重算 queue、
+      // 不 store.save —— 显示读者已改读会话侧键。
       this.writeFreezeSide(
         `wake taskRef=${taskRef} sessionId=${sessionId}`,
         this.freezeSide.setFrozen(sessionId, null),
       )
-      record.session = { id: sessionId, mode: 'active', reason: '' }
-      // 老 E4 只清冻结标，不动 cause（`quota-free` 保留配额因、`prereq` 归 E6 腿）。
-      record.queue = deriveQueue(record).tier
-      file.tasks[taskRef] = record
       woken.push(taskRef)
     }
-    if (woken.length > 0) this.store.save(file)
+    // 镜像写已摘: 本腿零 store.save（写面只有 freezeSide.fire-and-forget）。
     return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: 'above-wake', woken })
   }
 
