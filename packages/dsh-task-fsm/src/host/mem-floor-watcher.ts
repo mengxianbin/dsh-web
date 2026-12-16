@@ -70,8 +70,10 @@
  *     only; the deep valve below is the one documented 全冻 exception.
  *   · **400M 深线全冻阀（D5）** — `free < 400M` freezes every eligible row
  *     on THIS tick (time axis bypassed): pure watermark, zero state, no file.
- *   · **§6.6.3 冻结序（D14 认稿）** — 持闸者 → 运行中（足迹降序）→ 空闲
- *     （足迹降序），豁免恒前置于排序; inputs arrive through the injected
+ *   · **§6.6.3 冻结序（D14 认稿；2026-12-16 甲案改判 = 只冻结运行中, m-note
+ *     #freeze-running-only-1216）** — 持闸者 → 运行中（足迹降序），停轮行
+ *     （空闲档）整体豁免出局、深线阀 D5 全冻同漏斗，豁免恒前置于排序;
+ *     inputs arrive through the injected
  *     order context (default = the file-backed reader in `freeze-order.ts`).
  * @module dsh-task-fsm/host/mem-floor-watcher
  */
