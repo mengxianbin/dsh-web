@@ -30,15 +30,15 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { emptyFsmFile, type FsmFile, type TaskRecord } from '../src/core/schema.ts'
-import { FsmStore } from '../src/host/store.ts'
+import { emptyFsmFile, type FsmFile, type TaskRecord } from '../../dsh-task-fsm/src/core/schema.ts'
+import { FsmStore } from '../../dsh-task-fsm/src/host/store.ts'
 import {
   DEFAULT_TIME_AXIS_MS,
   MemFloorWatcher,
 } from '../src/host/mem-floor-watcher.ts'
 import { TIER1_SIGNAL_NAME } from '../src/host/tier1-signal.ts'
 import { defaultFreezeControl } from '../src/host/freeze-side.ts'
-import { makeFakeFreezeSide, type FakeFreezeSide } from './freeze-side-fixture.ts'
+import { makeFakeFreezeSide, type FakeFreezeSide } from '../../dsh-task-fsm/tests/freeze-side-fixture.ts'
 
 const MB = 1024 ** 2
 const GB = 1024 ** 3

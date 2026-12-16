@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "lib": ["ES2022"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "types": ["node"],
+    "paths": {
+      "dsh-task-fsm/src/*": ["../dsh-task-fsm/src/*"],
+      "dsh-session-freeze": ["./src/index.ts"],
+      "dsh-session-freeze/*": ["./src/*"]
+    }
+  },
+  "include": ["src/**/*.ts"],
+  "// seam": "type-only承接 FSM core 的 schema/store 类型 (freeze-out-fsm-1216 设计 §类型缝: schema 在 FSM core, 废弃拆解时随候选清单改道一并剪). 名字导入 + paths → 兄弟包源码: 冷 typecheck 零 build 依赖; 本包 package.json 不声明 dsh-task-fsm (单向依赖 = 旧→新, 避免 workspace 环). 2026-12-17 实测: build 腿 rootDir=src 对该缝报 TS6059 (type-only 也拦) → tsconfig.build.json 不设 rootDir, 公共源目录推断 = packages/, types 落嵌套路径 (package.json 已对准)."
+}

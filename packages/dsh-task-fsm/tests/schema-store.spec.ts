@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { emptyFsmFile, parseFsmFile, type FsmFile } from '../src/core/schema.ts'
 import { FsmStore, defaultFsmPath } from '../src/host/store.ts'
-import { LEGACY_GEAR_KEY, applyLegacyStrip, createFreezeSide } from '../src/host/freeze-side.ts'
+import { LEGACY_GEAR_KEY, applyLegacyStrip, createFreezeSide } from '../../dsh-session-freeze/src/host/freeze-side.ts'
 import { makeFakeHost } from './freeze-side-fixture.ts'
 
 function sample(): FsmFile {

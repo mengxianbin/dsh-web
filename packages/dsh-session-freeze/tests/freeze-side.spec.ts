@@ -46,13 +46,13 @@ import {
   type FreezeRecordPayload,
   type FrozenProjectionDefinition,
 } from '../src/host/freeze-side.ts'
-import type { FsmFile, TaskRecord } from '../src/core/schema.ts'
+import type { FsmFile, TaskRecord } from '../../dsh-task-fsm/src/core/schema.ts'
 import {
   attentionRecordEvent,
   freezeRecordEvent,
   makeFakeHost,
   seedStored,
-} from './freeze-side-fixture.ts'
+} from '../../dsh-task-fsm/tests/freeze-side-fixture.ts'
 
 const SID = 'session-11111111-2222-3333-4444-555555555555'
 const SID_B = 'session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'

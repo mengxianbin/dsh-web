@@ -80,8 +80,11 @@
  */
 import { performance } from 'node:perf_hooks'
 import { freemem, totalmem } from 'node:os'
-import type { FsmFile, FreezeControl } from '../core/schema.ts'
-import type { FsmStore } from './store.ts'
+// type-only seams → dsh-task-fsm (freeze-out-fsm-1216 Phase B): schema + the
+// record store type. Name imports via tsconfig `paths` (package.json declares
+// no dsh-task-fsm dependency — the runtime edge is one-way old→new).
+import type { FsmFile, FreezeControl } from 'dsh-task-fsm/src/core/schema.ts'
+import type { FsmStore } from 'dsh-task-fsm/src/host/store.ts'
 import { readAttentionTable, type AttentionTable } from './freeze-permission.ts'
 import { NULL_FREEZE_SIDE, type FreezeSide, type FreezeWriteResult } from './freeze-side.ts'
 import {

@@ -21,12 +21,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { FsmStore } from '../src/host/store.ts'
+import { FsmStore } from '../../dsh-task-fsm/src/host/store.ts'
 import { DEFAULT_TIME_AXIS_MS, MemFloorWatcher } from '../src/host/mem-floor-watcher.ts'
 import type { MemFloorTickInfo } from '../src/host/mem-floor-watcher.ts'
 import { RECLAIM_AUDIT_NAME } from '../src/host/reclaim-audit.ts'
 import { TIER1_SIGNAL_NAME, reconcileTier1Signal, tier1SignalPath } from '../src/host/tier1-signal.ts'
-import type { ScopeDecl, TaskRecord } from '../src/core/schema.ts'
+import type { ScopeDecl, TaskRecord } from '../../dsh-task-fsm/src/core/schema.ts'
 
 const MB = 1024 ** 2
 const GB = 1024 ** 3

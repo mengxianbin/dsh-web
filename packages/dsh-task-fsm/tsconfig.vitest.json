@@ -15,7 +15,12 @@
     "resolveJsonModule": true,
     "noEmit": true,
     "types": ["node"],
-    "tsBuildInfoFile": "./node_modules/.cache/tsconfig.vitest.tsbuildinfo"
+    "tsBuildInfoFile": "./node_modules/.cache/tsconfig.vitest.tsbuildinfo",
+    "paths": {
+      "dsh-session-freeze": ["../dsh-session-freeze/src/index.ts"],
+      "dsh-session-freeze/*": ["../dsh-session-freeze/src/*"],
+      "dsh-task-fsm/src/*": ["./src/*"]
+    }
   },
   "include": ["src", "tests"],
   "exclude": ["src/index.ts"]
