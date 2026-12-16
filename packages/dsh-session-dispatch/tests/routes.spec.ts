@@ -1105,6 +1105,10 @@ describe('worker 有单底线 (no-ticket-scan-1203 ②)', () => {
         '# 任务看板',
         '',
         `- [x] 已落地的行 \`${HIT}\` 收口于 2026-12-04`,
+        `- [ ] 待办行 \`${BOARD}#worker-row-open\`（两态·放半）`,
+        `- [-] 已取消行 \`${BOARD}#worker-row-cancelled\``,
+        `- [/] 在途行 \`${BOARD}#worker-row-active\``,
+        `- [?] 四值外的行 \`${BOARD}#worker-row-weird\`（fail-closed 锁底）`,
         '- [ ] 无锚行（行内不含反引号引用）',
         '```',
         `- [ ] 围栏里的伪行 \`${BOARD}#worker-row-fenced\` 不算数`,
@@ -1149,10 +1153,47 @@ describe('worker 有单底线 (no-ticket-scan-1203 ②)', () => {
     expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('TICKET_REQUIRED') })
   })
 
-  it('bot-worker 带命中板行 → 200 放行', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
-    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: HIT })
+  it('夹具两态·[x] 终态行 → 400 拒派 (响亮带因, create 零调用)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const create = vi.fn(async () => ({ sessionId: 'session-abc' }))
+    const captured = await dispatch(happyServices({
+      workspaces: pathfulWorkspaces(),
+      sessions: {
+        create,
+        async rename() {},
+        async prompt() { return { accepted: true as const } },
+        async cancel() {},
+      },
+    }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: HIT })
+    expect(captured.status).toBe(400)
+    expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED'), taskRef: HIT })
+    expect(String(captured.body.error)).toContain('终态拒派')
+    expect(create).not.toHaveBeenCalled() // 拒在建会话之前 —— 终态行不得派
+  })
+
+  it('夹具两态·[ ] 未终态行 → 200 放行', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#worker-row-open` })
     expect(captured.status).toBe(200)
     expect(captured.body).toEqual({ ok: true, sessionId: 'session-abc' })
+  })
+
+  it('[-] 终态行 → 400 拒派 (dispatch-gate-add-1216)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#worker-row-cancelled` })
+    expect(captured.status).toBe(400)
+    expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED'), taskRef: `${BOARD}#worker-row-cancelled` })
+    expect(String(captured.body.error)).toContain('终态拒派')
+  })
+
+  it('[/] 在途行 → 200 放行 (非终态不误伤)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#worker-row-active` })
+    expect(captured.status).toBe(200)
+    expect(captured.body).toEqual({ ok: true, sessionId: 'session-abc' })
+  })
+
+  it('四值外 [?] 行 → 400 拒 (fail-closed 锁底, dispatch-gate-add-1216)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
+    const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#worker-row-weird` })
+    expect(captured.status).toBe(400)
+    expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED'), taskRef: `${BOARD}#worker-row-weird` })
+    expect(String(captured.body.error)).toContain('四值外')
   })
 
   it('bot-worker 引用的板行不存在 → 400 BOARD_ROW_BLOCKED', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style

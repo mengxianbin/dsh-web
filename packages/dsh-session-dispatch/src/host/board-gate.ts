@@ -12,7 +12,8 @@
  *        板上原文, 归一化放行会放进 m-note 实际打不中的引用 (fail-closed 口径)
  *
  * 失败形态一律响亮拒派 (400, 不静默放行): 无锚 / 缺目录形态 / 路径逃逸 /
- * 板文件读不到 / 板行不存在。本函数是纯读核 —— 不建会话、不写 FSM、不碰 prompt。
+ * 板文件读不到 / 板行不存在 / 板行 checkbox 终态 [x]/[-] 或解析失败
+ * (dispatch-gate-add-1216 加法拒派)。本函数是纯读核 —— 不建会话、不写 FSM、不碰 prompt。
  * @module dsh-session-dispatch/host/board-gate
  */
 import { readFileSync } from 'node:fs'
@@ -86,7 +87,20 @@ export function checkWorkerBoardRow(root: string, taskRef: string): WorkerBoardV
     return { ok: false, error: `板行核读不到板文件（fail-closed）: ${rel} — ${detail}` }
   }
   for (const head of boardRowHeads(text)) {
-    if (firstTaskRefOfHead(head) === taskRef) return { ok: true }
+    if (firstTaskRefOfHead(head) !== taskRef) continue
+    // 派发闸终态拒派（dispatch-gate-add-1216，加法拒派 fail-closed）：行 checkbox
+    // 四值 → [x]/[-] 终态拒（响亮报文经 routes BOARD_ROW_BLOCKED 400 出口），
+    // [ ]/[/] 放行；四值外 / 解析失败 = fail-closed 拒（宁拦不放）。
+    const box = /^- \[(.)\]/.exec(head)
+    if (box === null) {
+      return { ok: false, error: `板行 checkbox 解析失败（fail-closed 拒派，dispatch-gate-add-1216）: 行头=${head.slice(0, 120)}` }
+    }
+    const mark = box[1]
+    if (mark === 'x' || mark === '-') {
+      return { ok: false, error: `板行终态拒派: 行状态=[${mark}]（dispatch-gate-add-1216 加法拒派：[x]/[-] 终态行不派，fail-closed）` }
+    }
+    if (mark === ' ' || mark === '/') return { ok: true }
+    return { ok: false, error: `板行 checkbox 四值外（fail-closed 拒派，dispatch-gate-add-1216）: 行状态=[${mark}] 行头=${head.slice(0, 120)}` }
   }
   return { ok: false, error: `板行不存在: ${taskRef} 在 ${rel} 中无按此引用索引的行（无板行不得开工）` }
 }
