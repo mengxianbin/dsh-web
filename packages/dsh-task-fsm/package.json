@@ -54,6 +54,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "dsh-session-freeze": "workspace:*",
     "schemastery": "^3.18.0",
     "zod": "4.4.3"
   },

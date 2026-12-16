@@ -34,7 +34,8 @@
  */
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { join } from 'node:path'
-import type { FreezeControl, TaskRecord } from '../core/schema.ts'
+// type-only seam → FSM core schema (freeze-out-fsm-1216 Phase B).
+import type { FreezeControl, TaskRecord } from 'dsh-task-fsm/src/core/schema.ts'
 import type { FrozenState } from './freeze-side.ts'
 import { mayAutoFreeze, type AttentionTable } from './freeze-permission.ts'
 import { attributeFromCmd, type PidSessionTable } from './pid-session-map.ts'

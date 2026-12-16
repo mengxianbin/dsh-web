@@ -25,7 +25,7 @@ import {
   type FreezeWriteResult,
   type FrozenState,
   type LegacyMigrationReport,
-} from '../src/host/freeze-side.ts'
+} from '../../dsh-session-freeze/src/host/freeze-side.ts'
 import type { FreezeControl } from '../src/core/schema.ts'
 
 /** The three dims a fake face tracks per session id. */

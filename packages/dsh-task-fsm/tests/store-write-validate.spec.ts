@@ -30,7 +30,7 @@ import {
   parseFsmFileSegmented,
   type FsmFile,
 } from '../src/core/schema.ts'
-import { LEGACY_GEAR_KEY } from '../src/host/freeze-side.ts'
+import { LEGACY_GEAR_KEY } from '../../dsh-session-freeze/src/host/freeze-side.ts'
 import { FsmStore } from '../src/host/store.ts'
 
 const PRODUCTION_LEDGER = join(homedir(), '.dsh', 'task-fsm-state.json')

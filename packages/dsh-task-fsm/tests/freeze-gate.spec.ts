@@ -34,7 +34,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { makeTaskFsmRoutes } from '../src/host/routes.ts'
+import { freezeRouteDeps, makeTaskFsmRoutes } from '../src/host/routes.ts'
+import { makeSessionFreezeRoutes } from 'dsh-session-freeze'
 import { FsmStore } from '../src/host/store.ts'
 import { makeFakeFreezeSide, type FakeFreezeSide } from './freeze-side-fixture.ts'
 
@@ -100,7 +101,9 @@ function setup(freezeEnabled: boolean) {
   // handler's own verdict instead of the NULL face's loud 500 — the gate
   // assertions below never consult it (403 fires before any face read/write).
   const side: FakeFreezeSide = makeFakeFreezeSide()
-  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled, freezeSide: side })
+  // freeze-out-fsm-1216 Phase B: /freeze + /wake mount from dsh-session-freeze.
+  const services = { store, dshHome: dir, maxRedisp: 3, freezeEnabled, freezeSide: side }
+  const routes = [...makeTaskFsmRoutes(services), ...makeSessionFreezeRoutes(freezeRouteDeps(services))]
   const byPath = (p: string): Route => {
     const route = routes.find((r) => r.path === p)
     if (route === undefined) throw new Error(`route missing: ${p}`)

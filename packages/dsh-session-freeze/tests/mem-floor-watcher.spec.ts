@@ -15,7 +15,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { performance } from 'node:perf_hooks'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { FsmStore } from '../src/host/store.ts'
+import { FsmStore } from '../../dsh-task-fsm/src/host/store.ts'
 import {
   DEFAULT_TIME_AXIS_MS, DEFAULT_WATCH_PERIOD_MS, MemFloorWatcher,
   MIN_WATCH_PERIOD_MS, READ_BUDGET_MS,
@@ -24,11 +24,11 @@ import type { MemFloorTickInfo } from '../src/host/mem-floor-watcher.ts'
 import type { FreezeOrderContext } from '../src/host/freeze-order.ts'
 import { TIER1_SIGNAL_NAME } from '../src/host/tier1-signal.ts'
 import type { KillState, KillTickInput } from '../src/host/reclaim-kill.ts'
-import type { ScopeDecl, TaskRecord } from '../src/core/schema.ts'
+import type { ScopeDecl, TaskRecord } from '../../dsh-task-fsm/src/core/schema.ts'
 import type { SessionClass } from '../src/host/freeze-permission.ts'
 import { defaultFreezeControl } from '../src/host/freeze-side.ts'
-import { makeFakeFreezeSide, type FakeFreezeSide } from './freeze-side-fixture.ts'
-import { EVENT_LABELS, EVENTS, cellFor } from '../src/core/table.ts'
+import { makeFakeFreezeSide, type FakeFreezeSide } from '../../dsh-task-fsm/tests/freeze-side-fixture.ts'
+import { EVENT_LABELS, EVENTS, cellFor } from '../../dsh-task-fsm/src/core/table.ts'
 
 const MB = 1024 ** 2
 const GB = 1024 ** 3

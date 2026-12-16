@@ -27,6 +27,18 @@
  * a candidate). A live holder with no flushed metrics row keeps
  * releaseMB 0 → ranks last (safe direction).
  *
+ * Queued exclusion (auto-repair linked-build 4b6c0d881, 2026-12-17): a
+ * metrics row is a RELEASED run — `peakWS_MB` describes a tree that has
+ * already unwound. When the pid's LATEST gate event in the history tail says
+ * it is queued right now (`waiting` / `tier1-hold`), that stale peak is not
+ * an estimate of what a kill frees: the 2026-12-16 linked build was killed
+ * mid-queue on the 1857.8MB stage-1 peak recorded 26 minutes earlier,
+ * freeing almost nothing while destroying a 33-minute build (signal death →
+ * `exit=1` → failure-class=unknown alert). So a metrics row whose pid is
+ * queued is not admitted; a live acquire (lock held, tree assembled) and a
+ * pid the history tail cannot see keep the pre-existing behaviour — the
+ * exclusion only fires on positive queue evidence (少杀不误杀方向不变).
+ *
  * Whitelist (#4): `killOrder` partitions first — git/gh/write shapes are
  * 恒人 and never enter the auto list; only the auto head is ever killed.
  *
@@ -461,8 +473,31 @@ function parseLiveAcquires(text: string, now: number): Map<number, { cmd: string
 }
 
 /**
+ * Parse history.log for each pid's LATEST gate event (file order = time
+ * order, tail window). Used by pool admission to tell a pid that is QUEUED
+ * right now (`waiting` / `tier1-hold` = it released its lock and sits in the
+ * queue) from one whose rows describe an assembled tree.
+ * @param text - the history tail already read for the live-acquire pass.
+ * @returns pid → last event token seen for that pid (e.g. `acquire`, `release`, `waiting`).
+ */
+function parseLatestGateEvent(text: string): Map<number, string> {
+  const latest = new Map<number, string>()
+  for (const line of text.split('\n')) {
+    const head = /^(\S+) (\S+) pid=(\d+)/.exec(line)
+    if (head === null) continue
+    const pid = Number(head[3])
+    if (!Number.isInteger(pid) || pid <= 0) continue
+    latest.set(pid, head[2])
+  }
+  return latest
+}
+
+/**
  * Assemble the kill pool from dsh 自账 only (protection #15): metrics
  * footprint rows ∪ history live acquires, deduped per pid, alive-filtered.
+ * A metrics row whose pid's latest gate event shows it queued (`waiting` /
+ * `tier1-hold`) is skipped — its peak describes an unwound tree (see the
+ * module header's queued-exclusion note).
  * @param deps - file seats, clock, attribution table and the liveness seam.
  * @returns the candidates (unpartitioned — `killOrder` splits auto/human).
  */
@@ -472,12 +507,19 @@ export function collectKillPool(deps: KillPoolDeps): KillCandidate[] {
   const isAlive = deps.isAlive ?? defaultIsAlive
   const metrics = parseMetrics(readTailSync(join(deps.dshHome, 'gate-run-metrics.jsonl'), TAIL_BYTES))
   const historyPath = resolveHistoryPath(env)
+  const historyText = historyPath === null ? '' : readTailSync(historyPath, TAIL_BYTES)
   const live = historyPath === null
     ? new Map<number, { cmd: string; heldMs: number }>()
-    : parseLiveAcquires(readTailSync(historyPath, TAIL_BYTES), now)
+    : parseLiveAcquires(historyText, now)
+  const latestEvent = parseLatestGateEvent(historyText)
 
   const byPid = new Map<number, KillCandidate>()
   for (const [pid, row] of metrics) {
+    // 排队中不入池（auto-repair linked-build 4b6c0d881）：最近事件 =
+    // waiting/tier1-hold = 已放锁在闸里等、树已解体——陈旧峰值不是现值，
+    // 杀之回收近零还整树摧毁在途作业；live（正持有）随后覆盖写入不受此跳过影响。
+    const event = latestEvent.get(pid)
+    if (event === 'waiting' || event === 'tier1-hold') continue
     byPid.set(pid, {
       pid,
       sessionId: deps.pidTable?.get(pid)?.sessionId ?? null,

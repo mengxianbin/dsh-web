@@ -11,7 +11,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { makeTaskFsmRoutes } from '../src/host/routes.ts'
+import { freezeRouteDeps, makeTaskFsmRoutes } from '../src/host/routes.ts'
+import { makeSessionFreezeRoutes } from 'dsh-session-freeze'
 import { FsmStore } from '../src/host/store.ts'
 
 const SCOPE = 'content/tech/ai/dsh'
@@ -69,7 +70,9 @@ async function call(route: Route, payload: unknown): Promise<{ status: number; b
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'fsm-refusal-'))
   const store = new FsmStore(join(dir, 'task-fsm-state.json'))
-  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true })
+  // freeze-out-fsm-1216 Phase B: /wake mounts from dsh-session-freeze.
+  const services = { store, dshHome: dir, maxRedisp: 3, freezeEnabled: true }
+  const routes = [...makeTaskFsmRoutes(services), ...makeSessionFreezeRoutes(freezeRouteDeps(services))]
   const byPath = (p: string): Route => {
     const route = routes.find((r) => r.path === p)
     if (route === undefined) throw new Error(`route missing: ${p}`)

@@ -13,6 +13,7 @@
     "dsh-remote-bridge": { "lines": 90.6, "statements": 85.22, "functions": 87.21, "branches": 80.87 },
     "dsh-remote-web-ui": { "lines": 74.92, "statements": 71.39, "functions": 68.9, "branches": 65.64 },
     "dsh-session-archive": { "lines": 73.32, "statements": 71.29, "functions": 59.25, "branches": 58.23 },
+    "dsh-session-freeze": { "lines": 88.83, "statements": 85.7, "functions": 89.43, "branches": 75.26 },
     "dsh-session-id": { "lines": 82.75, "statements": 78.12, "functions": 87.5, "branches": 75 },
     "dsh-skill-explorer": { "lines": 89.67, "statements": 88.3, "functions": 88.8, "branches": 82.41 },
     "dsh-ssh": { "lines": 72.58, "statements": 70.38, "functions": 71.38, "branches": 62.76 },

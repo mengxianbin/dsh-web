@@ -107,7 +107,9 @@ import {
 } from '@deepseek-ai/dsh-session'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import { z } from 'zod'
-import type { FsmFile, FreezeControl } from '../core/schema.ts'
+// type-only seam → FSM core schema (freeze-out-fsm-1216 Phase B: schema stays
+// in dsh-task-fsm; cut with the candidate-list re-route when the FSM dies).
+import type { FsmFile, FreezeControl } from 'dsh-task-fsm/src/core/schema.ts'
 
 /** The frozen dimension's whole value (§6.3 键①): `null` = not frozen. */
 export interface FrozenState {
