@@ -889,8 +889,12 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
       // Child index (件1): a live child's first event captures its header facts.
       noteHeader(sessionId, session.header)
       // Stall probes ride this same stream: turn boundaries open/close and
-      // every event refreshes a silence clock; the armed timer does the rest.
-      logStall(stall.onEvent(sessionId, event.type, typeof event.time === 'number' ? event.time : Date.now()))
+      // every non-ignorable event refreshes a silence clock; the armed timer
+      // does the rest. Side-band `ignorable` records (freeze/freeze-clear …)
+      // are not agent activity — passing the marker keeps the unfreeze race
+      // from clearing a stall the session never recovered from
+      // (unfreeze-stall-race-1216).
+      logStall(stall.onEvent(sessionId, event.type, typeof event.time === 'number' ? event.time : Date.now(), event.ignorable === true))
       armStall()
       // revive-recheck-1211 ④: an ask card that settled means the human's
       // answer is driving the session — void the parked decision rather than

@@ -202,13 +202,16 @@ export class StallTracker {
   /**
    * Feed one session event: `turn/end` closes the episode, `turn/start`
    * (re)opens it, every other event refreshes the silence clock (and ends a
-   * stalled episode — the silence that fired it is over).
+   * stalled episode — the silence that fired it is over). Side-band
+   * `ignorable` records (freeze/freeze-clear …) are not agent activity:
+   * they neither refresh the clock nor clear an episode (unfreeze-stall-race-1216).
    * @param sessionId - the session the event belongs to.
    * @param type - harness event type literal.
    * @param at - event timestamp (ms).
+   * @param ignorable - true when the event is side-band informational (`event.ignorable === true`).
    * @returns records to log (edge-triggered: clear lines only on a flip).
    */
-  onEvent(sessionId: string, type: string, at: number): StallRecord[] {
+  onEvent(sessionId: string, type: string, at: number, ignorable = false): StallRecord[] {
     const open = this.turns.get(sessionId)
     if (type === 'turn/end') {
       if (open === undefined) return []
@@ -231,6 +234,12 @@ export class StallTracker {
       this.seeded.delete(sessionId)
       return records
     }
+    // unfreeze-stall-race-1216: side-band informational records (`ignorable`,
+    // e.g. freeze/freeze-clear) are not agent activity — they must neither
+    // refresh the silence clock nor clear an episode. The 2026-12-16 race:
+    // the unfreeze record itself read as `activity`, clearing the stall and
+    // voiding an already-approved revive the same millisecond it fired.
+    if (ignorable) return []
     if (open === undefined) return []
     open.lastAt = at
     if (this.stalledTurns.delete(sessionId)) {
@@ -327,7 +336,8 @@ export class StallTracker {
    * turn, or disposal — and **disarmed when a new episode crosses**
    * ({@link sweep}), so a clear recorded before this decision can never veto
    * it. `decision 之后零新活动` and `stall 未 cleared` are the same fact here:
-   * any new activity clears the episode.
+   * any new non-ignorable activity clears the episode — side-band `ignorable`
+   * records never do (unfreeze-stall-race-1216).
    * @param sessionId - the session to inspect.
    * @returns whether a stall clear has been recorded for its current episode.
    */

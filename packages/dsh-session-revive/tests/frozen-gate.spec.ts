@@ -11,6 +11,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { makeFrozenSetReader } from '../src/fsm-frozen.ts'
+import { StallTracker } from '../src/stall.ts'
 import { ReviveV2Machine, type V2Record } from '../src/v2-machine.ts'
 import type { TranscriptFirstGate } from '../src/v2-transcript.ts'
 
@@ -85,6 +86,67 @@ describe('frozen gate — onReviveDecision defers with why=frozen and no attempt
     clock.value = T0 + RECHECK
     const released = m.releaseDue(clock.value)
     expect(kinds(released)).toContain('v2-attempt')
+  })
+
+  it('the unfreeze race: an ignorable freeze-clear record never voids the parked decision (unfreeze-stall-race-1216)', () => {
+    // ── Fixed shape (2026-12-16 for session-96873025 / session-1ca1a326) ──
+    const frozen = new Set(['session-s'])
+    const { m, clock } = machine(() => frozen)
+    greenPath(m)
+    const stall = new StallTracker(
+      { heartbeatGraceMs: 900_000, turnOpenStallMs: 1_800_000 },
+      () => undefined,
+      () => clock.value,
+    )
+    stall.seedTurn('session-s', T0)
+    clock.value = T0 + 40 * MIN
+    expect(stall.sweep(clock.value).some((record) => record.event === 'stall-detected')).toBe(true)
+    // An otherwise-open decision parks at the frozen gate (14:21:05 defer form).
+    m.onReviveDecision({ sessionId: 'session-s', at: clock.value, plannedAt: clock.value })
+    expect(kinds(m.releaseDue(clock.value))).toEqual(['v2-gate'])
+    expect(m.hasPending('session-s')).toBe(true)
+    // UNFREEZE: freeze-side appends its whole-state record (plugin namespace,
+    // `ignorable: true`) and the shell feeds it to the tracker like any event.
+    const unfreezeAt = clock.value + 1_000
+    const records = stall.onEvent('session-s', 'plugin:dsh-task-fsm/freeze', unfreezeAt, true)
+    // The race line: those records are what logStall feeds disposePending —
+    // zero records means nothing to void.
+    expect(records).toEqual([])
+    expect(m.hasPending('session-s')).toBe(true)
+    // First due wake after the freeze lifts: the decision releases.
+    frozen.delete('session-s')
+    clock.value = unfreezeAt + RECHECK
+    expect(kinds(m.releaseDue(clock.value))).toContain('v2-attempt')
+
+    // ── Pre-fix counterfactual: the same record read as `activity` ──
+    const frozen2 = new Set(['session-s'])
+    const { m: m2, clock: c2 } = machine(() => frozen2)
+    greenPath(m2)
+    const stall2 = new StallTracker(
+      { heartbeatGraceMs: 900_000, turnOpenStallMs: 1_800_000 },
+      () => undefined,
+      () => c2.value,
+    )
+    stall2.seedTurn('session-s', T0)
+    c2.value = T0 + 40 * MIN
+    stall2.sweep(c2.value)
+    m2.onReviveDecision({ sessionId: 'session-s', at: c2.value, plannedAt: c2.value })
+    m2.releaseDue(c2.value)
+    const racedAt = c2.value + 1_000
+    const raced = stall2.onEvent('session-s', 'plugin:dsh-task-fsm/freeze', racedAt, false)
+    expect(raced.map((record) => record.event)).toEqual(['stall-cleared'])
+    // The shell fed that record straight into disposePending: the approved
+    // revive was denied the same millisecond (14:21:11 → deny stall-cleared)…
+    c2.value = racedAt
+    expect(m2.disposePending('session-s', 'stall-cleared')).toEqual([
+      { kind: 'v2-gate', at: racedAt, sessionId: 'session-s', verdict: 'deny', why: 'stall-cleared' },
+    ])
+    expect(m2.hasPending('session-s')).toBe(false)
+    // …so even after the freeze lifts there is nothing left to release:
+    // the session waits for a human (the 49/62-minute windows).
+    frozen2.delete('session-s')
+    c2.value = racedAt + RECHECK
+    expect(m2.releaseDue(c2.value)).toEqual([])
   })
 
   it('an active session (empty frozen set) passes the gate untouched', () => {
