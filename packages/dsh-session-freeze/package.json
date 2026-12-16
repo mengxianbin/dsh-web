@@ -1,0 +1,56 @@
+{
+  "name": "dsh-session-freeze",
+  "version": "0.1.0",
+  "description": "Session freeze chain for DSH Web (freeze-out-fsm-1216): freeze-side session projection, dual-threshold mem-floor watcher, freeze ordering and reclaim kill — extracted out of dsh-task-fsm so the FSM deprecation does not take the freeze chain with it. Host-side only, no browser half, no npm release — install with `dsh plugin --profile <name> add link:<repo>/packages/dsh-task-fsm` (mounted from the fsm host entry).",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "./lib/types/dsh-session-freeze/src/index.d.ts",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "packageManager": "pnpm@11.24.0",
+  "license": "Apache-2.0",
+  "dsh": {
+    "engines": {
+      "dsh": ">=0.2.1-rc.3"
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./lib/types/dsh-session-freeze/src/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/**/*.js",
+    "lib/**/*.js.map",
+    "lib/**/*.d.ts",
+    "lib/**/*.d.ts.map",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && tsdown",
+    "watch": "tsdown --watch",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --pretty false",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "4.4.3"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh": ">=0.2.1-rc.3"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.0.5",
+    "@deepseek-ai/dsh-host-webserver": "^0.2.3-alpha.2",
+    "@deepseek-ai/dsh-session": "^0.2.1-rc.3",
+    "@deepseek-ai/dsh-session-projection": "^0.2.1-rc.3",
+    "@types/node": "^22.20.0",
+    "tsdown": "^0.22.2",
+    "typescript": "^6.0.3",
+    "vite-tsconfig-paths": "^6.1.1",
+    "vitest": "^4.1.8"
+  }
+}

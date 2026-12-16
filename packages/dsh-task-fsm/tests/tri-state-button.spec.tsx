@@ -52,7 +52,8 @@ import { FsmTriStateButton, ROW_ERROR_DISMISS_MS } from '../src/client/FsmTriSta
 import { FsmFreezeMark } from '../src/client/FsmFreezeMark.tsx'
 import { resetFsmLookup } from '../src/client/api.ts'
 import { resetSummaryStore } from '../src/client/freezeSummary.ts'
-import { makeTaskFsmRoutes } from '../src/host/routes.ts'
+import { freezeRouteDeps, makeTaskFsmRoutes } from '../src/host/routes.ts'
+import { makeSessionFreezeRoutes } from 'dsh-session-freeze'
 import { FsmStore } from '../src/host/store.ts'
 import { makeFakeFreezeSide, type FakeFreezeSide } from './freeze-side-fixture.ts'
 import { installSummary } from './summary-fixture.ts'
@@ -133,7 +134,9 @@ function serveReal(): RealServer {
   const statePath = join(dir, 'task-fsm-state.json')
   const store = new FsmStore(statePath)
   const side = makeFakeFreezeSide()
-  const routes = makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true, freezeSide: side })
+  // freeze-out-fsm-1216 Phase B: /freeze + /wake mount from dsh-session-freeze.
+  const services = { store, dshHome: dir, maxRedisp: 3, freezeEnabled: true, freezeSide: side }
+  const routes = [...makeTaskFsmRoutes(services), ...makeSessionFreezeRoutes(freezeRouteDeps(services))]
   fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
     const u = String(url)
     const path = u.split('?')[0] ?? u

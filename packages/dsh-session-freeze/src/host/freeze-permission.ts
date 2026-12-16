@@ -26,7 +26,8 @@
  */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { TaskRecord } from '../core/schema.ts'
+// type-only seam → FSM core schema (freeze-out-fsm-1216 Phase B).
+import type { TaskRecord } from 'dsh-task-fsm/src/core/schema.ts'
 
 /** Session class — structural mirror of dsh-session-dispatch `SessionClass` (routes.ts). */
 export type SessionClass = 'human' | 'bot-boss' | 'bot-worker'

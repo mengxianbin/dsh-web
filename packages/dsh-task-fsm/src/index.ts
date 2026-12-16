@@ -14,15 +14,17 @@ import z from 'schemastery'
 import { mountOnce } from './mount-once.ts'
 import { resolveDshHome } from './dsh-home.ts'
 import { FsmStore, defaultFsmPath } from './host/store.ts'
-import { makeTaskFsmRoutes } from './host/routes.ts'
+import { freezeRouteDeps, makeTaskFsmRoutes } from './host/routes.ts'
 import { ArchiveLeg } from './host/archive-leg.ts'
-import { applyLegacyStrip, createFreezeSide } from './host/freeze-side.ts'
+// freeze-out-fsm-1216 Phase B: the freeze chain lives in dsh-session-freeze
+// (one-way runtime edge old→new; mounted here next to the fsm routes).
 import {
+  applyLegacyStrip, createFreezeSide,
+  buildPidSessionTable, fetchShellEntries,
   DEFAULT_TIME_AXIS_MS, DEFAULT_WATCH_PERIOD_MS,
-  MemFloorWatcher,
-} from './host/mem-floor-watcher.ts'
-import { buildPidSessionTable, fetchShellEntries } from './host/pid-session-map.ts'
-import { reclaimKillTick } from './host/reclaim-kill.ts'
+  MemFloorWatcher, makeSessionFreezeRoutes,
+  reclaimKillTick,
+} from 'dsh-session-freeze'
 
 /**
  * Structural view of the host session controller's list face — the §6.6.3
@@ -119,7 +121,10 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
     // （触发① E18 在 transition 路由内原子补发，触发②③ 走本腿 POST archive；
     // actor = 渠道名 fsm-host、seal 红不 force、失败留痕不回滚）。
     const leg = parsed.archiveLeg === false ? undefined : new ArchiveLeg()
-    const routes = makeTaskFsmRoutes({ store, dshHome, maxRedisp: parsed.maxRedisp ?? 3, freezeEnabled: parsed.sessionFreezeEnabled ?? true, freezeSide, ...(leg === undefined ? {} : { leg }) })
+    const services = { store, dshHome, maxRedisp: parsed.maxRedisp ?? 3, freezeEnabled: parsed.sessionFreezeEnabled ?? true, freezeSide, ...(leg === undefined ? {} : { leg }) }
+    // freeze-out-fsm-1216 Phase B: the two human endpoints mount from
+    // dsh-session-freeze (same /api/task-fsm/* paths — client zero-change).
+    const routes = [...makeTaskFsmRoutes(services), ...makeSessionFreezeRoutes(freezeRouteDeps(services))]
     const disposers = routes.map((route) => ctx.webServer.register({ ...route, auth: 'anonymous' }))
     // §6.4 双阈值扳机 (freeze-reclaim-phase2-1127 + Phase-3 细化批 §6.6):
     // bounded watcher; period clamped ≥10s inside the class (D1 拍频), reads

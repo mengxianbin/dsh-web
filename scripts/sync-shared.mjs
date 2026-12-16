@@ -148,7 +148,9 @@ const MANIFEST = [
     file: 'kill-audit.ts',
     source: 'shared/host/kill-audit.ts',
     targets: [
-      'packages/dsh-task-fsm/src/host/kill-audit.ts',
+      // freeze-out-fsm-1216 Phase B: the kill-audit face moved with the
+      // reclaim-kill leg into the freeze package (dsh-task-fsm copy retired).
+      'packages/dsh-session-freeze/src/host/kill-audit.ts',
       'packages/dsh-update/src/kill-audit.ts',
     ],
   },
