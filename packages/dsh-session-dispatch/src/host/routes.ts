@@ -122,7 +122,7 @@ export interface DispatchBindingStore {
  * plugin stays decoupled from the session-controller package's version.
  */
 export interface DispatchSessionApi {
-  create(request: { workspaceId?: string; agentPreset?: string }): Promise<{ sessionId: string }>
+  create(request: { workspaceId?: string; agentPreset?: string; extensions?: Readonly<Record<string, string>> }): Promise<{ sessionId: string }>
   rename(request: { sessionId: string; title: string }): Promise<unknown>
   prompt(
     request: { requestId: string; sessionId: string; mode: 'queue' | 'steer'; content: readonly { type: 'text'; text: string }[] },
@@ -554,6 +554,9 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
           const created = await services.sessions.create({
             workspaceId,
             ...(mode === undefined ? {} : { agentPreset: mode }),
+            // Business layer owns the key name: the binding rides the new
+            // Session's extension area, never a protocol field (ext-area-1217).
+            ...(taskRef === undefined ? {} : { extensions: { taskRef } }),
           })
           sessionId = created.sessionId
           // S1: transition E1 带 payload.sessionId —— fsm.ts:102 的既有 sessionId
