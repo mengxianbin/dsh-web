@@ -33,6 +33,23 @@ function lastDecision(records: PolicyRecord[]): DecisionRecord {
   return list[list.length - 1]
 }
 
+/** Wall-suspend a session on a known route (the folded header of the failing request). */
+function wall(
+  p: RevivalPolicy,
+  sessionId: string,
+  at: number,
+  provider: string,
+  opts: { retryAfterMs?: number; withRoute?: boolean } = {},
+): void {
+  p.onError({
+    sessionId,
+    code: 'QUOTA',
+    at,
+    ...(opts.retryAfterMs === undefined ? {} : { providerRetryAfterMs: opts.retryAfterMs }),
+    ...(opts.withRoute === false ? {} : { route: { provider, model: `${provider}-model` } }),
+  })
+}
+
 describe('rolling revival quota (4h x 4, per chain)', () => {
   it('four revives inside the window exhaust the can, the window slides, and chains stay independent', () => {
     const p = policy()
@@ -76,8 +93,8 @@ describe('rolling revival quota (4h x 4, per chain)', () => {
 describe('wall-class codes (zero consumption + suspension)', () => {
   it('records a zero-consumption suspension until resetsAt and releases after it', () => {
     const p = policy()
-    const wall = lastDecision(p.onError({ sessionId: 'A', code: 'QUOTA', at: T0, providerRetryAfterMs: 60_000 }))
-    expect(wall).toMatchObject({
+    const wallDecision = lastDecision(p.onError({ sessionId: 'A', code: 'QUOTA', at: T0, providerRetryAfterMs: 60_000 }))
+    expect(wallDecision).toMatchObject({
       action: 'skip',
       reason: 'wall-class',
       quotaUsed: 0,
@@ -310,9 +327,9 @@ describe('1M context watermark', () => {
 describe('detection and lifecycle edges', () => {
   it('observes wall and other codes without consuming, and other codes never suspend', () => {
     const p = policy()
-    const wall = p.onError({ sessionId: 'w', code: 'INVALID_REQUEST', at: T0 })
-    expect(wall[0]).toMatchObject({ kind: 'detect', cls: 'wall', code: 'INVALID_REQUEST' })
-    expect(lastDecision(wall)).toMatchObject({ action: 'skip', reason: 'wall-class' })
+    const wallRecords = p.onError({ sessionId: 'w', code: 'INVALID_REQUEST', at: T0 })
+    expect(wallRecords[0]).toMatchObject({ kind: 'detect', cls: 'wall', code: 'INVALID_REQUEST' })
+    expect(lastDecision(wallRecords)).toMatchObject({ action: 'skip', reason: 'wall-class' })
     expect(p.snapshot(T0).suspended).toBe(1)
     // A non-revive, non-wall code is observed and skipped with no suspension.
     const other = p.onError({ sessionId: 'o', code: 'PI_AI_ERROR', at: T0 })
@@ -401,23 +418,6 @@ describe('stop causes (design §7: max-tokens / durability-flush)', () => {
 })
 
 describe('墙随路由走: a model/selection releases a wall suspension (拍板⑩)', () => {
-  /** Wall-suspend a session on a known route (the folded header of the failing request). */
-  function wall(
-    p: RevivalPolicy,
-    sessionId: string,
-    at: number,
-    provider: string,
-    opts: { retryAfterMs?: number; withRoute?: boolean } = {},
-  ): void {
-    p.onError({
-      sessionId,
-      code: 'QUOTA',
-      at,
-      ...(opts.retryAfterMs === undefined ? {} : { providerRetryAfterMs: opts.retryAfterMs }),
-      ...(opts.withRoute === false ? {} : { route: { provider, model: `${provider}-model` } }),
-    })
-  }
-
   it('切走 → 挂起解除且计 1 次额度 (a future resetsAt does not block the release)', () => {
     const p = policy()
     wall(p, 'A', T0, 'deepseek', { retryAfterMs: 60_000 }) // resetsAt = T0+60s, still in the future
@@ -755,6 +755,127 @@ describe('件3 案 A — turn-open-stall crossing sends through the ruled gates'
     expect(p.onStall({ sessionId: 'c1', at: T0, origin: 'subagent' })[0]).toMatchObject({
       kind: 'detect',
       origin: 'subagent',
+    })
+  })
+})
+
+// ── quota-wall-revive-1217 · design §4.2 规则三/四 (拍板账⑯, 2026-12-17) ──
+
+describe('§4.2 规则三 — 同线路成功轮解墙 (quota-wall-revive-1217)', () => {
+  const routeA = { provider: 'deepseek', model: 'deepseek-v4-pro' }
+
+  it('正态: same-route success releases the QUOTA wall and re-enters decide with the original code', () => {
+    const p = policy()
+    // The user-reported shape: QUOTA wall, provider gave no reset moment (+∞).
+    expect(lastDecision(p.onError({ sessionId: 'A', code: 'QUOTA', at: T0, route: routeA }))).toMatchObject({
+      action: 'skip',
+      reason: 'wall-class',
+      resetsAt: null,
+      quotaUsed: 0, // 判据③-②: QUOTA stays a zero-consumption wall class
+    })
+    expect(p.snapshot(T0).suspended).toBe(1)
+
+    // B completes a turn on the EXACT same route: the provider answered, so
+    // the quota A hit on that route is proven back (规则三, route scope).
+    const released = p.onSuccess('B', T0 + MIN, routeA)
+    expect(released).toContainEqual(
+      expect.objectContaining({
+        kind: 'log',
+        event: 'wall-success-release',
+        sessionId: 'A',
+        detail: expect.objectContaining({ releasedCode: 'QUOTA', by: 'B', route: routeA }),
+      }),
+    )
+    expect(lastDecision(released)).toMatchObject({
+      action: 'revive',
+      reason: 'ok',
+      sessionId: 'A',
+      chainId: 'A',
+      quotaUsed: 1, // the can still counts: a release is a candidate, not a free pass
+      quotaLimit: 4,
+    })
+    expect(p.snapshot(T0 + MIN).suspended).toBe(0)
+  })
+
+  it('反态: another provider/model (or a route missing one field) releases nothing — fail-closed compare', () => {
+    const p = policy()
+    p.onError({ sessionId: 'A', code: 'QUOTA', at: T0, route: routeA })
+    const otherModel = p.onSuccess('B', T0 + MIN, { provider: 'deepseek', model: 'other-model' })
+    expect(otherModel).not.toContainEqual(expect.objectContaining({ event: 'wall-success-release' }))
+    const otherProvider = p.onSuccess('B', T0 + 2 * MIN, { provider: 'mimo', model: 'deepseek-v4-pro' })
+    expect(otherProvider).not.toContainEqual(expect.objectContaining({ event: 'wall-success-release' }))
+    const missingModel = p.onSuccess('B', T0 + 3 * MIN, { provider: 'deepseek' })
+    expect(missingModel).not.toContainEqual(expect.objectContaining({ event: 'wall-success-release' }))
+    expect(p.snapshot(T0 + 3 * MIN).suspended).toBe(1) // the hold stands until real evidence arrives
+  })
+
+  it('干烧防线 (判据③): untouched gates still bind the re-entry — breaker trips, nothing is sent', () => {
+    expect(WALL_CODES).toContain('QUOTA') // QUOTA never left the wall list
+    const p = policy()
+    // A revived just now and immediately hit the wall again.
+    expect(lastDecision(p.onError({ sessionId: 'A', code: 'TRANSPORT', at: T0 }))).toMatchObject({ action: 'revive' })
+    p.onError({ sessionId: 'A', code: 'QUOTA', at: T0 + MIN, route: routeA })
+    // Released 2 min after the revival: the 10-min breaker still binds the
+    // re-entry → trip + skip, the nudge is never sent (no bypass, no burn).
+    const released = p.onSuccess('B', T0 + 2 * MIN, routeA)
+    expect(released).toContainEqual(expect.objectContaining({ kind: 'breaker', event: 'trip', sessionId: 'A' }))
+    expect(lastDecision(released)).toMatchObject({ action: 'skip', reason: 'breaker-trip' })
+    expect(p.snapshot(T0 + 2 * MIN).suspended).toBe(0) // released, then stopped by the breaker
+  })
+})
+
+describe('§4.2 规则四 — resetsAt 到期经 wake 通路自动重入 (quota-wall-revive-1217)', () => {
+  it('正态: the wake deadline arms at the wall; expiry re-enters decide with the original code', () => {
+    const p = policy()
+    p.onError({
+      sessionId: 'A',
+      code: 'QUOTA',
+      at: T0,
+      providerRetryAfterMs: 60_000,
+      route: { provider: 'deepseek', model: 'deepseek-v4-pro' },
+    })
+    expect(p.nextWakeAt()).toBe(T0 + 60_000) // the host's ONE timer now covers the wall too
+    expect(p.releaseDue(T0 + 59_999)).toEqual([]) // not yet: the hold stands
+    expect(p.snapshot(T0 + 59_999).suspended).toBe(1)
+
+    const expired = p.releaseDue(T0 + 60_000)
+    expect(expired).toContainEqual(
+      expect.objectContaining({
+        kind: 'log',
+        event: 'wall-expired',
+        sessionId: 'A',
+        detail: expect.objectContaining({ code: 'QUOTA', resetsAt: T0 + 60_000 }),
+      }),
+    )
+    expect(lastDecision(expired)).toMatchObject({ action: 'revive', sessionId: 'A', chainId: 'A', quotaUsed: 1 })
+    expect(p.snapshot(T0 + 60_000).suspended).toBe(0)
+    expect(p.nextWakeAt()).toBeNull()
+  })
+
+  it('反态: an unknown-reset (+∞) wall never enters the tick — no expiry without evidence', () => {
+    const p = policy()
+    p.onError({ sessionId: 'A', code: 'QUOTA', at: T0 }) // no provider reset moment
+    expect(p.nextWakeAt()).toBeNull()
+    expect(p.releaseDue(T0 + 365 * 24 * 60 * MIN)).toEqual([])
+    expect(p.snapshot(T0 + 365 * 24 * 60 * MIN).suspended).toBe(1)
+  })
+
+  it('干烧防线 (判据③): an expired wall whose can is full parks as quota-exhausted — no send', () => {
+    const p = policy()
+    for (const min of [0, 16, 32, 48]) {
+      // 16 min spacing: past the breaker, outside the 15 min wave window.
+      expect(lastDecision(p.onError({ sessionId: 'A', code: 'TRANSPORT', at: T0 + min * MIN }))).toMatchObject({
+        action: 'revive',
+      })
+    }
+    p.onError({ sessionId: 'A', code: 'QUOTA', at: T0 + 64 * MIN, providerRetryAfterMs: 60_000 })
+    const expired = p.releaseDue(T0 + 64 * MIN + 60_000)
+    expect(expired).toContainEqual(expect.objectContaining({ kind: 'log', event: 'wall-expired', sessionId: 'A' }))
+    expect(lastDecision(expired)).toMatchObject({
+      action: 'skip',
+      reason: 'quota-exhausted',
+      quotaUsed: 4,
+      quotaLimit: 4,
     })
   })
 })

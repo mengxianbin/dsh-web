@@ -612,29 +612,87 @@ export class MemFloorWatcher {
   }
 
   /**
+   * 占空去重的红拍告警（B 腿, freeze-tier1-nofire-1217）: fires on a *state
+   * change* only — a 10s tick repeating the same broken state must not flood
+   * the host log, and a successful red tick clears the state so a later,
+   * different failure warns again.
+   */
+  private redWarnState = ''
+
+  private warnRed(state: string, message: string): void {
+    if (this.redWarnState === state) return
+    this.redWarnState = state
+    console.warn(`[task-fsm] mem-floor 档1 红拍异常（fail-open，下拍重试）：${message}`)
+  }
+
+  /**
+   * §5.4 留痕 for ONE red tick — every red tick appends exactly one line:
+   * `stop-red` when the cancel actually ran, `stop-red-skip` when it did not
+   * (seam absent / no running / seam throw, `detail` names which). 零足迹 =
+   * 归因盲区（freeze-tier1-nofire-1217 A 腿）：红腿即使什么也没做也必须可读。
+   * @param free - this tick's free reading (bytes).
+   * @param action - `stop-red` (ran) or `stop-red-skip` (did not run).
+   * @param targets - session ids the cancel targeted (empty on a skip).
+   * @param detail - skip/error discriminator for the 复盘 read.
+   */
+  private auditRed(
+    free: number,
+    action: 'stop-red' | 'stop-red-skip',
+    targets: readonly string[],
+    detail?: string,
+  ): void {
+    recordReclaimAudit(this.dshHome, {
+      ts: new Date(this.now()).toISOString(),
+      action,
+      reason: 'mem-reclaim:hard-floor',
+      tier: 'tier1-red',
+      freeMb: Math.round(free / MB),
+      targets,
+      ...(detail === undefined ? {} : { detail }),
+    })
+  }
+
+  /**
    * 档1 红（当拍即红）: cancel every session with an open turn, once per tick
    * while free sits under the enter line. Best-effort by construction — no
-   * seam configured = audit only; a throwing seam fails open (next tick
-   * retries). The §5.4 line carries free/targets for the 复盘 read.
+   * seam configured / no running turn / a throwing seam all fail open (next
+   * tick retries), and each of those branches now leaves its own §5.4 line
+   * (A 腿) plus a state-change-deduped console warn (B 腿), so 「红拍到底做
+   * 了什么」 is answerable from the audit alone.
    * @param free - this tick's free reading (bytes, for the audit payload).
    */
   private fireRedCancel(free: number): void {
     const cancel = this.cancelRunning
-    if (cancel === undefined) return
+    if (cancel === undefined) {
+      // 降级面（无缝）也是一次红拍 → 留痕，不再静默 return。
+      this.auditRed(free, 'stop-red-skip', [], 'skip=cancel-seam-absent')
+      return
+    }
+    let running: string[]
     try {
-      const running = [...this.readOrderContextSafe().running]
-      if (running.length === 0) return
+      // 直读（不走 readOrderContextSafe）：读面抛错要与「真没有在跑」分开记，
+      // 否者两者都塌缩成 skip=no-running，归因面又是一片白。
+      running = [...this.readOrderContext().running]
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.auditRed(free, 'stop-red-skip', [], `error=read-order-context: ${message}`)
+      this.warnRed(`order-context:${message}`, `读排序数据面抛错：${message}`)
+      return
+    }
+    if (running.length === 0) {
+      // 生产命中面（R1）：running 恒空 → 早退，但这一拍仍然留痕。
+      this.auditRed(free, 'stop-red-skip', [], 'skip=no-running')
+      return
+    }
+    try {
       cancel(running)
-      recordReclaimAudit(this.dshHome, {
-        ts: new Date(this.now()).toISOString(),
-        action: 'stop-red',
-        reason: 'mem-reclaim:hard-floor',
-        tier: 'tier1-red',
-        freeMb: Math.round(free / MB),
-        targets: running,
-      })
-    } catch {
+      this.auditRed(free, 'stop-red', running)
+      this.redWarnState = ''
+    } catch (error) {
       // fail-open: a synchronous seam throw never breaks the tick; next tick retries.
+      const message = error instanceof Error ? error.message : String(error)
+      this.auditRed(free, 'stop-red-skip', [], `error=cancel-seam: ${message}`)
+      this.warnRed(`cancel:${message}`, `cancel 缝同步抛错：${message}`)
     }
   }
 

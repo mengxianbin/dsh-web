@@ -12,7 +12,8 @@
  *
  * Failure direction: an unwritable audit never blocks the action it logs
  * (appendFileSync wrapped; the kill/stop decisions are already made by the
- * time this runs — losing a line costs 复盘, never availability).
+ * time this runs — losing a line costs 复盘, never availability). The loss is
+ * reported loud on the host console instead of vanishing (freeze-tier1-nofire-1217 R2).
  * @module dsh-task-fsm/host/reclaim-audit
  */
 import { appendFileSync } from 'node:fs'
@@ -28,8 +29,12 @@ export type ReclaimReason = 'mem-reclaim:soft-floor' | 'mem-reclaim:hard-floor' 
 export interface ReclaimAuditEntry {
   /** ISO timestamp of the action. */
   readonly ts: string
-  /** What ran: tier-1 red stop, tier-2 kill, the K=3 escalation, or an identity-gate exclusion (pid 撞号 → 没杀). */
-  readonly action: 'stop-red' | 'kill' | 'escalate' | 'skip-mismatch'
+  /**
+   * What ran: tier-1 red stop, a red tick that stopped nothing (seam absent /
+   * no running / seam throw — freeze-tier1-nofire-1217), tier-2 kill, the K=3
+   * escalation, or an identity-gate exclusion (pid 撞号 → 没杀).
+   */
+  readonly action: 'stop-red' | 'stop-red-skip' | 'kill' | 'escalate' | 'skip-mismatch'
   /** §5.2 reason code (machine/human distinguishable). */
   readonly reason: ReclaimReason
   /** Tier label for the 复盘 read. */
@@ -51,7 +56,10 @@ export interface ReclaimAuditEntry {
 export function recordReclaimAudit(dshHome: string, entry: ReclaimAuditEntry): void {
   try {
     appendFileSync(join(dshHome, RECLAIM_AUDIT_NAME), `${JSON.stringify(entry)}\n`, 'utf8')
-  } catch {
-    // 复盘 line lost — never propagate into the tick/kill path.
+  } catch (error) {
+    // 复盘 line lost — never propagate into the tick/kill path, but the loss
+    // itself must be loud (freeze-tier1-nofire-1217 R2): a silently-swallowed
+    // write face is exactly how a whole action class went zero-footprint.
+    console.error(`[task-fsm] reclaim-audit line LOST action=${entry.action} tier=${entry.tier}: ${error instanceof Error ? error.message : String(error)}`)
   }
 }
