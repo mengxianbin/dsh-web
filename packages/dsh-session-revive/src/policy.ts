@@ -131,6 +131,23 @@ export const BOOT_SWEEP_CODE = 'boot-sweep'
  */
 export const STALL_CODE = 'turn-open-stall'
 
+/**
+ * Synthetic decision code for a §4.2 规则三 (quota-wall-revive-1217) wall
+ * release: a **same-route successful turn** proved the quota recovered, so
+ * every wall opened on that route re-enters decide. Not a stop cause — the
+ * nudge stays the plain continue — and the wave probe never sees it (a
+ * success is not a network error), so it cannot open or join a wave.
+ */
+export const ROUTE_RECOVERED_CODE = 'route-recovered'
+
+/**
+ * Synthetic decision code for a §4.2 规则四 (quota-wall-revive-1217)
+ * `resetsAt` expiry: the provider-stated reset moment passed and the wake
+ * timer re-enters decide with the original wall cause when known. Only used
+ * as a fallback when no cause was folded onto the wall state.
+ */
+export const WALL_EXPIRED_CODE = 'wall-expired'
+
 /** Every structured line the policy or shell can produce. */
 export type PolicyRecord = DetectRecord | DecisionRecord | BreakerRecord | WaveRecord | StateRecord | LogRecord
 
@@ -165,6 +182,13 @@ interface SessionState {
    * cannot prove the provider left the walled route, so the hold stands.
    */
   wallRoute?: { provider: string; model?: string }
+  /**
+   * The failure code that opened the current wall (§4.2 规则三/四): decide
+   * re-enters with this exact code when a same-route success or a `resetsAt`
+   * expiry releases the hold, so the evidence line names the original cause
+   * (e.g. QUOTA). Cleared together with `suspendedUntil`.
+   */
+  wallCode?: string
   /** Latest folded watermark: inputTokens + cacheReadTokens of the last usage seen. */
   contextTokens?: number
 }
@@ -175,6 +199,11 @@ interface WaveState {
   lastErrorAt: number
   /** Sessions held by this wave: sessionId -> heldAt, released in that order. */
   held: Map<string, number>
+}
+
+/** `provider/model` label for wall-route evidence lines (route match and release). */
+function routeLabel(route: { provider: string; model?: string }): string {
+  return route.model === undefined ? route.provider : `${route.provider}/${route.model}`
 }
 
 /**
@@ -302,11 +331,27 @@ export class RevivalPolicy {
    * A turn ended without an error: the session demonstrably runs, so a wall
    * suspension and a wave hold both lose their subject and are cleared; the
    * self-learning trail's pending sample (if any) decides recovered (拍板⑭).
+   *
+   * §4.2 规则三 (quota-wall-revive-1217): a success also releases **every
+   * wall opened on the same route** — the success rode that provider+model,
+   * so the provider's quota for it is proven back (2026-11-01 "不烧重试"
+   * ruling extended from session scope to route scope). Route compare is
+   * exact on provider **and** model (fail-closed: an absent route on either
+   * side proves nothing and releases nothing). Each released wall re-enters
+   * `decide` with its **original** failure code through the untouched gate
+   * chain — this method only produces candidates, never sends (判据③
+   * 干烧防线: no bypass, no second frequency control).
    * @param sessionId - the session that completed a turn.
    * @param at - event timestamp.
+   * @param route - provider/model the successful request used (folded from
+   *   the session's request header); absent = own holds only, as before.
    * @returns records to log (clears and/or self-learning verdicts; empty when neither applies).
    */
-  onSuccess(sessionId: string, at: number): PolicyRecord[] {
+  onSuccess(
+    sessionId: string,
+    at: number,
+    route?: { provider: string; model?: string },
+  ): PolicyRecord[] {
     const learn = this.selfLearn.onSuccess(sessionId, at)
     const records: PolicyRecord[] = []
     const state = this.states.get(sessionId)
@@ -315,12 +360,35 @@ export class RevivalPolicy {
       if (state.suspendedUntil !== undefined) {
         state.suspendedUntil = undefined
         state.wallRoute = undefined
+        state.wallCode = undefined
         cleared.push('suspended')
       }
       if (this.dropHeld(sessionId)) cleared.push('held')
       if (cleared.length > 0) {
         this.counters.cleared += 1
         records.push({ kind: 'state', at, sessionId, event: 'clear', cleared })
+      }
+    }
+    if (route !== undefined) {
+      for (const [peerId, peer] of this.states.entries()) {
+        if (peerId === sessionId) continue
+        if (peer.suspendedUntil === undefined) continue
+        if (peer.wallRoute === undefined) continue
+        if (peer.wallRoute.provider !== route.provider || peer.wallRoute.model !== route.model) continue
+        const releasedCode = peer.wallCode ?? ROUTE_RECOVERED_CODE
+        peer.suspendedUntil = undefined
+        peer.wallRoute = undefined
+        peer.wallCode = undefined
+        this.counters.cleared += 1
+        records.push({ kind: 'state', at, sessionId: peerId, event: 'clear', cleared: ['suspended'] })
+        records.push({
+          kind: 'log',
+          at,
+          event: 'wall-success-release',
+          sessionId: peerId,
+          detail: { releasedCode, by: sessionId, route },
+        })
+        records.push(...this.decide({ sessionId: peerId, code: releasedCode, at, allowWaveHold: false }))
       }
     }
     records.push(...this.learnRecords(learn))
@@ -407,6 +475,7 @@ export class RevivalPolicy {
           : Number.POSITIVE_INFINITY
       const state = this.stateOf(sessionId)
       state.suspendedUntil = Math.max(state.suspendedUntil ?? Number.NEGATIVE_INFINITY, stated)
+      state.wallCode = code
       // 拍板⑩ 墙随路由走: remember which route this wall hit so a later
       // `model/selection` can prove the provider left it. A header-less wall
       // cannot have changed route (no new request ran), so a known route sticks.
@@ -503,8 +572,6 @@ export class RevivalPolicy {
     this.selfLearn.onRouteChange(sessionId)
     const state = this.states.get(sessionId)
     if (state === undefined || state.suspendedUntil === undefined) return []
-    const routeLabel = (route: { provider: string; model?: string }): string =>
-      route.model === undefined ? route.provider : `${route.provider}/${route.model}`
     const selection = model === undefined ? provider : `${provider}/${model}`
     const wallRoute = state.wallRoute
     if (wallRoute === undefined || wallRoute.provider === provider) {
@@ -531,6 +598,7 @@ export class RevivalPolicy {
     const resetsAt = state.suspendedUntil === Number.POSITIVE_INFINITY ? null : state.suspendedUntil
     state.suspendedUntil = undefined
     state.wallRoute = undefined
+    state.wallCode = undefined
     const cleared = ['suspended']
     if (this.dropHeld(sessionId)) cleared.push('held')
     this.counters.cleared += 1
@@ -598,6 +666,7 @@ export class RevivalPolicy {
       }
       state.suspendedUntil = undefined
       state.wallRoute = undefined
+      state.wallCode = undefined
     }
 
     // 1M watermark: the sweep folds the orphan's last observed usage before
@@ -631,7 +700,11 @@ export class RevivalPolicy {
 
   /**
    * Absolute ms timestamp of the earliest wave whose held set still waits for
-   * cooldown, or null when nothing is pending. The host arms one timer to it.
+   * cooldown **or** the earliest finite wall `suspendedUntil` (§4.2 规则四,
+   * quota-wall-revive-1217) — the host arms one timer to the min of both, so
+   * a `resetsAt` expiry re-enters decide with no new timer or cadence.
+   * `Infinity` walls never appear here (no expiry semantics; they wait for a
+   * same-route success, 拍板⑩ route change, or restart).
    */
   nextWakeAt(): number | null {
     let earliest: number | null = null
@@ -640,18 +713,26 @@ export class RevivalPolicy {
       const deadline = wave.lastErrorAt + WAVE_COOLDOWN_MS
       if (earliest === null || deadline < earliest) earliest = deadline
     }
+    for (const state of this.states.values()) {
+      const until = state.suspendedUntil
+      if (until === undefined || !Number.isFinite(until)) continue
+      if (earliest === null || until < earliest) earliest = until
+    }
     return earliest
   }
 
   /**
-   * Release every wave whose cooldown has elapsed. Released sessions re-run
-   * the full decision checks at release time (breaker, suspension, watermark,
-   * quota) but never re-enter a hold — the quiet period is what released them.
+   * Release every wave whose cooldown has elapsed, and every finite wall
+   * whose `resetsAt` passed (§4.2 规则四). Released sessions re-run the full
+   * decision checks at release time (breaker, suspension, watermark, quota)
+   * but never re-enter a hold — the quiet period / the stated reset is what
+   * released them. An expired wall re-enters `decide` with its **original**
+   * failure code so the evidence names the original cause.
    * @param at - the release timestamp (host passes the timer's firing time).
    */
   releaseDue(at: number): PolicyRecord[] {
     const records: PolicyRecord[] = []
-    for (const [cause, wave] of [...this.waves.entries()]) {
+    for (const [cause, wave] of this.waves.entries()) {
       if (wave.held.size === 0) continue
       if (at - wave.lastErrorAt < WAVE_COOLDOWN_MS) continue
       const entries = [...wave.held.entries()].sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]))
@@ -661,6 +742,16 @@ export class RevivalPolicy {
       for (const [sessionId] of entries) {
         records.push(...this.decide({ sessionId, code: cause, at, allowWaveHold: false }))
       }
+    }
+    for (const [sessionId, state] of this.states.entries()) {
+      const until = state.suspendedUntil
+      if (until === undefined || !Number.isFinite(until) || until > at) continue
+      const expiredCode = state.wallCode ?? WALL_EXPIRED_CODE
+      delete state.suspendedUntil
+      delete state.wallRoute
+      delete state.wallCode
+      records.push({ kind: 'log', at, event: 'wall-expired', sessionId, detail: { resetsAt: until, code: expiredCode } })
+      records.push(...this.decide({ sessionId, code: expiredCode, at, allowWaveHold: false }))
     }
     return records
   }
@@ -898,6 +989,7 @@ export class RevivalPolicy {
       }
       state.suspendedUntil = undefined
       state.wallRoute = undefined
+      state.wallCode = undefined
     }
 
     // 1M watermark: park with evidence; an unknown watermark (no usage seen

@@ -955,7 +955,17 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
           // Stop cause (design §7.2): the provider answered — the turn ran to
           // the output ceiling — so a stale wall loses its subject first; the
           // truncation then enters the same revival account as a death.
-          for (const record of policy.onSuccess(sessionId, at)) log(record)
+          // §4.2 规则三 (quota-wall-revive-1217): the answered turn carries its
+          // route, so same-route walls release and their re-entry decisions
+          // reach the v2 machine through applyRecords.
+          const header = session.requestHeader()
+          applyRecords(
+            policy.onSuccess(
+              sessionId,
+              at,
+              header === undefined ? undefined : { provider: header.config.provider, model: header.config.model },
+            ),
+          )
           // v2: the provider answered, so the in-flight attempt (if any)
           // triages by its observed form; with no attempt this only supersedes
           // any deferred decision the new revive decision will re-gate.
@@ -988,7 +998,17 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
           for (const record of policy.onSuccess(sessionId, at)) log(record)
           return
         }
-        for (const record of policy.onSuccess(sessionId, at)) log(record)
+        // §4.2 规则三 (quota-wall-revive-1217): the completed turn carries its
+        // route, so same-route walls release and their re-entry decisions
+        // reach the v2 machine through applyRecords.
+        const doneHeader = session.requestHeader()
+        applyRecords(
+          policy.onSuccess(
+            sessionId,
+            at,
+            doneHeader === undefined ? undefined : { provider: doneHeader.config.provider, model: doneHeader.config.model },
+          ),
+        )
         // v2 section three, last row: a completed turn clears every counter.
         applyV2(machine.onSuccessTurn(sessionId, at))
         // 拍板⑮: a completed turn clears the breaker-streak fact.
