@@ -8,12 +8,12 @@ import { join } from 'node:path'
 import z from 'schemastery'
 import { mountOnce } from './mount-once.ts'
 import { resolveDshHome } from './dsh-home.ts'
-import { defaultStorePaths, FileBindingStore, canonicalSessionId } from './host/bindings.ts'
+import { defaultStorePaths, FileBindingStore } from './host/bindings.ts'
 import { AttentionLedger, defaultAttentionPath, type AttentionRegistry } from './host/attention.ts'
 import { createClassProjection } from './host/class-projection.ts'
 import { makeDispatchRoutes, makeSessionSendRoute, makeSessionStopRoute, type DispatchSessionApi } from './host/routes.ts'
 import { makeLoopbackFsmSeam } from './host/fsm-seam.ts'
-import { createTurnEndFsmSync } from './host/turn-end-fsm.ts'
+import { createTurnEndFsmSync, makeNativeTaskRefResolver } from './host/turn-end-fsm.ts'
 import { TaskbotBossGate } from './host/boss-gate.ts'
 import { SteerAckTracker } from './host/steer-ack.ts'
 
@@ -141,18 +141,10 @@ export const apply = mountOnce('dsh-session-dispatch', (ctx: Context, config?: C
     // seam dispatch uses. ⛔ No new config key: this rides the existing plugin,
     // so it lands on the next dsh web restart — 生效重启归人，本单不自行重启。
     const turnEndFsm = createTurnEndFsmSync(ctx, {
-      // Quick ledger, read-only through the store's own list() — ⛔ no binding
-      // semantics are touched (that surface belongs to #bindings-retire-1126).
-      // Latest row wins: a re-dispatched session points at its newest taskRef.
-      resolveTaskRef: async (sessionId) => {
-        const id = canonicalSessionId(sessionId)
-        const rows = await store.list().catch(() => [])
-        let hit: string | undefined
-        for (const row of rows) {
-          if (canonicalSessionId(row.sessionId) === id) hit = row.taskRef
-        }
-        return hit
-      },
+      // Native face `GET /api/session.query?ids=` resolver (migrated off the
+      // quick ledger by #bindings-retire-consumers-1202) — read-only, ⛔ no
+      // binding semantics are touched; factory doc carries the mapping.
+      resolveTaskRef: makeNativeTaskRefResolver(() => ctx.webServer.getOrigin()),
       // bot-boss exemption parity with the dispatch seam (防分裂).
       resolveClass: async (sessionId) =>
         (await attention.classes().catch(() => undefined))?.[sessionId],

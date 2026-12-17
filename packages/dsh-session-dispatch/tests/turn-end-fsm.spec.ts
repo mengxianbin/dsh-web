@@ -12,9 +12,10 @@
  * exemption cases: a synthetic anchor and a `bot-boss` session must reach the
  * seam zero times, exactly as `fsm-seam.planSeam` skips them at dispatch.
  */
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import { createTurnEndFsmSync } from '../src/host/turn-end-fsm.ts'
+import { createTurnEndFsmSync, makeNativeTaskRefResolver } from '../src/host/turn-end-fsm.ts'
+import { canonicalSessionId } from '../src/host/bindings.ts'
 import type { DispatchFsmSeam, FsmSeamResponse } from '../src/host/fsm-seam.ts'
 
 const TASK_REF = 'content/tech/ai/dsh/tasks.md#turn-end-fsm-fixture'
@@ -300,5 +301,64 @@ describe('C leg turn/end → task-FSM entry (样板同族)', () => {
     } finally {
       warn.mockRestore()
     }
+  })
+})
+
+/**
+ * Native-face wiring for the C-leg's `resolveTaskRef` — the closure migrated
+ * off `$DSH_HOME/dispatch-bindings.json` by #bindings-retire-consumers-1202
+ * (机检① fixture: the four states of §六.1's mapping, plus the URL contract).
+ */
+/** Global fetch double: one canned body (or a network throw), calls recorded. */
+function stubFetch(body: unknown, status = 200, reject = false): ReturnType<typeof vi.fn> {
+  const fn = vi.fn(async () => {
+    if (reject) throw new Error('network down')
+    return { ok: status >= 200 && status < 300, status, json: async () => body }
+  })
+  vi.stubGlobal('fetch', fn)
+  return fn
+}
+
+/** The migrated C-leg resolver under test (module-level: no describe capture). */
+const resolveNativeTaskRef = () => makeNativeTaskRefResolver(() => ORIGIN)
+
+describe('makeNativeTaskRefResolver — native face mode② (bindings-retire-consumers-1202)', () => {
+  const ID = canonicalSessionId(SESSION)
+  const ROW = { id: ID, cwd: '/w', origin: 'user', running: false, archived: false, taskRef: TASK_REF }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('alive row → taskRef, via GET /api/session.query?ids= (URL asserted)', async () => {
+    const fn = stubFetch({ ok: true, rows: [ROW] })
+    await expect(resolveNativeTaskRef()(SESSION)).resolves.toBe(TASK_REF)
+    expect(fn).toHaveBeenCalledTimes(1)
+    expect(String(fn.mock.calls[0]?.[0])).toBe(`${ORIGIN}/api/session.query?ids=${encodeURIComponent(ID)}`)
+  })
+
+  it('row with taskRef null → undefined = unbound (待钉点1: null ≠ 记录)', async () => {
+    stubFetch({ ok: true, rows: [{ ...ROW, taskRef: null }] })
+    await expect(resolveNativeTaskRef()(SESSION)).resolves.toBeUndefined()
+  })
+
+  it('row absent (查无) → undefined = unbound', async () => {
+    stubFetch({ ok: true, rows: [] })
+    await expect(resolveNativeTaskRef()(SESSION)).resolves.toBeUndefined()
+  })
+
+  it('non-200 (读挂) → undefined = unbound (查无 vs 读挂 stay distinct faces, 待钉点3)', async () => {
+    stubFetch({ ok: true, rows: [ROW] }, 503)
+    await expect(resolveNativeTaskRef()(SESSION)).resolves.toBeUndefined()
+  })
+
+  it('bad body (ok:false envelope) → undefined = unbound', async () => {
+    stubFetch({ ok: false, rows: [] })
+    await expect(resolveNativeTaskRef()(SESSION)).resolves.toBeUndefined()
+  })
+
+  it('fetch rejection (network/timeout) → undefined = unbound, never throws', async () => {
+    stubFetch(undefined, 0, true)
+    await expect(resolveNativeTaskRef()(SESSION)).resolves.toBeUndefined()
   })
 })

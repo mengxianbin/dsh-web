@@ -21,6 +21,7 @@
 
 import type { V2ArchiveReason, V2Record } from './v2-machine.ts'
 import { verifyTranscriptReadable } from './v2-transcript.ts'
+import { workspaceIdOf } from './redispatch.ts'
 
 /**
  * The channel actor the archive identity gate sees: a non-session-id actor
@@ -34,7 +35,7 @@ export const RELAY_ACTOR = 'dsh-session-revive'
 const VERIFY_TIMEOUT_MS = 20_000
 const ARCHIVE_TIMEOUT_MS = 30_000
 const SPAWN_TIMEOUT_MS = 30_000
-const BINDINGS_TIMEOUT_MS = 10_000
+const SESSION_QUERY_TIMEOUT_MS = 10_000
 
 /** One step's outcome. */
 export interface ChainStep {
@@ -234,14 +235,21 @@ export function createLoopbackChainPorts(options: { apiBase: string; home?: stri
       return { ok: result.ok, detail: result.detail }
     },
     async resolveSpawnTarget(sourceSessionId) {
-      const response = await fetch(`${base}/api/session-dispatch/bindings`, { signal: AbortSignal.timeout(BINDINGS_TIMEOUT_MS) })
-      const body = (await response.json()) as { bindings?: Array<Record<string, unknown>> }
-      const bindings = Array.isArray(body.bindings) ? body.bindings : []
-      const hit = bindings.find((row) => row.sessionId === sourceSessionId)
+      // Native face mode② by-id (migrated off the dispatch-bindings row by
+      // #bindings-retire-consumers-1202): 查无 = row absent, 读挂 = non-200 —
+      // the two faces stay distinct (待钉点3). `workspaceId` is not a native
+      // column (回执 workspaceid-row): resolved in-process from workspace.json
+      // (live source since the ledger writer retired), mirroring the old
+      // row-without-workspaceId failure below.
+      const response = await fetch(`${base}/api/session.query?ids=${encodeURIComponent(sourceSessionId)}`, { signal: AbortSignal.timeout(SESSION_QUERY_TIMEOUT_MS) })
+      if (!response.ok) return { ok: false, detail: `session.query http ${response.status} for ${sourceSessionId}` }
+      const body = (await response.json()) as { ok?: unknown; rows?: unknown }
+      if (body.ok !== true || !Array.isArray(body.rows)) return { ok: false, detail: `session.query unreadable for ${sourceSessionId}` }
+      const hit = (body.rows as Array<Record<string, unknown>>).find((row) => row.id === sourceSessionId)
       if (hit === undefined) return { ok: false, detail: `no dispatch binding for ${sourceSessionId}` }
-      const workspaceId = typeof hit.workspaceId === 'string' ? hit.workspaceId : undefined
+      const workspaceId = home === undefined ? undefined : workspaceIdOf(home, sourceSessionId)
       if (workspaceId === undefined) return { ok: false, detail: `binding for ${sourceSessionId} has no workspaceId` }
-      const taskRef = typeof hit.taskRef === 'string' ? hit.taskRef : undefined
+      const taskRef = typeof hit.taskRef === 'string' && hit.taskRef !== '' ? hit.taskRef : undefined
       return { ok: true, target: { workspaceId, ...(taskRef === undefined ? {} : { taskRef }) } }
     },
     async archive(sessionId, reason) {

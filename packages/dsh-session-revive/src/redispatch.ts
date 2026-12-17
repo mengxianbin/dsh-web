@@ -156,8 +156,10 @@ interface WorkspaceDoc {
   tables?: { workspaces?: Record<string, { sessionIds?: unknown } | null> }
 }
 
-/** Reverse lookup: the dead session's workspaceId (快账写者已归零 → workspace.json 是活源). */
-function workspaceIdOf(dshHome: string, sessionId: string): string | undefined {
+/** Reverse lookup: the dead session's workspaceId (快账写者已归零 → workspace.json 是活源).
+ *  Shared with `v2-chain.resolveSpawnTarget` since #bindings-retire-consumers-1202
+ *  migrated that leg off the dispatch-bindings row (native face has no workspaceId). */
+export function workspaceIdOf(dshHome: string, sessionId: string): string | undefined {
   try {
     const doc = JSON.parse(readFileSync(join(dshHome, 'storages', 'workspace.json'), 'utf8')) as WorkspaceDoc
     const workspaces = doc.tables?.workspaces

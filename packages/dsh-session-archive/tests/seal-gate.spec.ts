@@ -52,7 +52,7 @@ async function post(url: string, path: string, body: unknown, headers: Record<st
 const GREEN_REF = 'content/tech/ai/dsh/tasks.md#gate-green'
 const RED_REF = 'content/tech/ai/dsh/tasks.md#gate-red'
 
-const SRC_BINDINGS = 'GET /api/session-dispatch/bindings'
+const SRC_BINDINGS = 'GET /api/session.query?ids='
 const SRC_FSM = 'GET /api/task-fsm/state'
 const SRC_SAVE = 'scripts/git/save-status.py (repos= cell)'
 const SRC_DEBT = 'scripts/dsh/debt-scan.py --json'

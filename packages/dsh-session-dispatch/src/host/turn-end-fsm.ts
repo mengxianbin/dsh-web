@@ -37,13 +37,39 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import { scopeKeyOf, type DispatchFsmSeam, type FsmSeamResponse } from './fsm-seam.ts'
+import { canonicalSessionId } from './bindings.ts'
+
+/**
+ * The C-leg's default `resolveTaskRef`: native face mode② by-id
+ * (`GET /api/session.query?ids=`, migrated off the quick ledger by
+ * #bindings-retire-consumers-1202). Row absent / taskRef null-or-empty /
+ * read failure (non-200, bad body, network, timeout) → `undefined` = unbound,
+ * mirroring the old `store.list().catch(() => [])` so the C-leg's unbound
+ * path (no FSM entry) is unchanged. Read-only, ⛔ no binding semantics touched.
+ */
+export function makeNativeTaskRefResolver(origin: () => string): (sessionId: string) => Promise<string | undefined> {
+  return async (sessionId) => {
+    const id = canonicalSessionId(sessionId)
+    const response = await fetch(
+      `${origin()}/api/session.query?ids=${encodeURIComponent(id)}`,
+      { signal: AbortSignal.timeout(5_000) },
+    ).catch(() => undefined)
+    if (response === undefined || !response.ok) return undefined
+    const body = await response.json().catch(() => undefined) as { ok?: unknown; rows?: unknown } | undefined
+    if (body === undefined || body.ok !== true || !Array.isArray(body.rows)) return undefined
+    const hit = (body.rows as Array<Record<string, unknown>>).find((row) => row.id === id)
+    const taskRef = hit?.taskRef
+    return typeof taskRef === 'string' && taskRef !== '' ? taskRef : undefined
+  }
+}
 
 /** Collaborators of one C-leg instance (all injectable → specs drive fakes). */
 export interface TurnEndFsmOptions {
   /**
-   * Latest taskRef bound to a session (quick ledger `$DSH_HOME/dispatch-bindings.json`,
-   * read-only through the store's own `list()` — ⛔ no binding semantics are touched,
-   * that surface belongs to `#bindings-retire-1126`).
+   * Latest taskRef bound to a session (native face `GET /api/session.query?ids=`
+   * row's `taskRef` field, migrated off the quick ledger by
+   * `#bindings-retire-consumers-1202`; read-only, ⛔ no binding semantics are
+   * touched — `taskRef` null / row absent = unbound).
    * @returns the taskRef, or undefined when the session is unbound.
    */
   readonly resolveTaskRef: (sessionId: string) => Promise<string | undefined>

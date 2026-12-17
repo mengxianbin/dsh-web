@@ -20,11 +20,13 @@
  *
  * Dimension sources (structured, injectable — tests replace the whole
  * {@link VerdictSources}; production wires {@link createVerdictSources}):
- * 1. 回合约态 — the dispatch binding from `GET /api/session-dispatch/bindings`
- *    (alive record = pass; a record present but not alive = red
+ * 1. 回合约态 — the dispatch binding from the native narrow face
+ *    `GET /api/session.query?ids=` (migrated off the retired dispatch
+ *    bindings endpoint by #bindings-retire-consumers-1202;
+ *    row ∧ `taskRef` ∧ ¬archived = pass, archived = red
  *    `binding-not-alive`). Two triage分流 land here (archive-reliable-managed-
- *    1128 子任务A ③): **the bindings quick-ledger is half-retired**
- *    (`#bindings-retire-1126`, append-only with EPERM write misses), so a
+ *    1128 子任务A ③): **no binding record** (row absent, or the row's
+ *    `taskRef: null` — the write side lands with the migration单), so a
  *    session with NO record falls back to the **FSM binding authority** (a
  *    record whose `session.id` matches — `m-note task-status.py tri_source`
  *    「活」改由 FSM 记录自答); and a session neither source knows is checked
@@ -38,8 +40,9 @@
  *    dispatched): it carries no contract, no task and no save chain to verify,
  *    so all four dims read vacuous-pass (`4t-non-task`) instead of demanding a
  *    sentinel it can never produce (子任务A ③, 机检 A-3). The whole point of
- *    the third source: absence of the half-retired quick-ledger
- *    (#bindings-retire-1126) or the rotating FSM (#fsm-retention-1202) proves
+ *    the third source: absence of a binding record (now read from the native
+ *    face `session.query`, which retired the quick-ledger
+ *    #bindings-retire-1126) or the rotating FSM (#fsm-retention-1202) proves
  *    nothing — 「有任务但双源记录丢了」must not be archived away as a
  *    non-task (handoff-design-1202 §2 铁律1 投影禁独立置绿). The activity half of 回合约态（无 active turn/job）stays
  *    on its existing legs, which the task book lists as this dimension's
@@ -137,7 +140,7 @@ export interface AliveBinding {
  * The binding source's answer for one session (archive-reliable-managed-1128
  * 子任务A ③): `alive` = a live record (contract pass), `dead` = a record
  * exists but its session is not alive (contract red `binding-not-alive`),
- * `none` = the quick-ledger has no record at all → the FSM authority is
+ * `none` = the native face has no binding record (row absent or `taskRef: null`) → the FSM authority is
  * consulted next; `null` (read failure) stays fail-closed UNKNOWN.
  */
 export type BindingOutcome =
@@ -172,7 +175,7 @@ export interface FsmTaskLike {
  *
  * Read-failure conventions: `null` = the source could not be read
  * (unreadable → fail-closed); `{kind:'none'}` from {@link VerdictSources.binding}
- * = read fine, the quick-ledger has no record (a definitive answer, not a
+ * = read fine, the native face has no binding record (a definitive answer, not a
  * read failure — the FSM authority decides next whether the session is
  * fsm-bound, and the third source (`transcriptTaskRef` / `commitTaskRef`)
  * decides whether a session neither source knows is really non-task).
@@ -182,7 +185,8 @@ export interface VerdictSources {
   binding(sessionId: string): Promise<BindingOutcome | null>
   /**
    * Workspace id that owns a session (registry `sessionIds` account) — the
-   * root key for an FSM-fallback binding whose quick-ledger record is gone.
+   * root key the binding record itself leans on (the native face has no
+   * `workspaceId` column) and the FSM-fallback binding's fallback key.
    * `null` unreadable, `undefined` = no owner (both fold to `no-root`
    * unreadable below — fail-closed, never a silent pass).
    */
@@ -279,7 +283,7 @@ function dim(state: DimState, source: string, note: string): DimReading {
   return { state, source, note }
 }
 
-const SRC_BINDINGS = 'GET /api/session-dispatch/bindings'
+const SRC_SESSION_QUERY = 'GET /api/session.query?ids='
 const SRC_FSM = 'GET /api/task-fsm/state'
 const SRC_SAVE = 'scripts/git/save-status.py (repos= cell)'
 const SRC_DEBT = 'scripts/dsh/debt-scan.py --json'
@@ -613,21 +617,20 @@ export async function computeFourTuple(
   let workspaceId: string | undefined
   let nonTask = false
   if (binding === null) {
-    contract = dim('unreadable', SRC_BINDINGS, 'bindings-unreadable')
+    contract = dim('unreadable', SRC_SESSION_QUERY, 'bindings-unreadable')
   } else if (binding.kind === 'alive') {
     taskRef = binding.taskRef
     workspaceId = binding.workspaceId
-    contract = dim('pass', SRC_BINDINGS, 'alive-binding')
+    contract = dim('pass', SRC_SESSION_QUERY, 'alive-binding')
   } else if (binding.kind === 'dead') {
     // A record exists but its session is not alive: a definitive red (该拦的
     // 仍要拦) — the record still names the task the other dims key on.
     taskRef = binding.taskRef
     workspaceId = binding.workspaceId
-    contract = dim('fail', SRC_BINDINGS, 'binding-not-alive')
+    contract = dim('fail', SRC_SESSION_QUERY, 'binding-not-alive')
   } else {
-    // No quick-ledger record: the bindings file is half-retired
-    // (#bindings-retire-1126, EPERM append misses), so absence proves
-    // nothing — the FSM is the binding authority and decides next.
+    // No native-face binding record (row absent or `taskRef: null`), so
+    // absence proves nothing — the FSM is the binding authority and decides next.
     const tasks = await fsmPromise
     const hit = tasks === null ? undefined : sessionRecordOf(tasks, id)
     if (tasks === null) {
@@ -643,8 +646,8 @@ export async function computeFourTuple(
       }
     } else {
       // Both authoritative sources readable and neither knows this session —
-      // NOT yet a non-task verdict. The quick-ledger is half-retired
-      // (#bindings-retire-1126) and the FSM rotates (#fsm-retention-1202), so
+      // NOT yet a non-task verdict. The native face only carries bindings its
+      // write side has landed (and the FSM rotates, #fsm-retention-1202), so
       // their absence proves nothing: the third source (裁定 C,
       // archive-gate-fakegreen-1203) greps the long-lived evidence for a
       // taskRef — the session transcript first, then the workspace's git
@@ -707,7 +710,7 @@ export async function computeFourTuple(
         }
       } else {
         nonTask = true
-        contract = dim('pass', SRC_BINDINGS, 'non-task-session')
+        contract = dim('pass', SRC_SESSION_QUERY, 'non-task-session')
       }
     }
   }
@@ -1204,23 +1207,39 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
     async binding(sessionId: string): Promise<BindingOutcome | null> {
       const origin = options.origin()
       if (origin === undefined) return null
-      const body = await fetchJson(`${origin}/api/session-dispatch/bindings`)
-      if (typeof body !== 'object' || body === null) return null
-      const record = body as { ok?: unknown; bindings?: unknown }
-      if (record.ok !== true || !Array.isArray(record.bindings)) return null
       const wanted = canonicalSessionId(sessionId)
-      let dead: BindingOutcome | undefined
-      for (const raw of record.bindings) {
-        const entry = raw as { sessionId?: unknown; alive?: unknown; taskRef?: unknown; workspaceId?: unknown }
-        if (typeof entry.sessionId !== 'string') continue
-        if (canonicalSessionId(entry.sessionId) !== wanted) continue
-        if (typeof entry.taskRef !== 'string' || entry.taskRef === '' || typeof entry.workspaceId !== 'string') continue
-        if (entry.alive === true) return { kind: 'alive', taskRef: entry.taskRef, workspaceId: entry.workspaceId }
-        // A record whose session is not alive: remember it (an alive twin for
-        // the same session, if any, still wins above).
-        dead ??= { kind: 'dead', taskRef: entry.taskRef, workspaceId: entry.workspaceId }
+      // Native face mode② (by-id, includes archived): 查无 = 行缺席, 读挂 =
+      // 非 200 — the two failure faces stay orthogonal (#bindings-retire-
+      // consumers-1202 待钉点3; fetchJson folds every transport/shape failure
+      // to `null` = unreadable, fail-closed unchanged).
+      const body = await fetchJson(`${origin}/api/session.query?ids=${encodeURIComponent(wanted)}`)
+      if (typeof body !== 'object' || body === null) return null
+      const record = body as { ok?: unknown; rows?: unknown }
+      if (record.ok !== true || !Array.isArray(record.rows)) return null
+      let row: { id?: unknown; taskRef?: unknown; archived?: unknown } | undefined
+      for (const raw of record.rows) {
+        const entry = raw as { id?: unknown }
+        if (typeof entry.id !== 'string') continue
+        if (canonicalSessionId(entry.id) !== wanted) continue
+        row = entry as { id?: unknown; taskRef?: unknown; archived?: unknown }
+        break
       }
-      return dead ?? { kind: 'none' }
+      // No row (查无) or `taskRef: null` (write side not landed) = NO binding
+      // record → the FSM authority decides next — a taskRef-less row must not
+      // count as a record or the 4t-non-task chain breaks (待钉点1).
+      if (row === undefined || typeof row.taskRef !== 'string' || row.taskRef === '') return { kind: 'none' }
+      // workspaceId is not a native-face column (回执 workspaceid-row: dsh-web
+      // resolves it in-process). No owner → no record, mirroring the old
+      // row-without-workspaceId skip (both fold to the FSM fallback below).
+      let owner: string | undefined | null
+      try {
+        owner = options.workspaceOwner(sessionId)
+      } catch {
+        owner = null
+      }
+      if (typeof owner !== 'string' || owner === '') return { kind: 'none' }
+      if (row.archived === true) return { kind: 'dead', taskRef: row.taskRef, workspaceId: owner }
+      return { kind: 'alive', taskRef: row.taskRef, workspaceId: owner }
     },
 
     workspaceOf(sessionId: string): string | undefined | null {

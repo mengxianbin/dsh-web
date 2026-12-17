@@ -17,7 +17,7 @@
 
 import { existsSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { afterAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -103,7 +103,7 @@ describe('computeFourTuple — the four machine readings', () => {
     expect(result.verdict).toBe('DONE')
     expect(result.detail).toBe('4t-pass')
     expect(result.readings).toEqual({
-      contract: { state: 'pass', source: 'GET /api/session-dispatch/bindings', note: 'alive-binding' },
+      contract: { state: 'pass', source: 'GET /api/session.query?ids=', note: 'alive-binding' },
       e8: { state: 'pass', source: 'GET /api/task-fsm/state', note: 'e8-done' },
       pushed: { state: 'pass', source: 'scripts/git/save-status.py (repos= cell)', note: 'reached-push-lines' },
       debt: { state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'no-debt-markers' },
@@ -119,7 +119,7 @@ describe('computeFourTuple — the four machine readings', () => {
     const result = await verdict(fixtureSources({ bindings: { [SID]: undefined }, fsm: {} }))
     expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-non-task' }))
     expect(result.readings).toEqual({
-      contract: { state: 'pass', source: 'GET /api/session-dispatch/bindings', note: 'non-task-session' },
+      contract: { state: 'pass', source: 'GET /api/session.query?ids=', note: 'non-task-session' },
       e8: { state: 'pass', source: 'GET /api/task-fsm/state', note: 'not-applicable' },
       pushed: { state: 'pass', source: 'scripts/git/save-status.py (repos= cell)', note: 'not-applicable' },
       debt: { state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'not-applicable' },
@@ -1190,4 +1190,100 @@ describe('production sessionSaveHashes — 真转录背书批 → 过滤本仓�
     expect(await prod.sessionSaveHashes(dir, SID)).toEqual([first, second])
     expect(await prod.sessionSaveHashes(dir, 'session-absent')).toBeNull()
   }, 30_000)
+})
+
+// -- native-face binding leg (mode② `?ids=`) — bindings-retire-consumers-1202 换源四态 --
+/** Production sources whose `binding()` leg reads a mocked native face (module-level: no describe capture). */
+function nativeProd(rows: readonly unknown[] | null, opts: { readonly status?: number; readonly owner?: string | null } = {}) {
+  const status = opts.status ?? 200
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => (rows === null ? undefined : { ok: true, rows }),
+    })),
+  )
+  return createVerdictSources({
+    origin: () => 'http://127.0.0.1:3080',
+    workspaceOwner: () => (opts.owner === undefined ? 'ws-native' : opts.owner),
+    workspacePath: () => undefined,
+    sessionDir: () => undefined,
+  })
+}
+
+describe('production binding leg — native face ?ids= mapping (bindings-retire-consumers-1202)', () => {
+  const NATIVE_REF = 'content/tech/ai/dsh/tasks.md#native-face-binding'
+  const SRC = 'GET /api/session.query?ids='
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const nativeRow = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    id: SID,
+    cwd: 'C:/virtual/m-note',
+    origin: null,
+    running: false,
+    archived: false,
+    taskRef: NATIVE_REF,
+    ...extra,
+  })
+
+  it('alive: row ∧ taskRef ∧ ¬archived → alive, workspaceId from the in-process owner', async () => {
+    const prod = nativeProd([nativeRow()])
+    expect(await prod.binding(SID)).toEqual({ kind: 'alive', taskRef: NATIVE_REF, workspaceId: 'ws-native' })
+    // mode② by-id query — the by-id leg, not the retired full ledger face.
+    const url = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as string
+    expect(url).toContain(`/api/session.query?ids=${SID}`)
+  })
+
+  it('dead: archived row → binding-not-alive (死/归档绑定仍红)', async () => {
+    const prod = nativeProd([nativeRow({ archived: true })])
+    expect(await prod.binding(SID)).toEqual({ kind: 'dead', taskRef: NATIVE_REF, workspaceId: 'ws-native' })
+  })
+
+  it('none: taskRef null (write side not landed) and row absent both fall to the FSM leg', async () => {
+    expect(await nativeProd([nativeRow({ taskRef: null })]).binding(SID)).toEqual({ kind: 'none' })
+    expect(await nativeProd([]).binding(SID)).toEqual({ kind: 'none' })
+  })
+
+  it('none: no workspace owner mirrors the old workspaceId-less skip', async () => {
+    expect(await nativeProd([nativeRow()], { owner: null }).binding(SID)).toEqual({ kind: 'none' })
+  })
+
+  it('null: non-200 (读挂) stays fail-closed UNKNOWN', async () => {
+    expect(await nativeProd([nativeRow()], { status: 500 }).binding(SID)).toBeNull()
+  })
+
+  // Verdict-level four states (方案档 §六.1 夹具): the fold around the migrated leg.
+  async function verdictWith(
+    prod: ReturnType<typeof createVerdictSources>,
+    fsm: NonNullable<Parameters<typeof fixtureSources>[0]>['fsm'] = { [NATIVE_REF]: { state: 'done', history: [{ event: 'E8' }] } },
+  ) {
+    return computeFourTuple(SID, { ...fixtureSources({ fsm }), binding: prod.binding })
+  }
+
+  it('verdict: alive row → pass / alive-binding with the new source label', async () => {
+    const result = await verdictWith(nativeProd([nativeRow()]))
+    expect(result.readings.contract).toEqual({ state: 'pass', source: SRC, note: 'alive-binding' })
+    expect(result.verdict).toBe('DONE')
+  })
+
+  it('verdict: archived row → red binding-not-alive (该拦的仍拦)', async () => {
+    const result = await verdictWith(nativeProd([nativeRow({ archived: true })]))
+    expect(result.readings.contract).toEqual({ state: 'fail', source: SRC, note: 'binding-not-alive' })
+    expect(result.verdict).toBe('UNSEALED')
+  })
+
+  it('verdict: taskRef null → FSM leg → clean third source → 4t-non-task (待钉点1 反例防线)', async () => {
+    const result = await verdictWith(nativeProd([nativeRow({ taskRef: null })]))
+    expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-non-task' }))
+  })
+
+  it('verdict: non-200 → bindings-unreadable → UNKNOWN fail-closed (查无 vs 读挂正交)', async () => {
+    const result = await verdictWith(nativeProd([nativeRow()], { status: 503 }))
+    expect(result.readings.contract).toEqual({ state: 'unreadable', source: SRC, note: 'bindings-unreadable' })
+    expect(result).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-contract' }))
+  })
 })

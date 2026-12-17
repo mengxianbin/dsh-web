@@ -1,8 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   RELAY_ACTOR,
   buildArchiveReason,
   buildRelaySeed,
+  createLoopbackChainPorts,
   runArchiveRelayChain,
   type ChainPorts,
   type SpawnTarget,
@@ -185,5 +189,104 @@ describe('loopback actor identity', () => {
     expect(RELAY_ACTOR).toBe('dsh-session-revive')
     // A session-id-shaped actor would be read as a session; this one must not be.
     expect(RELAY_ACTOR.startsWith('session-')).toBe(false)
+  })
+})
+
+/**
+ * Native-face wiring for `resolveSpawnTarget` — migrated off the
+ * dispatch-bindings row by #bindings-retire-consumers-1202 (机检① fixture:
+ * §六.1's mapping on the revive leg, incl. 查无 vs 读挂 distinct faces and the
+ * workspaceId in-process resolution from workspace.json).
+ */
+/** Global fetch double: one canned response (or a network throw), calls recorded (module-level: no describe capture). */
+function stubFetch(body: unknown, status = 200, reject = false): ReturnType<typeof vi.fn> {
+  const fn = vi.fn(async () => {
+    if (reject) throw new Error('network down')
+    return { ok: status >= 200 && status < 300, status, json: async () => body }
+  })
+  vi.stubGlobal('fetch', fn)
+  return fn
+}
+
+describe('createLoopbackChainPorts.resolveSpawnTarget — native face mode② (bindings-retire-consumers-1202)', () => {
+  const SID = 'session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+  const BASE = 'http://127.0.0.1:3080'
+  const TASK_REF = 'content/tech/ai/dsh/tasks.md#native-face-fixture'
+  const ROW = { id: SID, cwd: '/w', origin: 'user', running: false, archived: false, taskRef: TASK_REF }
+  const homes: string[] = []
+
+  /** Temp DSH home whose storages/workspace.json lists `sessionId` under `workspaceId`. */
+  function homeWith(workspaceId: string | undefined, sessionId: string): string {
+    const dir = mkdtempSync(join(tmpdir(), 'native-face-'))
+    homes.push(dir)
+    mkdirSync(join(dir, 'storages'), { recursive: true })
+    const doc = workspaceId === undefined
+      ? { tables: { workspaces: {} } }
+      : { tables: { workspaces: { [workspaceId]: { sessionIds: [sessionId] } } } }
+    writeFileSync(join(dir, 'storages', 'workspace.json'), JSON.stringify(doc))
+    return dir
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    for (const dir of homes.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('alive row + workspace.json hit → ok target, via GET /api/session.query?ids= (URL asserted)', async () => {
+    const fn = stubFetch({ ok: true, rows: [ROW] })
+    const ports = createLoopbackChainPorts({ apiBase: BASE, home: homeWith('ws-alpha', SID) })
+    await expect(ports.resolveSpawnTarget(SID)).resolves.toEqual({
+      ok: true,
+      target: { workspaceId: 'ws-alpha', taskRef: TASK_REF },
+    })
+    expect(fn).toHaveBeenCalledTimes(1)
+    expect(String(fn.mock.calls[0]?.[0])).toBe(`${BASE}/api/session.query?ids=${encodeURIComponent(SID)}`)
+  })
+
+  it('row absent (查无) → "no dispatch binding"', async () => {
+    stubFetch({ ok: true, rows: [] })
+    const ports = createLoopbackChainPorts({ apiBase: BASE, home: homeWith('ws-alpha', SID) })
+    await expect(ports.resolveSpawnTarget(SID)).resolves.toEqual({
+      ok: false,
+      detail: `no dispatch binding for ${SID}`,
+    })
+  })
+
+  it('non-200 (读挂) → http status detail, distinct from 查无 (待钉点3)', async () => {
+    stubFetch({ ok: true, rows: [ROW] }, 503)
+    const ports = createLoopbackChainPorts({ apiBase: BASE, home: homeWith('ws-alpha', SID) })
+    await expect(ports.resolveSpawnTarget(SID)).resolves.toEqual({
+      ok: false,
+      detail: `session.query http 503 for ${SID}`,
+    })
+  })
+
+  it('bad body (ok:false envelope) → unreadable detail', async () => {
+    stubFetch({ ok: false, rows: [] })
+    const ports = createLoopbackChainPorts({ apiBase: BASE, home: homeWith('ws-alpha', SID) })
+    await expect(ports.resolveSpawnTarget(SID)).resolves.toEqual({
+      ok: false,
+      detail: `session.query unreadable for ${SID}`,
+    })
+  })
+
+  it('row with taskRef null → ok target without a taskRef key (待钉点1: null ≠ 记录)', async () => {
+    stubFetch({ ok: true, rows: [{ ...ROW, taskRef: null }] })
+    const ports = createLoopbackChainPorts({ apiBase: BASE, home: homeWith('ws-alpha', SID) })
+    const result = await ports.resolveSpawnTarget(SID)
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.target.workspaceId).toBe('ws-alpha')
+      expect('taskRef' in result.target).toBe(false)
+    }
+  })
+
+  it('workspace.json has no row → "has no workspaceId" (old row-without-workspaceId mirror)', async () => {
+    stubFetch({ ok: true, rows: [ROW] })
+    const ports = createLoopbackChainPorts({ apiBase: BASE, home: homeWith(undefined, SID) })
+    await expect(ports.resolveSpawnTarget(SID)).resolves.toEqual({
+      ok: false,
+      detail: `binding for ${SID} has no workspaceId`,
+    })
   })
 })
