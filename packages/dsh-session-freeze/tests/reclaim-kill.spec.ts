@@ -20,6 +20,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   collectKillPool,
   cmdlineSnapshotMatches,
+  interpretIdentitySpawn,
   reclaimKillTick,
   relocateRecordedTarget,
   verifyCandidateIdentity,
@@ -579,7 +580,7 @@ describe('B 类重定位 reclaim-skipmismatch-1208（重定位后再过同一身
     expect(String(skips[0].detail)).toContain('relocate=gate-refused(creation-mismatch)')
   })
 
-  it('进程表只在 cmdline-mismatch 时才读：正常拍零成本（可用性①②读数）', () => {
+  it('进程表只在 cmdline-mismatch / identity-unreadable 时才读：正常拍零成本（可用性①②读数）', () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     armSignal(f)
@@ -699,5 +700,202 @@ describe('排队中候选不入池（auto-repair linked-build 4b6c0d881 · 2026-
     expect(killPid).toHaveBeenCalledTimes(1)
     expect(killPid).toHaveBeenCalledWith(8816)
     expect(killPid).not.toHaveBeenCalledWith(5820)
+  })
+})
+
+/* ——— B/C 修（reclaim-skipmismatch-recur-1217，2026-12-17 段三）————
+ * 现场读数（两日窗 2374 行 skip）：A 方向 2122（89.4%）/ B 197（8.3%）/
+ * C 有活证据 55；relocate 命中 = 1/1537（整句匹配拼不上包装壳）。
+ * B 修 = relocationMatch 整句 → head + 路径型参数逐个在场（定位者仍过原闸）；
+ * C 修 = C0 null 分桶 cause 进 detail + C1 cmd+进程树双闸（整句最严 ∧ 树内）。
+ * A 类（已死 / pid 复用）与 creation-mismatch 继续 fail-closed，零回退。
+ */
+describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 + 双闸降级）', () => {
+  const REC = 'vitest run apps/web/tests/steering.e2e.ts'
+  /** 作业根：tsx 包装壳，命令行里连 `vitest` 字样都没有 → 整句/放宽都拼不上它。 */
+  const ROOT_WRAPPER =
+    'D:\\Programs\\nodejs\\node.exe D:\\tools\\tsx\\dist\\preflight.cjs --import file:///D:/tech/m-note/scripts/run.mjs run apps/web/tests/steering.e2e.ts'
+  /** 真身：vitest.mjs（head 后缀拆不开整句 `vitest run …`，但路径参数齐 → 只有放宽腿能命中）。 */
+  const VITEST_BODY =
+    'D:\\Programs\\nodejs\\node.exe D:\\repo\\node_modules\\vitest\\vitest.mjs run apps/web/tests/steering.e2e.ts'
+  const INNOCENT = 'C:\\Windows\\System32\\git.exe push fork master:dsh-local'
+  const ORCHESTRATOR = 'D:\\Programs\\nodejs\\node.exe --require tsx\\dist\\preflight.cjs scripts/build.ts --scope typecheck'
+  const TSC_BODY = 'D:\\Programs\\nodejs\\node.exe C:\\node_modules\\typescript\\bin\\tsc -b tsconfig.host.json'
+
+  it('B 类夹具（活着但快照不符 · 整句拼不上）→ 放宽匹配重定位到树内真身 → 杀自账根、零 skip 留痕', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, REC, 1400, 60_000)])
+    f.live.set(101, { creationFt: FT(101), cmdline: ROOT_WRAPPER }) // 包装壳快照对不上（B 类形态）
+    f.live.set(200, { creationFt: FT(200), cmdline: VITEST_BODY })
+    armSignal(f)
+    const killPid = vi.fn(() => true)
+    const listProcesses = vi.fn((): readonly ProcessRow[] => [
+      { pid: 101, ppid: 0, cmdline: ROOT_WRAPPER },
+      { pid: 200, ppid: 101, cmdline: VITEST_BODY },
+    ])
+    const result = reclaimKillTick(makeTick(f, { killPid, listProcesses }))
+    expect(result).toMatchObject({ killed: 101, state: { streak: 1, escalated: false } })
+    expect(killPid).toHaveBeenCalledTimes(1)
+    expect(killPid).toHaveBeenCalledWith(101) // 树杀连带真身
+    expect(readAudit(f).filter((entry) => entry.action === 'skip-mismatch')).toHaveLength(0)
+    expect(String(readAudit(f)[0]?.detail)).toContain('cmd=vitest run') // 保留：审计仍是自账 cmd
+  })
+
+  it('B 放宽不撤闸：放宽定位到的真身过不了身份闸（creation 两读不等）→ 依旧不杀', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, REC, 1400, 60_000)])
+    f.live.set(101, { creationFt: FT(101), cmdline: ROOT_WRAPPER })
+    f.live.set(200, { creationFt: FT(200), cmdline: VITEST_BODY })
+    armSignal(f)
+    let reads200 = 0
+    const readIdentity = (pid: number): PidIdentity | null => {
+      const live = f.live.get(pid)
+      if (live === undefined) return null
+      if (pid !== 200) return { ...live, source: 'fixture' }
+      reads200 += 1
+      // 增量取 4096（FILETIME ulp=32，+7 会被 double 尾数吸收）：两读不等 = 读窗口内换主。
+      return { ...live, creationFt: reads200 % 2 === 1 ? live.creationFt + 4096 : live.creationFt, source: 'fixture' }
+    }
+    const killPid = vi.fn(() => true)
+    const listProcesses = vi.fn((): readonly ProcessRow[] => [
+      { pid: 101, ppid: 0, cmdline: ROOT_WRAPPER },
+      { pid: 200, ppid: 101, cmdline: VITEST_BODY },
+    ])
+    const result = reclaimKillTick(makeTick(f, { killPid, readIdentity, listProcesses }))
+    expect(result.killed).toBeNull()
+    expect(killPid).not.toHaveBeenCalled()
+    const skips = readAudit(f).filter((entry) => entry.action === 'skip-mismatch')
+    expect(skips).toHaveLength(1)
+    expect(String(skips[0].detail)).toContain('relocate=gate-refused(creation-mismatch)')
+  })
+
+  it('B 放宽有边界：无路径型参数的标签不放宽（head 撞车仍拒）→ relocate=null 漏杀不误杀', () => {
+    const candidate = { pid: 101, sessionId: null, cmd: 'pnpm run build', releaseMB: 900, heldMs: 1000 }
+    expect(relocateRecordedTarget(
+      candidate,
+      [{ pid: 9, ppid: 0, cmdline: 'C:\\pnpm.CMD run build:other' }],
+    )).toBeNull()
+    // 有路径参数 + head 在场 → 放宽腿命中（整句拼不上的形态）
+    expect(relocateRecordedTarget(
+      { ...candidate, cmd: REC },
+      [{ pid: 9, ppid: 0, cmdline: VITEST_BODY }],
+    )).toMatchObject({ locatedPid: 9, inTree: false })
+  })
+
+  it('C0 遥测夹具：identity 读不到的分桶 cause 进 detail（仍 fail-closed 不杀、预算不动）', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
+    armSignal(f)
+    const killPid = vi.fn(() => true)
+    const result = reclaimKillTick(makeTick(f, {
+      killPid,
+      readIdentity: () => ({ cause: 'timeout' }),
+      listProcesses: () => [],
+      state: { streak: 2, escalated: false },
+    }))
+    expect(result).toEqual({ state: { streak: 2, escalated: false }, killed: null, escalated: false })
+    expect(killPid).not.toHaveBeenCalled()
+    const skips = readAudit(f).filter((entry) => entry.action === 'skip-mismatch')
+    expect(skips).toHaveLength(1)
+    expect(String(skips[0].detail)).toContain('creation 读不到')
+    expect(String(skips[0].detail)).toContain('cause=timeout')
+    expect(String(skips[0].detail)).toContain('relocate=miss') // 表读不到 = 维持原 skip
+  })
+
+  it('interpretIdentitySpawn 分桶（纯函数，零子进程）：五种 null 因各归各桶', () => {
+    expect(interpretIdentitySpawn(0, null, '')).toEqual({ cause: 'no-process' })
+    expect(interpretIdentitySpawn(0, null, '  \n')).toEqual({ cause: 'no-process' })
+    const timedOut = Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' })
+    expect(interpretIdentitySpawn(null, timedOut, null)).toEqual({ cause: 'timeout' })
+    expect(interpretIdentitySpawn(null, new Error('spawn ENOENT'), null)).toEqual({ cause: 'spawn-fail' })
+    expect(interpretIdentitySpawn(1, null, '')).toEqual({ cause: 'script-error' })
+    expect(interpretIdentitySpawn(0, null, 'not-json')).toEqual({ cause: 'parse-fail' })
+    expect(interpretIdentitySpawn(0, null, '{"creationFt":0,"cmdline":"x"}')).toEqual({ cause: 'creation-unreadable' })
+    expect(interpretIdentitySpawn(0, null, '{"creationFt":123,"cmdline":"tsc -b x"}'))
+      .toEqual({ creationFt: 123, cmdline: 'tsc -b x', source: 'win32-cim' })
+  })
+
+  it('C1 降级闸：creation 读不到 → cmd 整句最严匹配 ∧ 树内双闸成立 → 杀自账 pid（树杀连带真身）', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'tsc -b tsconfig.host.json', 4300, 60_000)])
+    armSignal(f)
+    const killPid = vi.fn(() => true)
+    const listProcesses = vi.fn((): readonly ProcessRow[] => [
+      { pid: 101, ppid: 0, cmdline: ORCHESTRATOR },
+      { pid: 200, ppid: 101, cmdline: TSC_BODY },
+    ])
+    const result = reclaimKillTick(makeTick(f, {
+      killPid,
+      readIdentity: () => ({ cause: 'timeout' }), // 身份读全挂（C0 分桶面）
+      listProcesses,
+    }))
+    expect(result).toMatchObject({ killed: 101, state: { streak: 1, escalated: false } })
+    expect(killPid).toHaveBeenCalledTimes(1)
+    expect(killPid).toHaveBeenCalledWith(101)
+    expect(readAudit(f).filter((entry) => entry.action === 'skip-mismatch')).toHaveLength(0)
+    expect(String(readAudit(f)[0]?.detail)).toContain('cmd=tsc -b tsconfig.host.json')
+  })
+
+  it('C1 fail-closed 保留（A 形）：身份读不到且表里无整句真身 → relocate=miss 仍 skip 不杀', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'tsc -b tsconfig.host.json', 4300, 60_000), metric(104, 'pnpm run build', 400, 60_000)])
+    armSignal(f)
+    const killPid = vi.fn(() => true)
+    const result = reclaimKillTick(makeTick(f, {
+      killPid,
+      readIdentity: (pid) => (pid === 101 ? null : (f.live.get(pid) === undefined ? null : { ...f.live.get(pid)!, source: 'fixture' })),
+      listProcesses: () => [{ pid: 101, ppid: 0, cmdline: INNOCENT }], // 真身已死、号被 git 复用
+    }))
+    expect(result.killed).toBe(104) // 顺位落到闸内候选
+    expect(killPid).not.toHaveBeenCalledWith(101)
+    const skips = readAudit(f).filter((entry) => entry.action === 'skip-mismatch')
+    expect(skips).toHaveLength(1)
+    expect(String(skips[0].detail)).toContain('identity-unreadable')
+    expect(String(skips[0].detail)).toContain('relocate=miss')
+  })
+
+  it('C1 第二把钥匙：整句命中但在自账 pid 树外（号被复用）→ relocate=out-of-tree 依旧不杀', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'tsc -b tsconfig.host.json', 4300, 60_000)])
+    armSignal(f)
+    const killPid = vi.fn(() => true)
+    const result = reclaimKillTick(makeTick(f, {
+      killPid,
+      readIdentity: () => ({ cause: 'no-process' }),
+      listProcesses: () => [
+        { pid: 101, ppid: 0, cmdline: INNOCENT },
+        { pid: 300, ppid: 55, cmdline: TSC_BODY }, // 树外同款（另一条作业）
+      ],
+    }))
+    expect(result.killed).toBeNull()
+    expect(killPid).not.toHaveBeenCalled() // 树外 = 不杀（防误杀零回退）
+    const skips = readAudit(f).filter((entry) => entry.action === 'skip-mismatch')
+    expect(skips).toHaveLength(1)
+    expect(String(skips[0].detail)).toContain('relocate=out-of-tree')
+  })
+
+  it('C 降级不吞 creation-mismatch：pid 换主面照旧 fail-closed，不进降级腿', () => {
+    const f = makeFixture()
+    writeMetrics(f, [metric(101, 'tsc -b tsconfig.host.json', 900, 60_000)])
+    armSignal(f)
+    let reads = 0
+    // 同一 pid 两读 creation 不等 = 读窗口内换主（增量 4096，避开 FILETIME ulp 吸收）
+    const readIdentity = (pid: number): PidIdentity | null => {
+      const live = f.live.get(pid)
+      if (live === undefined) return null
+      reads += 1
+      return { ...live, creationFt: reads % 2 === 1 ? live.creationFt + 4096 : live.creationFt, source: 'fixture' }
+    }
+    const killPid = vi.fn(() => true)
+    const listProcesses = vi.fn((): readonly ProcessRow[] => [{ pid: 101, ppid: 0, cmdline: TSC_BODY }])
+    const result = reclaimKillTick(makeTick(f, { killPid, readIdentity, listProcesses }))
+    expect(result.killed).toBeNull()
+    expect(killPid).not.toHaveBeenCalled()
+    expect(listProcesses).not.toHaveBeenCalled() // creation-mismatch 不碰进程表（不重定位、不降级）
+    const skips = readAudit(f).filter((entry) => entry.action === 'skip-mismatch')
+    expect(skips).toHaveLength(1)
+    expect(String(skips[0].detail)).toContain('skip=creation-mismatch')
+    expect(String(skips[0].detail)).toContain('creation 复读不等')
+    expect(String(skips[0].detail)).not.toContain('relocate=') // creation-mismatch 不走重定位/降级
   })
 })

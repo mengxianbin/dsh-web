@@ -22,9 +22,9 @@
  * is written at the same acquire moment as history, so history already
  * carries the holder; a stale-broken or crashed holder dies at the alive
  * filter. A pid no dsh file names is never a candidate — pool admission never
- * enumerates the process table (the B-class relocation below reads it once,
- * only to re-resolve a command a 自账 row already recorded, and never to admit
- * a candidate). A live holder with no flushed metrics row keeps
+ * enumerates the process table (the relocation / degrade legs below read it
+ * once, only to re-resolve a command a 自账 row already recorded, and never
+ * to admit a candidate). A live holder with no flushed metrics row keeps
  * releaseMB 0 → ranks last (safe direction).
  *
  * Queued exclusion (auto-repair linked-build 4b6c0d881, 2026-12-17): a
@@ -67,9 +67,41 @@
  *     process and never the innocent pid that now wears the number;
  *   · nothing located, or the located pid failing the gate → the old skip,
  *     fail-closed (A 类: the recorded job is dead, its memory already gone).
- * `identity-unreadable` / `creation-mismatch` never reach relocation — those
- * legs stay fail-closed exactly as kill-pool-identity-1204 left them, and the
- * gate function itself is byte-unchanged (zero 防误杀回退).
+ * `creation-mismatch` never reaches relocation — it stays fail-closed exactly
+ * as kill-pool-identity-1204 left it, and the gate function itself is
+ * byte-unchanged (zero 防误杀回退).
+ *
+ * Matching width (reclaim-skipmismatch-recur-1217 · B 修): the original
+ * `relocationMatch` demanded WHOLE-SENTENCE containment, but 自账 `cmd` is a
+ * logical label while the live line is a wrapper (`tsc -b X` vs
+ * `node …\tsc.js -b X`, tsx `--import file://…`, `cmd.exe /c ""pnpm…"`,
+ * `runner.js -- bash --norc -s` with the real command on stdin). Two-day
+ * reading: 1536/1537 rows missed. The match now falls back, ONLY when the
+ * whole sentence fails, to `programHead` agreement AND every path-shaped
+ * token of the recorded command (separator or extension; program head
+ * excluded) appearing verbatim in the live line — a command with no
+ * path-shaped token keeps whole-sentence strictness (labels do not relax).
+ * The located pid still clears the full `verifyCandidateIdentity` gate before
+ * anything dies, so the wider net changes who gets FOUND, never who gets
+ * KILLED without a gate pass.
+ *
+ * Degrade (reclaim-skipmismatch-recur-1217 · C 修): `identity-unreadable`
+ * used to be a straight fail-closed drop, which is right when the 自账 row is
+ * stale (job ended days ago) but wrong when the per-pid CIM read itself
+ * failed (spawn / 5s timeout / parse — five causes folded into one unaudited
+ * sentence until this change). Two legs:
+ *   · C0 telemetry — the identity read now returns a `cause`
+ *     (`no-process` / `spawn-fail` / `timeout` / `script-error` / `parse-fail`
+ *     / `creation-unreadable` / …) and the skip line carries `cause=`; still
+ *     fail-closed, behaviour unchanged, the next tick is attributable.
+ *   · C1 degrade gate — on `identity-unreadable` ONLY, re-resolve the
+ *     recorded command against the SAME once-per-tick table read, but with
+ *     the STRICT whole-sentence leg (a degrade without the creation read
+ *     demands the strongest cmd evidence) AND require the located process to
+ *     sit INSIDE the 自账 pid's tree (双闸 = 整句最严匹配 ∧ 树内). Both
+ *     hold → kill the 自账 pid (tree kill takes the body). Miss / out-of-tree
+ *     (the pid wears someone else's number) / unreadable table → the old
+ *     skip, fail-closed — the A-class direction is untouched.
  *
  * The executor lives here, not in the watcher: `taskkill /T /F`, the one
  * identity query behind it, and (only after a `cmdline-mismatch`) the single
@@ -149,7 +181,43 @@ export interface PidIdentity {
 }
 
 /** Identity seam: one read, one source. Default = win32 CIM single query. */
-export type ReadPidIdentity = (pid: number) => PidIdentity | null
+export type ReadPidIdentity = (pid: number) => IdentityReadResult
+
+/**
+ * Why an identity read returned nothing (C0 遥测, reclaim-skipmismatch-recur-1217).
+ * Every null the default reader can produce names its bucket, so a
+ * `skip=identity-unreadable … cause=<bucket>` audit line is attributable;
+ * `unreadable` = a seam answered plain `null` (tests / unknown).
+ */
+export type IdentityReadCause =
+  | 'non-win32'
+  | 'invalid-pid'
+  | 'spawn-fail'
+  | 'timeout'
+  | 'script-error'
+  | 'no-process'
+  | 'parse-fail'
+  | 'creation-unreadable'
+  | 'unreadable'
+
+/** A failed identity read carries its cause; `null` stays legal (seam 约定 = 未分类). */
+export interface IdentityReadFailure {
+  readonly cause: IdentityReadCause
+}
+
+/** What one identity read can answer. */
+export type IdentityReadResult = PidIdentity | IdentityReadFailure | null
+
+/** Narrow: a vouching read (has creation) vs a failure bucket vs plain null. */
+function isPidIdentity(value: IdentityReadResult): value is PidIdentity {
+  return value !== null && 'creationFt' in value
+}
+
+/** Cause of a non-vouching read (`null` = seam said nothing → 未分类). */
+function failureCause(value: IdentityReadResult): IdentityReadCause {
+  if (value === null) return 'unreadable'
+  return 'cause' in value ? value.cause : 'unreadable'
+}
 
 /** Why a candidate never reached the executor. */
 export type IdentitySkip = 'creation-mismatch' | 'cmdline-mismatch' | 'identity-unreadable'
@@ -170,13 +238,15 @@ const IDENTITY_SOURCE = 'win32-cim'
 /**
  * Default identity read — ONE source, ONE query: `Win32_Process` carries both
  * `CreationDate` and `CommandLine`, so pid + creation can never describe two
- * different processes. Non-win32 / dead pid / spawn or parse failure → null
- * (the gate reads that as「unreadable」and refuses to kill, fail-closed).
+ * different processes. Non-win32 / dead pid / spawn or parse failure → a
+ * `cause` bucket (C0 遥测; the gate reads that as「unreadable」and refuses to
+ * kill, fail-closed — behaviour identical to the pre-telemetry `null`).
  * @param pid - the candidate pid.
- * @returns its identity, or null when this source cannot vouch for it.
+ * @returns its identity, or the bucket explaining why this source cannot vouch.
  */
-function defaultReadIdentity(pid: number): PidIdentity | null {
-  if (process.platform !== 'win32' || !Number.isInteger(pid) || pid <= 0) return null
+function defaultReadIdentity(pid: number): IdentityReadResult {
+  if (process.platform !== 'win32') return { cause: 'non-win32' }
+  if (!Number.isInteger(pid) || pid <= 0) return { cause: 'invalid-pid' }
   try {
     const script =
       '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ' +
@@ -189,14 +259,42 @@ function defaultReadIdentity(pid: number): PidIdentity | null {
       encoding: 'utf8',
       timeout: 5_000,
     })
-    if (result.status !== 0 || result.stdout === null || result.stdout.trim() === '') return null
-    const row = JSON.parse(result.stdout) as { creationFt?: unknown; cmdline?: unknown }
-    const creationFt = typeof row.creationFt === 'number' ? row.creationFt : 0
-    if (!Number.isFinite(creationFt) || creationFt <= 0) return null // 读不到 creation = 不敢杀
-    return { creationFt, cmdline: typeof row.cmdline === 'string' ? row.cmdline : '', source: IDENTITY_SOURCE }
+    return interpretIdentitySpawn(result.status, result.error, result.stdout)
   } catch {
-    return null
+    return { cause: 'spawn-fail' }
   }
+}
+
+/**
+ * Pure interpreter of ONE spawn result (exported so fixtures can forge every
+ * `cause` bucket without spawning a real pwsh — isolation discipline: zero
+ * child processes in tests).
+ * @param status - `spawnSync` exit status (`null` = killed/never ran).
+ * @param error - `spawnSync` error (`ETIMEDOUT` = the 5s cap fired).
+ * @param stdout - raw stdout the query printed.
+ * @returns the vouching identity, or the failure bucket.
+ */
+export function interpretIdentitySpawn(
+  status: number | null,
+  error: Error | null | undefined,
+  stdout: string | null,
+): IdentityReadResult {
+  if (error !== undefined && error !== null) {
+    return { cause: (error as NodeJS.ErrnoException).code === 'ETIMEDOUT' ? 'timeout' : 'spawn-fail' }
+  }
+  if (status === null) return { cause: 'spawn-fail' }
+  if (status !== 0) return { cause: 'script-error' }
+  if (stdout === null || stdout.trim() === '') return { cause: 'no-process' } // $p 查无此人
+  let row: unknown
+  try {
+    row = JSON.parse(stdout)
+  } catch {
+    return { cause: 'parse-fail' }
+  }
+  const creationFt = typeof (row as { creationFt?: unknown }).creationFt === 'number' ? (row as { creationFt: number }).creationFt : 0
+  if (!Number.isFinite(creationFt) || creationFt <= 0) return { cause: 'creation-unreadable' } // 读不到 creation = 不敢杀
+  const cmdline = (row as { cmdline?: unknown }).cmdline
+  return { creationFt, cmdline: typeof cmdline === 'string' ? cmdline : '', source: IDENTITY_SOURCE }
 }
 
 /** Lower-case, collapse runs of whitespace, drop one layer of quoting. */
@@ -255,8 +353,13 @@ export function cmdlineSnapshotMatches(recorded: string, live: string): boolean 
 export function verifyCandidateIdentity(candidate: KillCandidate, read: ReadPidIdentity): IdentityVerdict {
   const first = read(candidate.pid)
   const second = read(candidate.pid)
-  if (first === null || second === null) {
-    return { ok: false, skip: 'identity-unreadable', detail: `pid=${String(candidate.pid)} creation 读不到（fail-closed 不杀）` }
+  if (!isPidIdentity(first) || !isPidIdentity(second)) {
+    const cause = failureCause(!isPidIdentity(first) ? first : second)
+    return {
+      ok: false,
+      skip: 'identity-unreadable',
+      detail: `pid=${String(candidate.pid)} creation 读不到（fail-closed 不杀） cause=${cause}`,
+    }
   }
   if (first.source !== second.source) {
     return {
@@ -375,18 +478,15 @@ function isInTree(pid: number, ancestor: number, byPid: ReadonlyMap<number, Proc
 }
 
 /**
- * Relocation match — the STRONGEST leg of the snapshot check only (full-sentence
- * containment), deliberately narrower than `cmdlineSnapshotMatches`'s three legs.
- * The gate's weaker legs (`live.includes(head)` — head `tsc` sits inside
- * `tsconfig`, head `node` inside any node line) are tolerable for a pid the 自账
- * already names, but relocation may hand the executor a pid NO dsh file names,
- * so it only ever accepts a process whose line carries the whole recorded
- * command. A miss = the old skip (fail-closed) —漏杀不误杀.
+ * Strict relocation match — WHOLE-SENTENCE containment only (the original
+ * 1208 leg). This is the strongest cmd evidence there is, so it is what the
+ * C-class degrade gate (no creation read available) stands on: a miss = the
+ * old skip (fail-closed) — 漏杀不误杀.
  * @param recorded - the cmd snapshot the 自账 row carries.
- * @param live - the candidate process's command line from the table read.
+ * @param live - a candidate process's command line from the table read.
  * @returns true only when the live line contains the whole recorded command.
  */
-function relocationMatch(recorded: string, live: string): boolean {
+function strictRelocationMatch(recorded: string, live: string): boolean {
   const rec = normalizeCmdline(recorded)
   const liv = normalizeCmdline(live)
   if (rec === '' || liv === '') return false
@@ -394,9 +494,69 @@ function relocationMatch(recorded: string, live: string): boolean {
 }
 
 /**
- * B 类重定位 (reclaim-skipmismatch-1208) — re-resolve the 自账 `cmd` snapshot
- * against one process-table read with `relocationMatch` (whole-command
- * containment only). A match inside the candidate's own tree wins (the
+ * Relocation match (B 修, reclaim-skipmismatch-recur-1217): whole-sentence
+ * first; only when that fails, fall back to `programHead` agreement AND every
+ * PATH-SHAPED token of the recorded command (separator or extension, program
+ * head excluded) appearing verbatim in the live line. The fallback exists
+ * because 自账 `cmd` is a logical label while the live line is a wrapper
+ * (`tsc -b X` vs `node …tsc.js -b X`, tsx `--import file://…`, `cmd.exe /c
+ * ""pnpm…"`) — whole-sentence alone missed 1536/1537 rows in the two-day
+ * window (reclaim-skipmismatch-recur-1217 readings). A recorded command with
+ * NO path-shaped token never relaxes (labels keep whole-sentence strictness),
+ * and the located pid still clears the full identity gate before anything
+ * dies — the wider net changes who gets FOUND, never who gets KILLED ungated.
+ * @param recorded - the cmd snapshot the 自账 row carries.
+ * @param live - the candidate process's command line from the table read.
+ * @returns true when the live line can be the recorded one's process.
+ */
+function relocationMatch(recorded: string, live: string): boolean {
+  if (strictRelocationMatch(recorded, live)) return true
+  const rec = normalizeCmdline(recorded)
+  const liv = normalizeCmdline(live)
+  if (rec === '' || liv === '') return false
+  const head = programHead(rec)
+  if (head === '') return false
+  const tokens = rec.split(' ').slice(1).filter((token) =>
+    token.includes('/') || token.includes('\\') || token.includes('.'),
+  )
+  if (tokens.length === 0) return false // 无路径型参数 = 不放宽（整句最严）
+  if (!liv.includes(head) && programHead(liv) !== head) return false
+  return tokens.every((token) => liv.includes(token))
+}
+
+/** Row matcher seam shared by the B (relaxed) and C (strict) locate legs. */
+type RowMatch = (recorded: string, live: string) => boolean
+
+/**
+ * Shared locate step: filter the one table read by `match`, prefer a hit
+ * inside the candidate's own tree, fall back to the first hit elsewhere.
+ * @param candidate - the pool row whose recorded cmd is being re-resolved.
+ * @param rows - one process-table read.
+ * @param match - which matching leg to apply (relaxed = B, strict = C).
+ * @returns where the recorded command lives, or null when it is gone (A 类).
+ */
+function locateRecordedTarget(
+  candidate: KillCandidate,
+  rows: readonly ProcessRow[],
+  match: RowMatch,
+): RelocatedTarget | null {
+  const matches = rows.filter((row) => match(candidate.cmd, row.cmdline))
+  if (matches.length === 0) return null
+  const byPid = new Map(rows.map((row) => [row.pid, row] as const))
+  const inTree = matches.find((row) => isInTree(row.pid, candidate.pid, byPid))
+  const chosen = inTree ?? matches[0]
+  return {
+    killPid: inTree === undefined ? chosen.pid : candidate.pid,
+    locatedPid: chosen.pid,
+    locatedCmdline: chosen.cmdline,
+    inTree: inTree !== undefined,
+  }
+}
+
+/**
+ * B 类重定位 (reclaim-skipmismatch-1208, 宽度补丁 = reclaim-skipmismatch-recur-1217)
+ * — re-resolve the 自账 `cmd` snapshot against one process-table read with the
+ * RELAXED `relocationMatch`. A match inside the candidate's own tree wins (the
  * recorded job IS this pid's job → kill the 自账 pid, tree kill takes the
  * body); otherwise the first match elsewhere is the真身 of a recycled 自账
  * pid (kill it, never the innocent pid wearing the number). This only ever
@@ -408,17 +568,7 @@ function relocationMatch(recorded: string, live: string): boolean {
  * @returns where the recorded command lives, or null when it is gone (A 类).
  */
 export function relocateRecordedTarget(candidate: KillCandidate, rows: readonly ProcessRow[]): RelocatedTarget | null {
-  const matches = rows.filter((row) => relocationMatch(candidate.cmd, row.cmdline))
-  if (matches.length === 0) return null
-  const byPid = new Map(rows.map((row) => [row.pid, row] as const))
-  const inTree = matches.find((row) => isInTree(row.pid, candidate.pid, byPid))
-  const chosen = inTree ?? matches[0]
-  return {
-    killPid: inTree === undefined ? chosen.pid : candidate.pid,
-    locatedPid: chosen.pid,
-    locatedCmdline: chosen.cmdline,
-    inTree: inTree !== undefined,
-  }
+  return locateRecordedTarget(candidate, rows, relocationMatch)
 }
 
 /** Parse the metrics jsonl: latest row wins per pid (file order = time order). */
@@ -659,7 +809,8 @@ export function reclaimKillTick(input: KillTickInput): KillTickResult {
   // cmdline 快照核对，mismatch → 剔出本拍池 + skip-mismatch 留痕、绝不杀；
   // 全部不符 = 池空语义（无尝试、不耗预算）。
   const readIdentity = input.readIdentity ?? defaultReadIdentity
-  // B 类重定位的进程表：lazy、整拍至多读一次（只有真撞上 cmdline-mismatch 才读）。
+  // 重定位 / 降级共用的进程表：lazy、整拍至多读一次（只有真撞上
+  // cmdline-mismatch 或 identity-unreadable 才读；正常拍零成本）。
   let tableRows: readonly ProcessRow[] | null = null
   const processTable = (): readonly ProcessRow[] => {
     if (tableRows !== null) return tableRows
@@ -667,7 +818,7 @@ export function reclaimKillTick(input: KillTickInput): KillTickResult {
       const rows = (input.listProcesses ?? defaultListProcesses)()
       tableRows = Array.isArray(rows) ? rows : []
     } catch {
-      tableRows = [] // 表读不到 = 不重定位 = 维持原 skip（fail-closed，绝不因此多杀）
+      tableRows = [] // 表读不到 = 不重定位/不降级 = 维持原 skip（fail-closed，绝不因此多杀）
     }
     return tableRows
   }
@@ -678,7 +829,9 @@ export function reclaimKillTick(input: KillTickInput): KillTickResult {
       target = candidate
       break
     }
-    // 只有 cmdline-mismatch 走重定位（B 类）；读不到/creation 不符仍是 fail-closed 原样。
+    // cmdline-mismatch → B 类重定位（放宽匹配，被定位者仍过同一身份闸）；
+    // identity-unreadable → C1 降级双闸（整句最严匹配 ∧ 树内，不依赖 creation）；
+    // creation-mismatch（pid 已换主）→ 仍 fail-closed 原样，绝不降级。
     let relocate = ''
     if (verdict.skip === 'cmdline-mismatch') {
       const hit = relocateRecordedTarget(candidate, processTable())
@@ -695,6 +848,21 @@ export function reclaimKillTick(input: KillTickInput): KillTickResult {
           break
         }
         relocate = ` relocate=gate-refused(${locatedVerdict.skip ?? 'identity-unreadable'})`
+      }
+    } else if (verdict.skip === 'identity-unreadable') {
+      // C1 降级闸（cmd + 进程树双闸，仍防误杀）：身份读不到（C0 已在 detail 记
+      // cause=）→ 同一份整拍进程表按自账 cmd **整句最严**匹配定位（降级没有
+      // creation 读，就要求最强 cmd 证据）；命中且在自账 pid 树内 = 双闸成立
+      // → 杀自账 pid（树杀连带真身）。树外 = 号被别人复用，不杀；无命中 /
+      // 表读不到 = 维持 fail-closed skip（A 类正确方向零回退）。
+      const hit = locateRecordedTarget(candidate, processTable(), strictRelocationMatch)
+      if (hit === null) {
+        relocate = ' relocate=miss'
+      } else if (!hit.inTree) {
+        relocate = ' relocate=out-of-tree'
+      } else {
+        target = candidate
+        break
       }
     }
     recordReclaimAudit(input.dshHome, {
