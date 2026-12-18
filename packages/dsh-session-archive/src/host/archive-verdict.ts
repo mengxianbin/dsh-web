@@ -1216,18 +1216,26 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       if (typeof body !== 'object' || body === null) return null
       const record = body as { ok?: unknown; rows?: unknown }
       if (record.ok !== true || !Array.isArray(record.rows)) return null
-      let row: { id?: unknown; taskRef?: unknown; archived?: unknown } | undefined
+      let row: { id?: unknown; taskRef?: unknown; extensions?: unknown; archived?: unknown } | undefined
       for (const raw of record.rows) {
         const entry = raw as { id?: unknown }
         if (typeof entry.id !== 'string') continue
         if (canonicalSessionId(entry.id) !== wanted) continue
-        row = entry as { id?: unknown; taskRef?: unknown; archived?: unknown }
+        row = entry as { id?: unknown; taskRef?: unknown; extensions?: unknown; archived?: unknown }
         break
       }
-      // No row (查无) or `taskRef: null` (write side not landed) = NO binding
-      // record → the FSM authority decides next — a taskRef-less row must not
-      // count as a record or the 4t-non-task chain breaks (待钉点1).
-      if (row === undefined || typeof row.taskRef !== 'string' || row.taskRef === '') return { kind: 'none' }
+      if (row === undefined) return { kind: 'none' }
+      // Row field dual-read (S0 `session-ext-area-design-1217` shape, 2026-12-18
+      // 分期4): `extensions.taskRef ?? taskRef` — both row generations agree.
+      const extensions = row.extensions
+      const taskRef = (typeof extensions === 'object' && extensions !== null
+        ? (extensions as Record<string, unknown>).taskRef
+        : undefined) ?? row.taskRef
+      // No row (查无) or no binding value (write side not landed = `taskRef: null`
+      // / `extensions` 缺键) = NO binding record → the FSM authority decides next —
+      // a taskRef-less row must not count as a record or the 4t-non-task chain
+      // breaks (待钉点1).
+      if (typeof taskRef !== 'string' || taskRef === '') return { kind: 'none' }
       // workspaceId is not a native-face column (回执 workspaceid-row: dsh-web
       // resolves it in-process). No owner → no record, mirroring the old
       // row-without-workspaceId skip (both fold to the FSM fallback below).
@@ -1238,8 +1246,8 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
         owner = null
       }
       if (typeof owner !== 'string' || owner === '') return { kind: 'none' }
-      if (row.archived === true) return { kind: 'dead', taskRef: row.taskRef, workspaceId: owner }
-      return { kind: 'alive', taskRef: row.taskRef, workspaceId: owner }
+      if (row.archived === true) return { kind: 'dead', taskRef, workspaceId: owner }
+      return { kind: 'alive', taskRef, workspaceId: owner }
     },
 
     workspaceOf(sessionId: string): string | undefined | null {

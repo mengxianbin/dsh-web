@@ -8,7 +8,6 @@ import type { DispatchFsmSeam } from '../src/host/fsm-seam.ts'
 import {
   makeDispatchRoutes,
   makeHealthRoute,
-  makeBindingsRoute,
   makeSessionSendRoute,
   makeSessionStopRoute,
   parseDispatchBody,
@@ -277,7 +276,6 @@ function fakeBindings(overrides: Partial<DispatchBindingStore> = {}): DispatchBi
     recorded,
     async findAlive() { return undefined },
     async record(binding) { recorded.push(binding) },
-    async list() { return recorded.map((binding) => ({ ...binding, alive: true })) },
     ...overrides,
   }
 }
@@ -519,43 +517,17 @@ describe('dispatch gate serialization', () => {
   })
 })
 
-describe('bindings route', () => {
-  it('serves the ledger with live aliveness, loopback-fenced and GET-only', async () => {
-    const bindings = fakeBindings({
-      async list() {
-        return [
-          { taskRef: 'a#1', sessionId: 'session-alive', workspaceId: 'ws-1', createdAt: '2026-10-19T01:00:00.000Z', alive: true },
-          { taskRef: 'a#2', sessionId: 'session-dead', workspaceId: 'ws-1', createdAt: '2026-10-19T02:00:00.000Z', alive: false },
-        ]
-      },
-    })
-    const handler = makeBindingsRoute(bindings).handler!
-    const captured = await run(handler, fakeReq('GET', undefined, { url: '/api/session-dispatch/bindings' }))
-    expect(captured.status).toBe(200)
-    expect(captured.body).toEqual({
-      ok: true,
-      bindings: [
-        { taskRef: 'a#1', sessionId: 'session-alive', workspaceId: 'ws-1', createdAt: '2026-10-19T01:00:00.000Z', alive: true },
-        { taskRef: 'a#2', sessionId: 'session-dead', workspaceId: 'ws-1', createdAt: '2026-10-19T02:00:00.000Z', alive: false },
-      ],
-    })
-    const denied = await run(handler, fakeReq('GET', undefined, { url: '/api/session-dispatch/bindings', loopback: false }))
-    expect(denied.status).toBe(403)
-    const wrongMethod = await run(handler, fakeReq('POST', undefined, { url: '/api/session-dispatch/bindings' }))
-    expect(wrongMethod.status).toBe(405)
-  })
-
-  it('answers 500 when the store list fails', async () => {
-    const bindings = fakeBindings({ async list() { throw new Error('corrupt ledger') } })
-    const handler = makeBindingsRoute(bindings).handler!
-    const captured = await run(handler, fakeReq('GET', undefined, { url: '/api/session-dispatch/bindings' }))
-    expect(captured.status).toBe(500)
-    expect(captured.body).toMatchObject({ ok: false })
-  })
-
-  it('is registered by makeDispatchRoutes only when a store is composed', () => {
+describe('bindings route removal (bindings-retire-consumers-1202)', () => {
+  it('makeDispatchRoutes registers no bindings endpoint, with or without a store composed', () => {
     expect(makeDispatchRoutes(happyServices())).toHaveLength(2)
-    expect(makeDispatchRoutes(happyServices({ bindings: fakeBindings() }))).toHaveLength(3)
+    expect(makeDispatchRoutes(happyServices({ bindings: fakeBindings() }))).toHaveLength(2)
+  })
+
+  it('the store surface keeps only the gate faces (findAlive/record; list() removed with the endpoint)', () => {
+    const store = fakeBindings()
+    expect(typeof store.findAlive).toBe('function')
+    expect(typeof store.record).toBe('function')
+    expect('list' in store).toBe(false)
   })
 })
 

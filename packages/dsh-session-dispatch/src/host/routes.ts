@@ -97,24 +97,17 @@ export interface DispatchBinding {
   readonly createdAt: string
 }
 
-/** One binding as served by GET /api/session-dispatch/bindings, with live aliveness. */
-export interface DispatchBindingView extends DispatchBinding {
-  readonly alive: boolean
-}
-
-/** Quick-ledger surface consumed by the dispatch and bindings routes. */
+/** Quick-ledger surface consumed by the dispatch route's regression gate. */
 export interface DispatchBindingStore {
   /** The newest still-alive binding for a taskRef, or undefined (dead bindings do not gate). */
   findAlive(taskRef: string): Promise<DispatchBinding | undefined>
   /**
    * Durably append one binding (atomic temp-file + rename). The dispatch route
-   * stopped calling it (bindings-writer-drop-1203): the store now only serves
-   * the read faces — findAlive for the re-dispatch gate, list for
-   * GET /bindings append-only history.
+   * stopped calling it (bindings-writer-drop-1203): the store only serves
+   * findAlive for the re-dispatch gate — the `GET /bindings` read face and
+   * its `list()` accessor were removed by bindings-retire-consumers-1202.
    */
   record(binding: DispatchBinding): Promise<void>
-  /** All bindings ever recorded, each annotated with live aliveness. */
-  list(): Promise<DispatchBindingView[]>
 }
 
 /**
@@ -436,7 +429,8 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
         // 方向反转: 原快账 findAlive 读失败 = fail-open 放行 → 现 FSM 读失败 = 503 拒
         // (可用性四问拍定 fail-closed); 无记录 / 非活 → 放行建会话。快账写者已摘
         // (bindings-writer-drop-1203: 本路由不再写快账, 写者归零、文件不再长; 快账只余
-        // 读口 findAlive 回归门与 GET /bindings append-only 历史读面)。409 响应体形状不变。
+        // 读口 findAlive 回归门——GET /bindings 端点与其 list 读面已随
+        // bindings-retire-consumers-1202 摘除)。409 响应体形状不变。
         if (seam !== undefined && taskRef !== undefined && fsmSeam !== undefined && origin !== undefined) {
           const verdict = fsmLiveGateOf(await fsmSeam.get(origin, 'state'), taskRef)
           if (verdict.kind === 'unreadable') {
@@ -708,27 +702,6 @@ export function makeHealthRoute(): WebRoute {
   }
 }
 
-/** GET /api/session-dispatch/bindings — the quick ledger: every binding with live aliveness. */
-export function makeBindingsRoute(bindings: DispatchBindingStore): WebRoute {
-  return {
-    kind: 'exact',
-    path: `${DISPATCH_API_PREFIX}/bindings`,
-    handler: async (req, res) => {
-      if (!fenced(req, res)) return
-      if (req.method !== 'GET') {
-        writeJson(res, 405, { ok: false, error: 'method not allowed: use GET' })
-        return
-      }
-      try {
-        const list = await bindings.list()
-        writeJson(res, 200, { ok: true, bindings: list }, { 'cache-control': 'no-store' })
-      } catch (error) {
-        writeJson(res, 500, { ok: false, error: errorDetail(error) })
-      }
-    },
-  }
-}
-
 /**
  * GET /api/session-dispatch/attention — read-only attention ledger surface:
  * the canonical session id → class map the hover card's session-origin line
@@ -968,10 +941,9 @@ export function makeSessionStopRoute(services: SessionStopServices): WebRoute {
   }
 }
 
-/** All dispatch routes: the POST endpoint, its liveness probe, the bindings ledger, and the attention read face. */
+/** All dispatch routes: the POST endpoint, its liveness probe, and the attention read face (the bindings endpoint was removed by bindings-retire-consumers-1202). */
 export function makeDispatchRoutes(services: DispatchServices): WebRoute[] {
   const routes = [makeDispatchRoute(services), makeHealthRoute()]
-  if (services.bindings !== undefined) routes.push(makeBindingsRoute(services.bindings))
   if (services.attention !== undefined) routes.push(makeAttentionRoute(services.attention))
   return routes
 }

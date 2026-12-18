@@ -6,8 +6,9 @@ DSH Web 的纯 REST 会话派发：`POST /api/session-dispatch` 通过 Host 自�
 创建钉住指定工作区的会话并排入首条提示词，响应 `{ ok: true, sessionId }`。派发可
 携带不透明的 `taskRef` 用于防撞：该 taskRef 仍有活会话时同样的派发被 `409` 拒绝。
 快账（`$DSH_HOME/dispatch-bindings.json`）的写者已摘（bindings-writer-drop-1203）：
-派发不再向快账追加绑定，文件不再随派发增长；快账只剩读口——409 回归门读活绑定，
-`GET /api/session-dispatch/bindings` 提供带实时活性的 append-only 历史账面条目。
+派发不再向快账追加绑定，文件不再随派发增长；快账只剩回归门读口（findAlive）——
+`GET /api/session-dispatch/bindings` 端点已随 bindings-retire-consumers-1202 摘除，
+读方改走原生面 `GET /api/session.query`。
 `POST /api/session-send` 向既有会话投递一条提示词（默认 queue；可选 `mode`
 字段可 steer 注入运行中 turn 的下一步边界）。`POST /api/session-stop` 取消既有会话的当前 turn——排队
 输入保留，会话可再经 session-send 唤醒。每次派发还会向注意力账本（`$DSH_HOME/session-attention.json`）
@@ -131,18 +132,17 @@ Host 拒绝（目标不在 attach = `session/not-found`、subagent 归属拒绝�
 
 重启核验用存活探针：`200 { ok: true, service: "dsh-session-dispatch" }`。
 
-### `GET /api/session-dispatch/bindings`
+### `GET /api/session-dispatch/bindings`（已摘除）
 
-快账：`200 { ok: true, bindings: [...] }`，每条绑定（`taskRef`、`sessionId`、
-`workspaceId`、`title`、`createdAt`）附实时 `alive` 布尔值（该会话在某个工作区
-的 `sessionIds` 中且不在 `archivedSessionIds` 中）。快账是运行占用传感器，不是
-任务账本——git 板唯一权威。
+端点已随 bindings-retire-consumers-1202 摘除：读方改走原生面
+`GET /api/session.query`。快账文件本身保留（append-only 历史；409 回归门
+仍经 `findAlive` 读活绑定）。
 
 ## 结构
 
 - `src/index.ts`——插件入口：注入 `webServer`、`sessionController`、
-  `workspaceRegistry`，注册派发、健康、绑定、session-send 与 session-stop
-  五条路由；运行注意力启动 pass、首条消息分类钩子与紧随其后的 `sessionClass`
+  `workspaceRegistry`，注册派发、健康、session-send 与 session-stop
+  四条路由；运行注意力启动 pass、首条消息分类钩子与紧随其后的 `sessionClass`
   回填 pass。
 - `src/host/class-projection.ts`——`sessionClass` 投影：从
   `plugin:session-dispatch/attention` 记录折出三值分类、活会话追加缝，以及每

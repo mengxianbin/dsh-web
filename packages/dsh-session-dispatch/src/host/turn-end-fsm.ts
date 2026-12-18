@@ -46,6 +46,8 @@ import { canonicalSessionId } from './bindings.ts'
  * read failure (non-200, bad body, network, timeout) → `undefined` = unbound,
  * mirroring the old `store.list().catch(() => [])` so the C-leg's unbound
  * path (no FSM entry) is unchanged. Read-only, ⛔ no binding semantics touched.
+ * Row field dual-read (S0 `session-ext-area-design-1217` shape, 2026-12-18
+ * 分期4): `extensions.taskRef ?? taskRef` — both row generations agree.
  */
 export function makeNativeTaskRefResolver(origin: () => string): (sessionId: string) => Promise<string | undefined> {
   return async (sessionId) => {
@@ -58,7 +60,10 @@ export function makeNativeTaskRefResolver(origin: () => string): (sessionId: str
     const body = await response.json().catch(() => undefined) as { ok?: unknown; rows?: unknown } | undefined
     if (body === undefined || body.ok !== true || !Array.isArray(body.rows)) return undefined
     const hit = (body.rows as Array<Record<string, unknown>>).find((row) => row.id === id)
-    const taskRef = hit?.taskRef
+    const extensions = hit?.extensions
+    const taskRef = (typeof extensions === 'object' && extensions !== null
+      ? (extensions as Record<string, unknown>).taskRef
+      : undefined) ?? hit?.taskRef
     return typeof taskRef === 'string' && taskRef !== '' ? taskRef : undefined
   }
 }

@@ -281,6 +281,23 @@ describe('createLoopbackChainPorts.resolveSpawnTarget — native face mode② (b
     }
   })
 
+  it('S0 row shape: extensions.taskRef → ok target carries taskRef (双行形同判, session-ext-area-design-1217)', async () => {
+    stubFetch({ ok: true, rows: [{ id: SID, cwd: '/w', origin: 'user', running: false, archived: false, extensions: { taskRef: TASK_REF } }] })
+    const ports = createLoopbackChainPorts({ apiBase: BASE, home: homeWith('ws-alpha', SID) })
+    await expect(ports.resolveSpawnTarget(SID)).resolves.toEqual({
+      ok: true,
+      target: { workspaceId: 'ws-alpha', taskRef: TASK_REF },
+    })
+  })
+
+  it('S0 row shape: extensions {} 缺键 → ok target without a taskRef key (双行形同判)', async () => {
+    stubFetch({ ok: true, rows: [{ id: SID, cwd: '/w', origin: 'user', running: false, archived: false, extensions: {} }] })
+    const ports = createLoopbackChainPorts({ apiBase: BASE, home: homeWith('ws-alpha', SID) })
+    const result = await ports.resolveSpawnTarget(SID)
+    expect(result.ok).toBe(true)
+    if (result.ok) expect('taskRef' in result.target).toBe(false)
+  })
+
   it('workspace.json has no row → "has no workspaceId" (old row-without-workspaceId mirror)', async () => {
     stubFetch({ ok: true, rows: [ROW] })
     const ports = createLoopbackChainPorts({ apiBase: BASE, home: homeWith(undefined, SID) })

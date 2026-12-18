@@ -38,9 +38,9 @@ export const Config: z<Config> = z.object({
  * still has a live session (FSM state first, then the quick ledger's
  * live-binding regression gate); the quick ledger
  * (`$DSH_HOME/dispatch-bindings.json`) lost its writer with
- * bindings-writer-drop-1203 — dispatch appends no row — while
- * `GET /api/session-dispatch/bindings` serves its append-only history with
- * live aliveness.
+ * bindings-writer-drop-1203 — dispatch appends no row — and its bindings
+ * read endpoint was removed by bindings-retire-consumers-1202 (consumers
+ * read the native `GET /api/session.query` face instead).
  * `POST /api/session-send` delivers one prompt onto an existing Session:
  * `queue` (the default, the pre-field wire semantic) waits for the current
  * turn, `steer` injects at the current turn's next step boundary (idle or

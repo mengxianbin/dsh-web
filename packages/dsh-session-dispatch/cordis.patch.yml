@@ -3,7 +3,8 @@
 # shape — install it into a dsh profile
 # (`dsh plugin --profile <name> add link:<repo>/packages/dsh-session-dispatch`).
 # The single row mounts the host side only (POST /api/session-dispatch,
-# GET /api/session-dispatch/health, GET /api/session-dispatch/bindings); the
+# GET /api/session-dispatch/health; the GET bindings endpoint was removed by
+# bindings-retire-consumers-1202); the
 # package declares no `dsh.client` face, so nothing appears in the browser
 # roster.
 - insert:

@@ -342,6 +342,16 @@ describe('makeNativeTaskRefResolver — native face mode② (bindings-retire-con
     await expect(resolveNativeTaskRef()(SESSION)).resolves.toBeUndefined()
   })
 
+  it('S0 row shape: extensions.taskRef → taskRef (双行形同判, session-ext-area-design-1217)', async () => {
+    stubFetch({ ok: true, rows: [{ id: ID, cwd: '/w', origin: 'user', running: false, archived: false, extensions: { taskRef: TASK_REF } }] })
+    await expect(resolveNativeTaskRef()(SESSION)).resolves.toBe(TASK_REF)
+  })
+
+  it('S0 row shape: extensions {} 缺键 → undefined = unbound (双行形同判)', async () => {
+    stubFetch({ ok: true, rows: [{ id: ID, cwd: '/w', origin: 'user', running: false, archived: false, extensions: {} }] })
+    await expect(resolveNativeTaskRef()(SESSION)).resolves.toBeUndefined()
+  })
+
   it('row absent (查无) → undefined = unbound', async () => {
     stubFetch({ ok: true, rows: [] })
     await expect(resolveNativeTaskRef()(SESSION)).resolves.toBeUndefined()

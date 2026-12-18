@@ -1,14 +1,17 @@
 /**
  * The dispatch quick ledger ("kuai zhang"): durable task-to-session bindings
  * written when a dispatch carries an opaque `taskRef`, plus the live-alive
- * query the 409 dedupe gate and `GET /api/session-dispatch/bindings` share.
+ * query the 409 dedupe gate reads (findAlive).
  *
  * This ledger records what a session is *doing* (the runtime occupancy
  * sensor); it is not the task account of record — the git board stays the
  * only authority. Bindings therefore live on local disk
  * (`$DSH_HOME/dispatch-bindings.json`), never in the repository, and a dead
- * binding is not deleted: the bindings endpoint reports `alive: false` and
- * the caller decides (reclaim, re-dispatch, or ignore).
+ * binding is not deleted: findAlive simply skips it (dead bindings do not
+ * gate) while the file keeps the append-only history. The bindings read
+ * endpoint and this module's `list()` accessor were removed by
+ * bindings-retire-consumers-1202 — consumers read the native
+ * `GET /api/session.query` face instead.
  *
  * Aliveness reads `$DSH_HOME/storages/workspace.json`: a session is alive
  * when its id appears in some workspace's `sessionIds` and not in
@@ -19,7 +22,7 @@
 
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { DispatchBinding, DispatchBindingStore, DispatchBindingView } from './routes.ts'
+import type { DispatchBinding, DispatchBindingStore } from './routes.ts'
 
 /** Persisted ledger document. Append-only in practice; full rewrite per write. */
 export interface BindingsDocument {
@@ -231,15 +234,6 @@ export class FileBindingStore implements DispatchBindingStore {
     const doc = await this.readDocument()
     doc.bindings.push(binding)
     await writeJsonAtomic(this.bindingsPath, doc)
-  }
-
-  async list(): Promise<DispatchBindingView[]> {
-    const doc = await this.readDocument()
-    const alive = await this.readAlive()
-    return doc.bindings.map((binding) => ({
-      ...binding,
-      alive: alive.has(canonicalSessionId(binding.sessionId)),
-    }))
   }
 }
 

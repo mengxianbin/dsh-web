@@ -249,7 +249,13 @@ export function createLoopbackChainPorts(options: { apiBase: string; home?: stri
       if (hit === undefined) return { ok: false, detail: `no dispatch binding for ${sourceSessionId}` }
       const workspaceId = home === undefined ? undefined : workspaceIdOf(home, sourceSessionId)
       if (workspaceId === undefined) return { ok: false, detail: `binding for ${sourceSessionId} has no workspaceId` }
-      const taskRef = typeof hit.taskRef === 'string' && hit.taskRef !== '' ? hit.taskRef : undefined
+      // Row field dual-read (S0 `session-ext-area-design-1217` shape, 2026-12-18
+      // 分期4): `extensions.taskRef ?? taskRef` — both row generations agree.
+      const extensions = hit.extensions
+      const raw = (typeof extensions === 'object' && extensions !== null
+        ? (extensions as Record<string, unknown>).taskRef
+        : undefined) ?? hit.taskRef
+      const taskRef = typeof raw === 'string' && raw !== '' ? raw : undefined
       return { ok: true, target: { workspaceId, ...(taskRef === undefined ? {} : { taskRef }) } }
     },
     async archive(sessionId, reason) {

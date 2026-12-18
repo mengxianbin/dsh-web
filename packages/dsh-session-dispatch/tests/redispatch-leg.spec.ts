@@ -181,7 +181,6 @@ describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）',
       bindings: {
         findAlive: async () => undefined,
         record: async () => undefined,
-        list: async () => [],
       },
       fsm: makeLoopbackFsmSeam(),
     }

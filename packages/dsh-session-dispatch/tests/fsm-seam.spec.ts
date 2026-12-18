@@ -133,7 +133,6 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
       bindings: {
         findAlive: async () => undefined,
         record: async () => { counters.bindings += 1 },
-        list: async () => [],
       },
       fsm: makeLoopbackFsmSeam(),
     }

@@ -149,7 +149,6 @@ describe('死会话释放→重派 dispatch 端到端（fsm-release-path-1205）
       bindings: {
         findAlive: async () => undefined,
         record: async () => undefined,
-        list: async () => [],
       },
       fsm: makeLoopbackFsmSeam(),
     }

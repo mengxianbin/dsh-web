@@ -9,10 +9,10 @@ carry an opaque `taskRef` for collision gating: while that taskRef still
 has a live session the same dispatch is refused with `409`. The quick ledger
 (`$DSH_HOME/dispatch-bindings.json`) has lost its writer
 (bindings-writer-drop-1203): a dispatch appends nothing, so the file no
-longer grows with dispatches. The ledger keeps only its read faces — the
-re-dispatch regression gate reads live bindings, and
-`GET /api/session-dispatch/bindings` serves the append-only history with live
-aliveness.
+longer grows with dispatches. The ledger keeps only its regression-gate read
+face (findAlive); the `GET /api/session-dispatch/bindings` endpoint was
+removed by bindings-retire-consumers-1202 — consumers read the native
+`GET /api/session.query` face instead.
 `POST /api/session-send` delivers one prompt onto an existing Session
 (queue by default; an optional `mode` field steers into the running turn's
 next step boundary).
@@ -166,18 +166,17 @@ subagent ownership refusal), `403` non-loopback, `405` wrong method. The
 Liveness probe for restart verification: `200 { ok: true, service:
 "dsh-session-dispatch" }`.
 
-### `GET /api/session-dispatch/bindings`
+### `GET /api/session-dispatch/bindings` (removed)
 
-The quick ledger: `200 { ok: true, bindings: [...] }`, one entry per recorded
-binding (`taskRef`, `sessionId`, `workspaceId`, `title`, `createdAt`) plus a
-real-time `alive` boolean (the session is in some workspace's `sessionIds`
-and not in `archivedSessionIds`). The ledger is a runtime occupancy sensor,
-not a task account of record — the git board stays the only authority.
+Endpoint removed by `bindings-retire-consumers-1202`: consumers read the
+native `GET /api/session.query` face instead. The ledger file itself stays
+(append-only history; the 409 regression gate still reads live bindings
+through `findAlive`).
 
 ## Layout
 
 - `src/index.ts` — plugin entry: injects `webServer`, `sessionController`,
-  `workspaceRegistry`; registers the dispatch, health, bindings,
+  `workspaceRegistry`; registers the dispatch, health,
   session-send, and session-stop routes; runs the attention startup pass,
   the first-message classification hook, and the `sessionClass` backfill
   pass that follows it.

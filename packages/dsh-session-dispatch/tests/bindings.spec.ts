@@ -122,16 +122,13 @@ describe('FileBindingStore', () => {
     expect(found?.sessionId).toBe('session-1')
   })
 
-  it('treats an archived binding as dead: findAlive answers undefined and list reports alive=false', async () => {
+  it('treats an archived binding as dead: findAlive answers undefined', async () => {
     const dir = await tempDir()
     const paths = defaultStorePaths(dir)
     const store = new FileBindingStore(paths)
     await writeWorkspaceStore(paths.workspaceStorePath, workspaceStore(['session-1'], ['session-1']))
     await store.record({ taskRef: 'board.md#item-1', sessionId: 'session-1', workspaceId: 'ws-1', createdAt: '2026-10-19T00:00:00.000Z' })
     expect(await store.findAlive('board.md#item-1')).toBeUndefined()
-    expect(await store.list()).toEqual([
-      { taskRef: 'board.md#item-1', sessionId: 'session-1', workspaceId: 'ws-1', createdAt: '2026-10-19T00:00:00.000Z', alive: false },
-    ])
   })
 
   it('returns the newest live binding when a taskRef was re-dispatched', async () => {
@@ -144,12 +141,11 @@ describe('FileBindingStore', () => {
     expect((await store.findAlive('a#1'))?.sessionId).toBe('session-new')
   })
 
-  it('fails open on an unreadable workspace store: no 409 gate, alive=false in list', async () => {
+  it('fails open on an unreadable workspace store: no 409 gate', async () => {
     const dir = await tempDir()
     const store = new FileBindingStore(defaultStorePaths(dir))
     await store.record({ taskRef: 'a#1', sessionId: 'session-1', workspaceId: 'ws-1', createdAt: '2026-10-19T00:00:00.000Z' })
     expect(await store.findAlive('a#1')).toBeUndefined()
-    expect((await store.list())[0]?.alive).toBe(false)
   })
 
   it('quarantines a corrupt ledger with a trace and rebuilds empty', async () => {
@@ -168,7 +164,6 @@ describe('FileBindingStore', () => {
   it('answers an empty ledger for a fresh machine (no files at all)', async () => {
     const dir = await tempDir()
     const store = new FileBindingStore(defaultStorePaths(dir))
-    expect(await store.list()).toEqual([])
     expect(await store.findAlive('any')).toBeUndefined()
   })
 

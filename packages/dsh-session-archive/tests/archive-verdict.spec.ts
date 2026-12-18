@@ -1248,6 +1248,21 @@ describe('production binding leg — native face ?ids= mapping (bindings-retire-
     expect(await nativeProd([]).binding(SID)).toEqual({ kind: 'none' })
   })
 
+  it('S0 row shape: extensions.taskRef → alive/dead; extensions {} 缺键 → none (双行形同判, session-ext-area-design-1217)', async () => {
+    const extRow = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+      id: SID,
+      cwd: 'C:/virtual/m-note',
+      origin: null,
+      running: false,
+      archived: false,
+      extensions: { taskRef: NATIVE_REF },
+      ...extra,
+    })
+    expect(await nativeProd([extRow()]).binding(SID)).toEqual({ kind: 'alive', taskRef: NATIVE_REF, workspaceId: 'ws-native' })
+    expect(await nativeProd([extRow({ archived: true })]).binding(SID)).toEqual({ kind: 'dead', taskRef: NATIVE_REF, workspaceId: 'ws-native' })
+    expect(await nativeProd([extRow({ extensions: {} })]).binding(SID)).toEqual({ kind: 'none' })
+  })
+
   it('none: no workspace owner mirrors the old workspaceId-less skip', async () => {
     expect(await nativeProd([nativeRow()], { owner: null }).binding(SID)).toEqual({ kind: 'none' })
   })
