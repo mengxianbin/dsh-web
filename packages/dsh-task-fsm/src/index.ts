@@ -41,6 +41,26 @@ interface SessionListLike {
 export const name = 'dsh-task-fsm'
 export const inject = ['webServer']
 
+/**
+ * 「回合运行中」读面降级告警（C 腿, freeze-tier1-nofire-1217）: `loadRunning`
+ * answering the empty set is a *degradation*, and a permanently silent one is
+ * how 档1 红拍 ended up with `stop-red-skip=no-running` and zero footprint.
+ * State-change dedupe only — the watcher ticks every 10s, so a constant state
+ * must not flood the host log; an empty message clears the state (recovery
+ * re-arms the next distinct warning).
+ * @param message - degradation reason, or `''` to mark the face healthy again.
+ */
+let runningFaceState = ''
+function warnRunningFace(message: string): void {
+  if (message === '') {
+    runningFaceState = ''
+    return
+  }
+  if (runningFaceState === message) return
+  runningFaceState = message
+  console.warn(`[task-fsm] loadRunning 读面降级（fail-open，返回空集）：${message}`)
+}
+
 /** Plugin config, validated by the same-named schemastery schema. */
 export interface Config {
   /** Master switch for the FSM routes (default true). */
@@ -152,22 +172,36 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
       },
       // 回合运行中: sessionController.list running rows (soft read — an
       // unmounted controller answers the empty set, ordering degrades only).
+      // 缺席/抛错必须响亮（C 腿）: 恒空读面正是红拍 skip=no-running 的生产命中面。
       loadRunning: async () => {
         const controller = (ctx as unknown as { sessionController?: SessionListLike }).sessionController
-        if (controller === undefined) return new Set<string>()
-        const listed = await controller.list({ includeArchived: false, includeSubagents: true, trimHeavyProjections: true })
-        const running = new Set<string>()
-        for (const row of listed.items) {
-          if (row.running === true && typeof row.sessionId === 'string' && row.sessionId !== '') running.add(row.sessionId)
+        if (controller === undefined) {
+          warnRunningFace('sessionController 未注入（inject 只声明 webServer → list 面缺席）')
+          return new Set<string>()
         }
-        return running
+        try {
+          const listed = await controller.list({ includeArchived: false, includeSubagents: true, trimHeavyProjections: true })
+          const running = new Set<string>()
+          for (const row of listed.items) {
+            if (row.running === true && typeof row.sessionId === 'string' && row.sessionId !== '') running.add(row.sessionId)
+          }
+          warnRunningFace('')
+          return running
+        } catch (error) {
+          warnRunningFace(`sessionController.list 抛错：${error instanceof Error ? error.message : String(error)}`)
+          return new Set<string>()
+        }
       },
       // 档1 红（§5.2, 裁定 red-trigger「越 800M 当拍即红」）: loopback POST
       // session-stop（actor=mem-reclaim — 路由侧 console 审计 + watcher 侧
       // §5.4 留痕双通道）。每拍 best-effort、失败下拍重试（fail-open）。
+      // origin 未绑 = 缝做不了事 → **抛**给 watcher 记 `error=cancel-seam`
+      // （freeze-tier1-nofire-1217）：静默 return 会让账上写成「已停」的假成功。
       cancelRunning: (sessionIds) => {
         const origin = ctx.webServer.getOrigin?.()
-        if (origin === undefined || origin === '') return
+        if (origin === undefined || origin === '') {
+          throw new Error('webServer.getOrigin 未绑定（loopback POST 无法发出）')
+        }
         for (const sessionId of sessionIds) {
           void fetch(`${origin}/api/session-stop`, {
             method: 'POST',

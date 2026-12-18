@@ -10,7 +10,10 @@
  *  · 红 = cancel of open turns on the very tick free dips under 800M (no
  *    axis wait), through the injected seam, with the §5.4 audit line
  *    (`mem-reclaim:hard-floor`, targets, freeMb);
- *  · failure directions: no seam / no running / fs trouble all fail open.
+ *  · failure directions: no seam / no running / fs trouble all fail open —
+ *    and since freeze-tier1-nofire-1217 a no-op red tick is no longer silent:
+ *    every red tick appends exactly one line, `stop-red` when the cancel ran
+ *    or `stop-red-skip` (detail names the branch) when it did not.
  *
  * test-standards-allow: dsh-task-fsm machine-behavior fixture — a memory
  * threshold has no user role (bdd-title would be the fiction); bodies are
@@ -106,6 +109,14 @@ function tickSustained(watcher: MemFloorWatcher): MemFloorTickInfo {
   return watcher.tick()
 }
 
+/** §5.4 审计行全文读（档1 红腿零足迹面 freeze-tier1-nofire-1217 的判据读口）。 */
+function readAudit(): Record<string, unknown>[] {
+  return readFileSync(join(dir, RECLAIM_AUDIT_NAME), 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l) as Record<string, unknown>)
+}
+
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'fsm-tier1-'))
   store = new FsmStore(join(dir, 'task-fsm-state.json'))
@@ -191,7 +202,7 @@ describe('档1 红 cancel（red-trigger「越 800M 当拍即红」+ §5.4 留痕
     expect(cancel).toHaveBeenCalledTimes(1)
     expect(cancel).toHaveBeenCalledWith(['s-run', 's-idle-lookalike'])
 
-    const audit = readFileSync(join(dir, RECLAIM_AUDIT_NAME), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>)
+    const audit = readAudit()
     expect(audit).toHaveLength(1)
     expect(audit[0]).toMatchObject({
       action: 'stop-red',
@@ -215,20 +226,69 @@ describe('档1 红 cancel（red-trigger「越 800M 当拍即红」+ §5.4 留痕
     expect(() => readFileSync(join(dir, RECLAIM_AUDIT_NAME), 'utf8')).toThrow() // 无行
   })
 
-  it('无在跑会话 → 不 cancel 不留痕（空转零写）', () => {
+  it('无在跑会话 → 不 cancel，但当拍留一条 stop-red-skip（skip=no-running）', () => {
     seed([])
     free = BELOW
     const cancel = vi.fn()
     makeWatcher({ cancelRunning: cancel, running: [] }).tick()
     expect(cancel).not.toHaveBeenCalled()
-    expect(() => readFileSync(join(dir, RECLAIM_AUDIT_NAME), 'utf8')).toThrow()
+    const audit = readAudit()
+    expect(audit).toHaveLength(1)
+    expect(audit[0]).toMatchObject({
+      action: 'stop-red-skip',
+      tier: 'tier1-red',
+      freeMb: 799,
+      targets: [],
+      detail: 'skip=no-running',
+    })
   })
 
-  it('未配置 cancel 缝（降级面）→ 深红照常不抛（既有 watcher 测试同路径回归）', () => {
+  it('未配置 cancel 缝（降级面）→ 深红照常不抛，留 stop-red-skip（skip=cancel-seam-absent）', () => {
     seed([record('t-run', { session: { id: 's-run', mode: 'active', reason: '' } })])
     free = BELOW
     const watcher = makeWatcher({ running: ['s-run'] }) // 无 cancelRunning
     expect(() => watcher.tick()).not.toThrow()
-    expect(() => readFileSync(join(dir, RECLAIM_AUDIT_NAME), 'utf8')).toThrow() // 无缝 = 只读不写
+    const audit = readAudit()
+    expect(audit).toHaveLength(1)
+    expect(audit[0]).toMatchObject({ action: 'stop-red-skip', detail: 'skip=cancel-seam-absent', targets: [] })
+  })
+
+  it('cancel 缝同步抛错 → fail-open 不抛 + stop-red-skip(error=cancel-seam) + 告警按状态去重', () => {
+    seed([record('t-run', { session: { id: 's-run', mode: 'active', reason: '' } })])
+    free = BELOW
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const watcher = makeWatcher({
+      running: ['s-run'],
+      cancelRunning: () => { throw new Error('origin not bound') },
+    })
+
+    expect(() => watcher.tick()).not.toThrow()
+    expect(() => watcher.tick()).not.toThrow() // 同状态第二拍：不重复告警
+
+    const audit = readAudit()
+    expect(audit).toHaveLength(2) // 每拍恰一条，红腿零足迹面已闭合
+    expect(audit[0]).toMatchObject({ action: 'stop-red-skip', detail: 'error=cancel-seam: origin not bound' })
+    expect(audit[1]).toMatchObject({ action: 'stop-red-skip', detail: 'error=cancel-seam: origin not bound' })
+    expect(warn).toHaveBeenCalledTimes(1)
+  })
+
+  it('读排序数据面抛错 → 与「真没有在跑」分开记（error=read-order-context）', () => {
+    seed([])
+    free = BELOW
+    const watcher = new MemFloorWatcher({
+      store,
+      dshHome: dir,
+      maxRedisp: 3,
+      readFreeMem: () => free,
+      readTotalMem: () => TOTAL,
+      now: () => now,
+      tier1SignalPath: signalPath,
+      readOrderContext: () => { throw new Error('ledger torn') },
+      cancelRunning: vi.fn(),
+    })
+    expect(() => watcher.tick()).not.toThrow()
+    const audit = readAudit()
+    expect(audit).toHaveLength(1)
+    expect(audit[0]).toMatchObject({ action: 'stop-red-skip', detail: 'error=read-order-context: ledger torn' })
   })
 })

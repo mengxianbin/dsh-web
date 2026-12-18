@@ -148,6 +148,24 @@ describe('dispatch route', () => {
     expect(seen).toEqual({ workspaceId: 'ws-1', agentPreset: 'ptc' })
   })
 
+  it('rides the task binding on the create extension area', async () => {
+    let seen: Record<string, unknown> | undefined
+    const services = happyServices({
+      sessions: {
+        async create(request) { seen = request as unknown as Record<string, unknown>; return { sessionId: 'session-abc' } },
+        async rename() { return {} },
+        async prompt() { return { accepted: true } },
+        async cancel() { return { accepted: true } },
+      },
+    })
+    const handler = makeDispatchRoutes(services)[0].handler!
+    // 业务层键名住业务层：绑定骑新建会话的扩展区，create 协议面零 task 词
+    // （session-ext-area-design-1217 §二.2；taskRef 无单底线对 human 缺省不触发）。
+    const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: 'do it', taskRef: 'board.md#x' }))
+    expect(captured.status).toBe(200)
+    expect(seen).toEqual({ workspaceId: 'ws-1', extensions: { taskRef: 'board.md#x' } })
+  })
+
   it('pins the permission through the command executor before prompting', async () => {
     const calls: string[] = []
     const services = happyServices({

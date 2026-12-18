@@ -871,13 +871,21 @@ describe('档2 kill 接线（§6.6 验收④配套：每拍恰 1 调、state 跨
     expect(seen.at(-1)).toEqual({ streak: 0, escalated: false })
   })
 
-  it('killTick 未配置 = no-op：信号面照常写、审计面零行（真执行器绝不做类内默认值）', () => {
+  it('killTick 未配置 = no-op：信号面照常写、档2 审计面零行（真执行器绝不做类内默认值）', () => {
     seed([])
     free = BELOW
     const watcher = makeWatcher() // 无 killTick seam
     tickSustained(watcher)
-    // reconcile 照常落档1 信号（armed 本可为真），但缺省缝零副作用：
+    // reconcile 照常落档1 信号（armed 本可为真），但 kill 缝缺省零副作用：
     expect(existsSync(join(dir, TIER1_SIGNAL_NAME))).toBe(true)
-    expect(existsSync(join(dir, 'mem-reclaim-audit.jsonl'))).toBe(false)
+    // 档2 审计面零行 = 本例钉的 no-op；档1 红拍自 freeze-tier1-nofire-1217 起每拍必留痕
+    // （无缝 → stop-red-skip，是「红腿什么也没做」的留痕，不是停轮动作）。
+    const rows = existsSync(join(dir, 'mem-reclaim-audit.jsonl'))
+      ? readFileSync(join(dir, 'mem-reclaim-audit.jsonl'), 'utf8').split('\n').filter((l) => l !== '')
+        .map((l) => JSON.parse(l) as { action?: string; tier?: string })
+      : []
+    expect(rows.filter((r) => r.tier === 'tier2-kill')).toEqual([])
+    expect(rows.filter((r) => r.action === 'stop-red')).toEqual([])
+    expect(rows.every((r) => r.action === 'stop-red-skip')).toBe(true)
   })
 })
