@@ -304,7 +304,8 @@ describe('POST /api/task-fsm/freeze-control (§6.4 三态人面写入口, 分期
       expect(hit.body.ok).toBe(false)
       expect(String(hit.body.error ?? '')).toContain('freeze-side write failed')
       expect(t.store.load().tasks[TARGET_REF]?.freezeControl).toBeUndefined()
-      expect(t.store.load().tasks[TARGET_REF]?.history).toHaveLength(2) // E1 + attach 留痕，零新增
+      // E1 三灯在场；session-attach 留痕已随 S3 停写（裁定丙）→ 恰 1 行、零新增。
+      expect(t.store.load().tasks[TARGET_REF]?.history).toHaveLength(1)
     } finally {
       t.cleanup()
     }

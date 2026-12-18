@@ -474,11 +474,14 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
             }
           }
         }
-        // S1: FSM 注册（G1 在 create 门 fail-closed；create 409 = 按 state 分流幂等
-        // —— active 走 B 案兜底 / backlog 续 E1 / 终态·冻结拒派，同 dispatch-send.mjs）。
+        // S3 摘六值分流读（fsm-carrier-split-1214 §6.4「读者只认板行」，先立后破）：
+        // create 409 = 记录在场，⛔ 不再 GET state 按六值分流——可派性由板行闸
+        // （board-gate 四值，dispatch-gate-add-1216）在前裁决，活会话由闸① + 快账
+        // 回归门裁决，记录态由 E1 自带守卫（G1/G2/G3）与 session/attach 预检终裁
+        // （forbidden → 复读 session.id 分流，见下；拒 = fail-closed 零放行）。
         // 排在 409 活会话闸之后：被 409 拒的派发不落 backlog 记录（零残留）。
         let needE1 = seam !== undefined
-        let needAttach = false // B 案兜底（e1-burn-fix-1127 §2-③a）：active ∧ session.id 空 → 建会话后补挂
+        let needAttach = false // B 案兜底（e1-burn-fix-1127 §2-③a）：active ∧ session.id 空 → 建会话后经 E1 forbidden 复读补挂
         if (seam !== undefined && taskRef !== undefined && fsmSeam !== undefined && origin !== undefined) {
           const created = await fsmSeam.post(origin, 'create', {
             taskRef,
@@ -487,50 +490,22 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
             ...(title === undefined ? {} : { title }),
           })
           if (created.status === 409) {
-            const brief = recordBriefOf(await fsmSeam.get(origin, 'state'), taskRef)
-            if (brief.state === 'active') {
-              if (brief.sessionId === '') {
-                // 钩子烧成的空洞记录（E1 前置期历史残留）：本次会话建出后经
-                // session/attach 补挂——取代原「不回补（前瞻账）」决定，变更记录
-                // = content/tech/ai/dsh/e1-burn-fix-design-1127.md §3。
-                needE1 = false
-                needAttach = true
+            // 记录复用（record-reuse-1209，ask 回执「立单，并原地施工」2026-12-09）：
+            // 显式 reuse=true → 盲试 POST E22 开回队列（写面非读面：非 done 记录被
+            // E22 表拒 = no-op 零写，done 则开回 backlog 再走 E1）。默认行为零改：
+            // 未带标志不发 E22；开回被拒 = 落因响亮，交 E1 终裁（fail-closed）。
+            if (reuse === true) {
+              const reopened = await fsmSeam.post(origin, 'transition', {
+                taskRef,
+                event: 'E22',
+                payload: { reason: 'record-reuse-1209 常设锚复用续派' },
+              })
+              if (reopened.status === 200) {
+                console.warn(`[dispatch-fsm-e1] REUSED taskRef=${taskRef} event=E22 done→backlog（record-reuse-1209）`)
               } else {
-                // 分流读与闸①读之间记录被挂上 id（外部写入）= 迟到的活会话 → 防双跑。
-                console.warn(`[dispatch-gate] 409 taskRef=${taskRef} source=fsm sessionId=${brief.sessionId} (gate re-read)`)
-                writeJson(res, 409, {
-                  ok: false,
-                  error: `taskRef already has a live session: ${brief.sessionId}`,
-                  taskRef,
-                  sessionId: brief.sessionId,
-                })
-                return
-              }
-            } else if (brief.state !== 'backlog') {
-              // 记录复用（record-reuse-1209，ask 回执「立单，并原地施工」2026-12-09）：
-              // 显式 reuse=true ∧ state=done → 内部 loopback POST E22 开回队列续跑
-              // （needE1 照发 E1；G2 在 E1 侧再验一次 = 防双跑纵深）。默认行为零改：
-              // 未带标志 / 非 done / 开回被拒 → 逐字原 409 fail-closed，⛔ 不静默开终态。
-              let reused = false
-              if (brief.state === 'done' && reuse === true) {
-                const reopened = await fsmSeam.post(origin, 'transition', {
-                  taskRef,
-                  event: 'E22',
-                  payload: { reason: 'record-reuse-1209 常设锚复用续派' },
-                })
-                reused = reopened.status === 200
-                if (reused) {
-                  console.warn(`[dispatch-fsm-e1] REUSED taskRef=${taskRef} event=E22 done→backlog（record-reuse-1209）`)
-                } else {
-                  const detail = typeof reopened.json.detail === 'string' ? reopened.json.detail
-                    : typeof reopened.json.error === 'string' ? reopened.json.error : JSON.stringify(reopened.json)
-                  console.warn(`[dispatch-fsm-e1] reuse REFUSED taskRef=${taskRef} event=E22 status=${reopened.status} detail=${detail} — 回落原 409`)
-                }
-              }
-              if (!reused) {
-                console.warn(`[dispatch-fsm-e1] REFUSED status=409 taskRef=${taskRef} detail=记录态=${brief.state ?? '查无'} 非 backlog/active（终态/冻结拒派）`)
-                writeJson(res, 409, { ok: false, error: `E1_BLOCKED 记录态=${brief.state ?? '查无'} 非 backlog/active（终态/冻结拒派）`, taskRef })
-                return
+                const detail = typeof reopened.json.detail === 'string' ? reopened.json.detail
+                  : typeof reopened.json.error === 'string' ? reopened.json.error : JSON.stringify(reopened.json)
+                console.warn(`[dispatch-fsm-e1] reuse REFUSED taskRef=${taskRef} event=E22 status=${reopened.status} detail=${detail} — 记录非 done 或开回被拒，交 E1 终裁`)
               }
             }
           } else if (created.status !== 200) {

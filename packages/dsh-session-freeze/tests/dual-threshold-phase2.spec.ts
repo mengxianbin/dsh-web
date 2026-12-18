@@ -25,7 +25,7 @@ import { FsmStore } from '../../dsh-task-fsm/src/host/store.ts'
 import {
   DEFAULT_TIME_AXIS_MS, ENTER_LINE_BYTES, MemFloorWatcher, WAKE_LINE_BYTES,
 } from '../src/host/mem-floor-watcher.ts'
-import type { ScopeDecl, TaskRecord } from '../../dsh-task-fsm/src/core/schema.ts'
+import type { ScopeDecl, TaskRecord, TaskRecordWithHistory } from '../../dsh-task-fsm/src/core/schema.ts'
 import type { SessionClass } from '../src/host/freeze-permission.ts'
 import { defaultFreezeControl } from '../src/host/freeze-side.ts'
 import { makeFakeFreezeSide, type FakeFreezeSide } from '../../dsh-task-fsm/tests/freeze-side-fixture.ts'
@@ -48,20 +48,18 @@ let freezeSide: FakeFreezeSide
 /** seed() 的 attention 账（session → 类）——§6.2 分档缺省的类维输入. */
 let classOf: Map<string, SessionClass>
 
-function record(taskRef: string, extra: Partial<TaskRecord> = {}): TaskRecord {
+function record(taskRef: string, extra: Partial<TaskRecordWithHistory> = {}): TaskRecordWithHistory {
   return {
     version: 1,
     taskRef,
     scope: 'content/tech/ai/dsh',
     state: 'active',
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [],
     ...extra,
   }
 }
 
-function seed(tasks: TaskRecord[], classOverrides: Partial<Record<string, SessionClass>> = {}): void {
+function seed(tasks: TaskRecordWithHistory[], classOverrides: Partial<Record<string, SessionClass>> = {}): void {
   const scopes = Object.fromEntries(
     [...new Set(tasks.map((t) => t.scope).filter((s) => s !== ''))]
       .map((s): [string, ScopeDecl] => [s, { intent: '', prio: 'yellow', declaredAt: '2026-11-27T00:00:00.000Z' }]),

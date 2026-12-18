@@ -73,8 +73,9 @@ function setup() {
   return { file, store, scope, create, transition, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
 }
 
-/** scope → create → E1: land the record in `active` the way dispatch does. */
-async function seedActive(t: ReturnType<typeof setup>): Promise<void> {
+/** scope → create → E1：land the record in `active` the way dispatch does.
+ * S3（裁定丙）后 stage 只随行级三灯落史 —— 夹具把 stage 直接带上 E1 那一笔。 */
+async function seedActive(t: ReturnType<typeof setup>, stage?: { i: number; n: string }): Promise<void> {
   const sc = await call(t.scope, { key: SCOPE, prio: 'red', intent: 'dsh 板（stage 载体夹具）' })
   expect(sc.status).toBe(200)
   const cr = await call(t.create, {
@@ -84,7 +85,11 @@ async function seedActive(t: ReturnType<typeof setup>): Promise<void> {
     title: 'stage 载体夹具',
   })
   expect(cr.status).toBe(200)
-  const e1 = await call(t.transition, { taskRef: TASK_REF, event: 'E1' })
+  const e1 = await call(t.transition, {
+    taskRef: TASK_REF,
+    event: 'E1',
+    ...(stage !== undefined ? { payload: { stage } } : {}),
+  })
   expect(e1.status).toBe(200)
 }
 
@@ -93,19 +98,13 @@ function lastEntry(t: ReturnType<typeof setup>) {
 }
 
 describe('stage evidence payload whitelist (legA-stage-overreach-1203)', () => {
-  it('persists a well-formed payload.stage onto the history entry', async () => {
+  it('persists a well-formed payload.stage onto the row-light history entry（S3：stage 只随三灯落史）', async () => {
     const t = setup()
     try {
-      await seedActive(t)
-      const res = await call(t.transition, {
-        taskRef: TASK_REF,
-        event: 'E10',
-        payload: { stage: { i: 2, n: '写码' } },
-      })
-      expect(res.status).toBe(200)
-      expect(lastEntry(t)).toMatchObject({ event: 'E10', stage: { i: 2, n: '写码' } })
-      // E10 修 N 轮熔断 = active → blocked（无守卫）：stage 是附加事实，转移本体照走。
-      expect(t.store.load().tasks[TASK_REF]?.state).toBe('blocked')
+      await seedActive(t, { i: 2, n: '写码' })
+      expect(lastEntry(t)).toMatchObject({ event: 'E1', stage: { i: 2, n: '写码' } })
+      // E1 = backlog → active（派发正形）：stage 是附加事实，转移本体照走。
+      expect(t.store.load().tasks[TASK_REF]?.state).toBe('active')
     } finally {
       t.cleanup()
     }
@@ -114,15 +113,9 @@ describe('stage evidence payload whitelist (legA-stage-overreach-1203)', () => {
   it('drops a malformed stage without refusing the transition (whitelist tolerance)', async () => {
     const t = setup()
     try {
-      await seedActive(t)
-      const res = await call(t.transition, {
-        taskRef: TASK_REF,
-        event: 'E10',
-        payload: { stage: { i: 2.5, n: '' } },
-      })
-      expect(res.status).toBe(200)
+      await seedActive(t, { i: 2.5, n: '' })
       const entry = lastEntry(t)
-      expect(entry?.event).toBe('E10')
+      expect(entry?.event).toBe('E1')
       expect(Object.hasOwn(entry ?? {}, 'stage')).toBe(false)
     } finally {
       t.cleanup()
@@ -132,13 +125,8 @@ describe('stage evidence payload whitelist (legA-stage-overreach-1203)', () => {
   it('rejects an out-of-range stage index by dropping it too (i must be 1..99)', async () => {
     const t = setup()
     try {
-      await seedActive(t)
-      const res = await call(t.transition, {
-        taskRef: TASK_REF,
-        event: 'E10',
-        payload: { stage: { i: 150, n: '写码' } },
-      })
-      expect(res.status).toBe(200)
+      await seedActive(t, { i: 150, n: '写码' })
+      expect(lastEntry(t)?.event).toBe('E1')
       expect(Object.hasOwn(lastEntry(t) ?? {}, 'stage')).toBe(false)
     } finally {
       t.cleanup()

@@ -129,7 +129,7 @@ function forceState(t: ReturnType<typeof setup>, taskRef: string, state: string)
 }
 
 describe('POST /api/task-fsm/session/attach (session 挂载口)', () => {
-  it('attaches a session-less active record, seeding born-active (§6.5), and appends one session-attach pseudo-event', async () => {
+  it('attaches a session-less active record, seeding born-active (§6.5); history 一字不动（S3 停写）', async () => {
     const t = setup()
     try {
       await seed(t, CHILD_REF, 'attach 夹具·子')
@@ -149,14 +149,10 @@ describe('POST /api/task-fsm/session/attach (session 挂载口)', () => {
       // 节点缺位才播种：生而 active（冻结只由 watcher/宣告面显式驱动，§6.5）。
       expect(after.tasks[CHILD_REF]?.session?.mode).toBe('active')
       expect(after.tasks[CHILD_REF]?.session?.reason).toBe('')
-      // event-axis-attach-1127：留痕恰一条 session-attach（history-face-only，
-      // from = to = 当前态）；既有 E1 等条目原样。
+      // S3（裁定丙，fsm-carrier-split-1214）：session-attach 伪事件写面停写 ——
+      // history 一字不动（零新增），既有 E1 等条目原样。
       const entries = after.tasks[CHILD_REF]?.history ?? []
-      expect(entries).toHaveLength(beforeHistory.length + 1)
-      const attachEntry = entries[entries.length - 1]
-      expect(attachEntry).toMatchObject({ event: 'session-attach', from: 'active', to: 'active' })
-      expect(typeof attachEntry.at).toBe('string')
-      expect(entries.slice(0, -1)).toEqual(beforeHistory)
+      expect(entries).toEqual(beforeHistory)
       expect(after.tasks[CHILD_REF]?.state).toBe('active')
       // 整账可读：store.load 已走 parseFsmFile（闭集白名单），再显式过一次。
       expect(() => parseFsmFile(JSON.parse(JSON.stringify(after)))).not.toThrow()
@@ -183,30 +179,28 @@ describe('POST /api/task-fsm/session/attach (session 挂载口)', () => {
       // D 轴不动：存量 mode/reason 原样保留，只补 id。
       expect(after.tasks[CHILD_REF]?.session?.mode).toBe('frozen')
       expect(after.tasks[CHILD_REF]?.session?.reason).toBe('排队位：等待开工核验')
-      // event-axis-attach-1127：实际改写留痕恰一条（存量行同样适用），既有条目原样。
+      // S3（裁定丙）：attach 留痕停写 —— history 一字不动（存量行同样适用），既有条目原样。
       const entries = after.tasks[CHILD_REF]?.history ?? []
-      expect(entries).toHaveLength(beforeHistory.length + 1)
-      expect(entries[entries.length - 1]).toMatchObject({ event: 'session-attach' })
-      expect(entries.slice(0, -1)).toEqual(beforeHistory)
+      expect(entries).toEqual(beforeHistory)
     } finally {
       t.cleanup()
     }
   })
 
-  it('is idempotent: same sessionId re-POST answers 200 with zero drift and no duplicate session-attach', async () => {
+  it('is idempotent: same sessionId re-POST answers 200 with zero drift（S3 起 attach 不落史）', async () => {
     const t = setup()
     try {
       await seed(t, CHILD_REF, 'attach 夹具·子')
       expect((await post(t.attach, { taskRef: CHILD_REF, sessionId: SESSION_A })).status).toBe(200)
       const once = t.store.load()
       const attachCount = (once.tasks[CHILD_REF]?.history ?? []).filter((h) => h.event === 'session-attach').length
-      expect(attachCount).toBe(1)
+      expect(attachCount).toBe(0) // S3 停写：不再产生（裁定丙）
 
       const again = await post(t.attach, { taskRef: CHILD_REF, sessionId: SESSION_A })
       expect(again.status).toBe(200)
       const twice = t.store.load()
       expect(JSON.stringify(twice.tasks)).toBe(JSON.stringify(once.tasks))
-      expect((twice.tasks[CHILD_REF]?.history ?? []).filter((h) => h.event === 'session-attach')).toHaveLength(1)
+      expect((twice.tasks[CHILD_REF]?.history ?? []).filter((h) => h.event === 'session-attach')).toHaveLength(0)
     } finally {
       t.cleanup()
     }

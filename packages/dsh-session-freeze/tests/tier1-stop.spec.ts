@@ -29,7 +29,7 @@ import { DEFAULT_TIME_AXIS_MS, MemFloorWatcher } from '../src/host/mem-floor-wat
 import type { MemFloorTickInfo } from '../src/host/mem-floor-watcher.ts'
 import { RECLAIM_AUDIT_NAME } from '../src/host/reclaim-audit.ts'
 import { TIER1_SIGNAL_NAME, reconcileTier1Signal, tier1SignalPath } from '../src/host/tier1-signal.ts'
-import type { ScopeDecl, TaskRecord } from '../../dsh-task-fsm/src/core/schema.ts'
+import type { ScopeDecl, TaskRecord, TaskRecordWithHistory } from '../../dsh-task-fsm/src/core/schema.ts'
 
 const MB = 1024 ** 2
 const GB = 1024 ** 3
@@ -45,20 +45,18 @@ let signalPath: string
 let free: number
 let now: number
 
-function record(taskRef: string, extra: Partial<TaskRecord> = {}): TaskRecord {
+function record(taskRef: string, extra: Partial<TaskRecordWithHistory> = {}): TaskRecordWithHistory {
   return {
     version: 1,
     taskRef,
     scope: 'content/tech/ai/dsh',
     state: 'active',
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [],
     ...extra,
   }
 }
 
-function seed(tasks: TaskRecord[]): void {
+function seed(tasks: TaskRecordWithHistory[]): void {
   const scopes = Object.fromEntries(
     [...new Set(tasks.map((t) => t.scope).filter((s) => s !== ''))]
       .map((s): [string, ScopeDecl] => [s, { intent: '', prio: 'yellow', declaredAt: '2026-11-27T00:00:00.000Z' }]),

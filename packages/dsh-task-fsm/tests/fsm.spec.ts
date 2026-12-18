@@ -6,7 +6,8 @@
 import { describe, expect, it } from 'vitest'
 import { applyTransition, type TransitionPayload } from '../src/core/fsm.ts'
 import type { GuardDeps } from '../src/core/guards.ts'
-import type { TaskRecord } from '../src/core/schema.ts'
+import { deriveQueue } from '../src/core/queue.ts'
+import type { TaskRecord, TaskRecordWithHistory } from '../src/core/schema.ts'
 import type { EventId, State } from '../src/core/table.ts'
 
 function deps(overrides: Partial<GuardDeps> = {}): GuardDeps {
@@ -21,14 +22,12 @@ function deps(overrides: Partial<GuardDeps> = {}): GuardDeps {
   }
 }
 
-function record(state: State, extra: Partial<TaskRecord> = {}): TaskRecord {
+function record(state: State, extra: Partial<TaskRecordWithHistory> = {}): TaskRecordWithHistory {
   return {
     version: 1,
     taskRef: 'content/tech/ai/dsh/tasks.md#demo',
     scope: 'content/tech/ai/dsh',
     state,
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [],
     ...extra,
   }
@@ -100,7 +99,7 @@ describe('active lifecycle rows', () => {
     expect(result.record.state).toBe('deferred')
     expect(result.record.session?.mode).toBe('frozen')
     expect(result.record.cause).toBe('prereq-unruled')
-    expect(result.record.queue).toBe('yellow')
+    expect(deriveQueue(result.record).tier).toBe('yellow')
   })
 
   it('E8 验收过 runs G4+G6 and lands done with queue none', () => {
@@ -108,7 +107,7 @@ describe('active lifecycle rows', () => {
     expect(ok.ok).toBe(true)
     if (ok.ok) {
       expect(ok.record.state).toBe('done')
-      expect(ok.record.queue).toBe('none')
+      expect(deriveQueue(ok.record).tier).toBe('none')
     }
     const red = applyTransition(record('active'), 'E8', deps({ acceptanceReadings: () => [{ name: 'oxlint', ok: false }] }), payload)
     expect(red.ok).toBe(false)
@@ -116,21 +115,21 @@ describe('active lifecycle rows', () => {
     expect(wrongWriter.ok).toBe(false)
   })
 
-  it('E9 bumps the autofix counter and stays active (可修机检红 不入队)', () => {
+  it('E9 stays active (可修机检红 不入队；autofix 计数随 attempts 字段退场 — fsm-carrier-split-1214 S3)', () => {
     const result = applyTransition(record('active'), 'E9', deps(), payload)
     expect(result.ok).toBe(true)
     if (!result.ok) return
-    expect(result.record.attempts.autofix).toBe(1)
-    expect(result.record.queue).toBe('none')
+    expect(result.record.state).toBe('active')
+    expect(deriveQueue(result.record).tier).toBe('none')
   })
 
   it('E10 熔断 → blocked with red queue; E11 争议 → yellow; E12 不可逆 → red', () => {
     const e10 = applyTransition(record('active'), 'E10', deps(), payload)
-    expect(e10.ok && e10.record.queue).toBe('red')
+    expect(e10.ok && deriveQueue(e10.record).tier).toBe('red')
     const e11 = applyTransition(record('active'), 'E11', deps(), payload)
-    expect(e11.ok && e11.record.queue).toBe('yellow')
+    expect(e11.ok && deriveQueue(e11.record).tier).toBe('yellow')
     const e12 = applyTransition(record('active'), 'E12', deps(), payload)
-    expect(e12.ok && e12.record.queue).toBe('red')
+    expect(e12.ok && deriveQueue(e12.record).tier).toBe('red')
   })
 
   it('E15 人中止 requires human writer and lands cancelled', () => {
@@ -143,7 +142,7 @@ describe('active lifecycle rows', () => {
 })
 
 describe('blocked / waiting rows', () => {
-  it('E13 断链判死（stalled:true）→ blocked + redisp+1 + 释放绑定；活链/熔断帽照拒（fsm-release-path-1205）', () => {
+  it('E13 断链判死（stalled:true）→ blocked + 释放绑定；活链/熔断帽照拒（fsm-release-path-1205；redisp+1 计数随 attempts 字段退场 — S3）', () => {
     const dead = applyTransition(
       record('active', { session: { id: 'session-dead', mode: 'active', reason: '' } }),
       'E13',
@@ -153,7 +152,6 @@ describe('blocked / waiting rows', () => {
     expect(dead.ok).toBe(true)
     if (dead.ok) {
       expect(dead.record.state).toBe('blocked')
-      expect(dead.record.attempts.redisp).toBe(1)
       expect(dead.record.session?.id).toBe('') // 断链释放：死绑定不再占 409 闸
     }
     const alive = applyTransition(
@@ -241,7 +239,7 @@ describe('terminal rows (§5 终态通知 + §6.2 走闸)', () => {
     expect(notify.ok).toBe(true)
     if (!notify.ok) return
     expect(notify.record.pendingAck).toBe(true)
-    expect(notify.record.queue).toBe('yellow')
+    expect(deriveQueue(notify.record).tier).toBe('yellow')
 
     const early = applyTransition(notify.record, 'E19', deps(), payload) // ack token present but writer human — ok
     expect(early.ok).toBe(true)
@@ -279,27 +277,32 @@ describe('structured refusals (never silent)', () => {
     if (!result.ok) expect(result.kind).toBe('not-applicable')
   })
 
-  it('every accepted transition appends history and re-derives the queue', () => {
-    const events: { state: State; event: EventId }[] = [
-      { state: 'backlog', event: 'E1' },
-      { state: 'active', event: 'E10' },
-      { state: 'blocked', event: 'E16' },
+  it('行级三灯 append、其余事件停写（S3 裁定丙），queue 派生照常', () => {
+    const events: { state: State; event: EventId; lit: boolean }[] = [
+      { state: 'backlog', event: 'E1', lit: true },
+      { state: 'active', event: 'E10', lit: false },
+      { state: 'blocked', event: 'E16', lit: false },
     ]
     for (const step of events) {
       // human writer: E16 runs G6 ([-] 恒人触发 §6.2); E1/G10 writers irrelevant.
       const result = applyTransition(record(step.state), step.event, deps({ writer: () => 'human' }), { ...payload, sessionId: 's', to: 'active', rulingReceipt: true })
       expect(result.ok, `${step.state} × ${step.event}`).toBe(true)
       if (result.ok) {
-        const last = result.record.history[result.record.history.length - 1]
-        expect(last).toMatchObject({ event: step.event, from: step.state, at })
-        expect(['none', 'red', 'yellow']).toContain(result.record.queue)
+        if (step.lit) {
+          const last = result.record.history[result.record.history.length - 1]
+          expect(last).toMatchObject({ event: step.event, from: step.state, at })
+        } else {
+          // 裁定丙：非三灯事件状态照转、history 一字不动（过程账迁出）。
+          expect(result.record.history, `${step.event} 应停写`).toHaveLength(0)
+        }
+        expect(['none', 'red', 'yellow']).toContain(deriveQueue(result.record).tier)
       }
     }
   })
 })
 
 /** History entries minus the `stage` carrier (module scope: captures nothing). */
-const stripStage = (entries: TaskRecord['history']) => entries.map((entry) => {
+const stripStage = (entries: TaskRecordWithHistory['history']) => entries.map((entry) => {
   const { stage: _stage, ...rest } = entry
   return rest
 })
@@ -334,12 +337,11 @@ describe('stage evidence carrier (分期证据, legA-stage-overreach-1203)', () 
 })
 
 describe('E22 记录复用（常设锚终态复用, record-reuse-1209）', () => {
-  it('done → backlog：释放 session、清 pendingAck/cause，熔断计数不动（跨代继承 fail-safe）', () => {
+  it('done → backlog：释放 session、清 pendingAck/cause（跨代继承 fail-safe；熔断计数随 attempts 字段退场 — S3）', () => {
     const done = record('done', {
       session: { id: 'session-old', mode: 'locked', reason: '' },
       pendingAck: true,
       cause: 'awaiting-ack',
-      attempts: { redisp: 2, autofix: 1 },
     })
     const result = applyTransition(done, 'E22', deps(), payload)
     expect(result.ok).toBe(true)
@@ -348,8 +350,8 @@ describe('E22 记录复用（常设锚终态复用, record-reuse-1209）', () =>
     expect(result.record.session?.id).toBe('') // 释放旧 id（新会话由 E1 绑）
     expect(result.record.pendingAck).toBe(false)
     expect(result.record.cause).toBeUndefined()
-    expect(result.record.attempts).toEqual({ redisp: 2, autofix: 1 }) // 计数零改
-    expect(result.record.history.at(-1)?.event).toBe('E22')
+    // E22 非三灯 → 停写（S3 裁定丙：过程账迁出，状态照转、history 一字不动）。
+    expect(result.record.history).toHaveLength(0)
   })
 
   it('G2 防双跑纵深：活会话在场 → guard-refused G2（复用不开双跑口）', () => {

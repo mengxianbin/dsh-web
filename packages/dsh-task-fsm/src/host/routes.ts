@@ -25,7 +25,7 @@ import { applyTransition, type TransitionPayload, type TransitionRefusal } from 
 import { deriveQueue } from '../core/queue.ts'
 import { deriveSubReasons } from '../core/subreason.ts'
 import { archivePlan, pendingReceipts } from '../core/archive.ts'
-import type { FsmFile, FreezeControl, ScopeDecl, TaskRecord } from '../core/schema.ts'
+import { historyOf, type FsmFile, type FreezeControl, type ScopeDecl, type TaskRecord, type TaskRecordWithHistory } from '../core/schema.ts'
 import { EVENTS, type EventId } from '../core/table.ts'
 import { FsmStore } from './store.ts'
 import { ArchiveLeg } from './archive-leg.ts'
@@ -262,7 +262,9 @@ function depsFor(services: FsmRouteServices, file: FsmFile, record: TaskRecord, 
       worktreePlan: evidence.worktreePlan ?? (record.worktreePlan !== undefined && record.worktreePlan !== ''),
     },
     maxRedisp: services.maxRedisp,
-    redisp: record.attempts.redisp,
+    // attempts 字段已随 FSM 退场（fsm-carrier-split-1214 S3）：计数器不存在 →
+    // G5 熔断输入恒 0（守卫机械在场、生产永不触发；GuardDeps 形状与守卫测试零改）。
+    redisp: 0,
   })
 }
 
@@ -485,9 +487,10 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
    *
    * 幂等 attach：把派发建出的会话 id 补写到记录上——钩子烧成 active ∧ session.id 空的
    * 受害两单与存量空洞的唯一合法写入通道（E1 表格拒 active，挂载不代状态转移）。
-   * 写 history（event-axis-attach-1127 翻转，判据源 = 用户「扩白名单 ok」2026-11-27）：
-   * 实际改写 session.id 时追加白名单内伪事件 `session-attach`（history-face-only，
-   * from = to = 当前态，同 rebind 伪事件形态）；同 id 幂等二发零 push；⛔ 拒路径仍零写。
+   * ⛔ 不写 history（fsm-carrier-split-1214 S3 · 裁定丙：过程账整体迁出，伪事件
+   * `session-attach` 写面停写；存量留痕照常解析透传）——原 event-axis-attach-1127
+   * 「实际改写才留痕」的留痕语义随迁出退役（2026-12-19 S3 施工；审计痕 = store
+   * diff + 日志面）。
    * 只写 session.id，mode/reason 保留（节点缺失才按 E1 正形播种
    * ——§6.5 拆冻结副作用后 E1 正形 = 生而 active，不再播种 frozen/排队位）
    * ——D 轴归 E1/wake 语义面（核验过事件已退役, freeze-reclaim-phase2-1127 分期4）。
@@ -523,14 +526,14 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
       const verdict = attachVerdictOf(pre.state, typeof pre.session?.id === 'string' ? pre.session.id : '', sessionId)
       if (verdict !== undefined) { refuse(verdict.status, verdict.kind, verdict.detail); return }
       try {
-        // Phase C — 单事务复校（TOCTOU）+ 写入；只动 session.id（+ 留痕伪事件）。
+        // Phase C — 单事务复校（TOCTOU）+ 写入；只动 session.id（S3 起无留痕 push）。
         const outcome = store.update<{ status: 200; record: TaskRecord } | { status: 409; kind: string; detail: string }>((file) => {
           const record = file.tasks[taskRef]
           if (record === undefined) return { status: 409 as const, kind: 'conflict', detail: 'record vanished (TOCTOU)' }
           const bound = typeof record.session?.id === 'string' ? record.session.id : ''
           const again = attachVerdictOf(record.state, bound, sessionId)
           if (again !== undefined) return { status: 409 as const, kind: again.kind, detail: again.detail }
-          // 同 id 幂等 = 原样返回零写（含零 history push，幂等二发不重复写）。
+          // 同 id 幂等 = 原样返回零写。
           if (!(bound === sessionId && record.session !== undefined)) {
             record.session = {
               id: sessionId,
@@ -538,14 +541,8 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
               mode: record.session?.mode ?? 'active',
               reason: record.session?.reason ?? '',
             }
-            // event-axis-attach-1127：实际改写才留痕；history-face-only 伪事件，
-            // from = to = 当前态（同 rebind-in/out 形态，⛔ 不进 EVENTS 正表）。
-            record.history.push({
-              event: 'session-attach',
-              from: record.state,
-              to: record.state,
-              at: new Date().toISOString(),
-            })
+            // `session-attach` 伪事件 history push 已随 S3 停写（裁定丙：过程账迁出；
+            // fsm-carrier-split-1214，原 event-axis-attach-1127 留痕语义退役）。
           }
           return { status: 200 as const, record }
         })
@@ -648,17 +645,17 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
       try {
         const result = store.update((file) => {
           if (file.tasks[taskRef] !== undefined) return { conflict: true }
-          const record: TaskRecord = {
+          const record: TaskRecordWithHistory = {
             version: 1,
             taskRef,
             scope: typeof body.scope === 'string' ? body.scope : '',
             state: 'backlog',
-            queue: 'none',
             worktreePlan,
             ...(typeof body.title === 'string' ? { title: body.title } : {}),
             ...(body.root === true ? { root: true } : {}),
             ...(typeof body.parent === 'string' ? { parent: body.parent } : {}),
-            attempts: { redisp: 0, autofix: 0 },
+            // S3：history 出型（TaskRecord 无此字段）但 create 仍显式置空数组 ——
+            // 与存量字节同形（键恒在 = 转移面/响应面直读不炸；解析面 default同注入）。
             history: [],
           }
           file.tasks[taskRef] = record
@@ -747,7 +744,7 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
             const own = next.session?.id
             if (typeof own === 'string' && own !== '') {
               noteHeldArchive(next, own)
-              if (next.history.some((entry) => entry.event === 'E17')) ownArchiveIds = [own]
+              if (historyOf(next).some((entry) => entry.event === 'E17')) ownArchiveIds = [own]
               else console.warn(`[task-fsm] ARCHIVE-HELD taskRef=${taskRef} session=${own} reason=no-E17-yet（save 未背书，归档押后到 E17；轮 end 网底兜底）`)
             }
           } else if (event === 'E17' && next.state === 'done' && services.leg !== undefined) {
@@ -840,8 +837,11 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
    * 的一个原子事件——B 绑定落库 ∧ A 转挂账, 单事务不留半态。三段式:
    *   Phase A 只读前置校验（存在 / A 非终态 / 双向唯一）→ 拒 = 零写入;
    *   Phase B §3.2 seal-check 硬拦（DONE|N_A 放行, 其余拒 + verdict/detail;
-   *          force+forceReason = 强制切, 跳过判读且 forceReason 入 A history 留痕）;
-   *   Phase C 一个 store.update() 内复校（TOCTOU）+ B 绑定 + A 解绑 + 两条 history。
+   *          force+forceReason = 强制切, 跳过判读）;
+   *   Phase C 一个 store.update() 内复校（TOCTOU）+ B 绑定 + A 解绑。
+   * ⛔ 不写 history（fsm-carrier-split-1214 S3 · 裁定丙：过程账整体迁出，
+   * `rebind-in`/`rebind-out` 伪事件写面停写；存量留痕照常解析透传）——
+   * 人显式动作机械痕改落 host 日志面（下方 FORCED/成功 warn，与拒绝留痕同形）。
    * 409+kind+detail 结构化 refusal 照 fsm.ts:29-44 形态; 记录缺失 = 404 not-found。
    */
   const rebind: WebRoute = {
@@ -905,27 +905,22 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
             return
           }
         }
-        // Phase C — 单事务: 复校（TOCTOU）+ B 绑定 + A 解绑转挂账 + 两条 history。
+        // Phase C — 单事务: 复校（TOCTOU）+ B 绑定 + A 解绑转挂账（S3 起无 history 留痕）。
         const outcome = store.update<RebindOutcome>((file) => {
           const check = checkRebind(file, payload)
           if ('refusal' in check) return { refusal: check.refusal }
           const { from, to } = check
-          const at = new Date().toISOString()
           to.session = { id: sessionId, mode: 'active', reason: '' }
-          to.history.push({ event: 'rebind-in', from: to.state, to: to.state, at })
-          from.history.push({
-            event: 'rebind-out',
-            from: from.state,
-            to: from.state,
-            at,
-            ...(forced ? { kind: 'forced' as const, forceReason: payload.forceReason } : {}),
-          })
+          // `rebind-in`/`rebind-out` 伪事件 push 已随 S3 停写（裁定丙：过程账迁出；
+          // fsm-carrier-split-1214，原 fsm-rebind-1126 两条 history 留痕退役）。
           // A 转挂账 = session 直写空值（⛔ 不复用 sessionMode:'cleared' 效果——
           // fsm.ts:112-114 那支不删 id; 本端点直删, G2「活」口径据此判无绑定）。
           delete from.session
           return { status: 200 as const, from, to }
         })
         if ('refusal' in outcome) { refuse(outcome.refusal); return }
+        // 人显式动作机械痕（task-share-gate 同款「机械痕必留」；history 迁出后的日志面落点）。
+        console.warn(`[task-fsm] rebind OK from=${fromTaskRef} to=${toTaskRef} sessionId=${sessionId} forced=${forced}${forced ? ` forceReason=${payload.forceReason}` : ''}`)
         writeJson(res, 200, { ok: true, from: outcome.from, to: outcome.to })
       } catch (error) {
         writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
@@ -940,9 +935,11 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
    * 与 rebind 的分工：rebind 管**跨单**切单（from≠to），本端点管**同单** claim 移动——
    * 用户显式重激活旧会话等「人显式动作」的合法接管出口：不拒死、不并存，机械痕必留。
    * 复用 rebind 三段式（fsm-rebind-1126 §3.1）：Phase A 只读预检 → Phase B
-   * seal-check 现持有者（force 绕过）→ Phase C 单事务旧放新占 + 伪事件留痕。
-   * `reason` 全程必填（人显式动作机械痕，可带 ask 回执 id），history 恒 push
-   * `claim-takeover`（forceReason=reason；force 绕过 seal 时另标 kind:'forced'）。
+   * seal-check 现持有者（force 绕过）→ Phase C 单事务旧放新占。
+   * `reason` 全程必填（人显式动作机械痕，可带 ask 回执 id）。
+   * ⛔ 不写 history（fsm-carrier-split-1214 S3 · 裁定丙：过程账整体迁出，
+   * `claim-takeover` 伪事件写面停写；存量留痕照常解析透传）——机械痕改落
+   * host 日志面（成功/拒绝双 warn 同形）。
    * ⛔ 不触 G1–G6 / E8 / E13 判据本体（纯新增端点，母档 §五 N2）。
    */
   const takeover: WebRoute = {
@@ -997,7 +994,7 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
             return
           }
         }
-        // Phase C — 单事务：复校（TOCTOU）+ 旧放新占 + claim-takeover 史痕。
+        // Phase C — 单事务：复校（TOCTOU）+ 旧放新占（S3 起无史痕 push）。
         const outcome = store.update<{ status: 200; record: TaskRecord } | { status: 409; kind: string; detail: string }>((file) => {
           const record = file.tasks[taskRef]
           if (record === undefined) return { status: 409 as const, kind: 'not-found', detail: 'record vanished (TOCTOU)' }
@@ -1006,17 +1003,13 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
           if (now === '') return { status: 409 as const, kind: 'no-claim', detail: '记录无主（TOCTOU）→ 走 session/attach' }
           if (now === sessionId) return { status: 200 as const, record } // 幂等
           record.session = { id: sessionId, mode: 'active', reason: '' }
-          record.history.push({
-            event: 'claim-takeover',
-            from: record.state,
-            to: record.state,
-            at: new Date().toISOString(),
-            forceReason: reason,
-            ...(forced ? { kind: 'forced' as const } : {}),
-          })
+          // `claim-takeover` 伪事件 push 已随 S3 停写（裁定丙：过程账迁出；
+          // fsm-carrier-split-1214，原 task-share-gate-impl-1212 史痕退役）。
           return { status: 200 as const, record }
         })
         if ('kind' in outcome) { refuse(outcome.status, outcome.kind, outcome.detail); return }
+        // 人显式动作机械痕（母档「机械痕必留」；history 迁出后的日志面落点）。
+        console.warn(`[task-fsm] takeover OK taskRef=${taskRef} sessionId=${sessionId} forced=${forced} reason=${reason}`)
         writeJson(res, 200, { ok: true, record: outcome.record })
       } catch (error) {
         writeJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })

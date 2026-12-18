@@ -12,7 +12,7 @@
  * the DEFAULT loopback path against a dead origin to pin its fail-closed
  * UNKNOWN answer.
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -174,8 +174,8 @@ describe('rebind atomic switch (fsm-rebind-1126 §3.1)', () => {
       const savesBefore = t.store.saves
       // When the operator switches the session A→B
       const r = await call(t.rebind, { fromTaskRef: FROM, toTaskRef: TO, sessionId: SESSION })
-      // Then B holds the session, A is unbound, both histories carry the rebind
-      // marks — written by exactly ONE save (单文件一次写), seal read A's session
+      // Then B holds the session, A is unbound — written by exactly ONE save
+      // (单文件一次写), seal read A's session；S3（裁定丙）起 rebind-in/out 史痕停写。
       expect(r.status).toBe(200)
       expect(r.body.ok).toBe(true)
       expect(t.store.saves - savesBefore).toBe(1)
@@ -187,8 +187,8 @@ describe('rebind atomic switch (fsm-rebind-1126 §3.1)', () => {
       // 「活」口径 reads session.id as a non-empty string).
       expect(r.body.from?.session).toBeUndefined()
       expect(file.tasks[FROM]?.session?.id ?? '').toBe('')
-      expect(file.tasks[TO]?.history.map((h) => h.event)).toContain('rebind-in')
-      expect(file.tasks[FROM]?.history.map((h) => h.event)).toContain('rebind-out')
+      expect(file.tasks[TO]?.history.map((h) => h.event)).not.toContain('rebind-in') // S3 停写（裁定丙）
+      expect(file.tasks[FROM]?.history.map((h) => h.event)).not.toContain('rebind-out')
       expect(file.tasks[FROM]?.state).toBe('active') // state untouched: A 转挂账不改态
       const onDisk = diskTasks(t)
       expect(onDisk[TO]?.session?.id).toBe(SESSION)
@@ -394,26 +394,27 @@ describe('rebind seal-check hard block (fsm-rebind-1126 §3.2)', () => {
     }
   })
 
-  it('operator force-cuts past UNSEALED and A history carries the forced trace', async () => {
+  it('operator force-cuts past UNSEALED；史痕停写，forced 机械痕落日志面（S3）', async () => {
     // Given an UNSEALED seal verdict and a force cut WITH a reason
     const t = setup(sealOf('UNSEALED', 'sentinel-pending'))
+    const warns: string[] = []
+    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
     try {
       await seedPair(t)
       const reason = '人裁强制切单：save 未存档但进度已交接'
       // When the operator switches A→B with force+forceReason
       const r = await call(t.rebind, { fromTaskRef: FROM, toTaskRef: TO, sessionId: SESSION, force: true, forceReason: reason })
-      // Then it passes and A's history holds the forced rebind-out trace on disk
+      // Then it passes; S3（裁定丙）起 rebind-in/out 不落史 —— forced 痕改落 host 日志面。
       expect(r.status).toBe(200)
       expect(r.body.ok).toBe(true)
       const forced = t.store.load().tasks[FROM]?.history.find((h) => h.event === 'rebind-out')
-      expect(forced?.kind).toBe('forced')
-      expect(forced?.forceReason).toBe(reason)
+      expect(forced).toBeUndefined()
       const onDisk = diskTasks(t)
-      const diskTrace = onDisk[FROM]?.history?.find((h) => h.event === 'rebind-out')
-      expect(diskTrace?.kind).toBe('forced')
-      expect(diskTrace?.forceReason).toBe(reason)
+      expect(onDisk[FROM]?.history?.some((h) => h.event === 'rebind-out')).not.toBe(true)
+      expect(warns.some((w) => w.includes('rebind OK') && w.includes('forced=true') && w.includes(`forceReason=${reason}`))).toBe(true)
       expect(onDisk[TO]?.session?.id).toBe(SESSION)
     } finally {
+      spy.mockRestore()
       t.cleanup()
     }
   })

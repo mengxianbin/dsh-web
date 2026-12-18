@@ -480,7 +480,8 @@ export class MemFloorWatcher {
           this.freezeSide.freeze(sessionId, reason, undefined, 'mem-reclaim'),
         )
         // Phase A（摘镜像写, freeze-out-fsm-1216, 2026-12-16）: ⛔ 本腿不再改写
-        // record.session / record.cause / record.queue、不再 store.save —— 显示读者
+        // record.session / record.cause、不再 store.save（queue 字段已随
+        // fsm-carrier-split-1214 S3 整体退场）—— 显示读者
         // 已改读会话侧键（freezeSummary B2 换源 + fail-open 兜底），FSM 文件对
         // 冻结链只留绑定（record.session.id）。冻结只落会话侧单源。
         frozen.push(taskRef)

@@ -1,16 +1,19 @@
 /**
  * Transition applier — the runtime half of design §2.3: look the (state,
  * event) cell up in the table, run its guards, apply its effects, append
- * history, re-derive the queue tier. Refusals are structured (never thrown
- * surprises): forbidden / not-applicable / guard-refused / token-refused.
+ * history **for the row-light events only** (`ROW_LIGHT_EVENTS` = E1/E8/E17；
+ * fsm-carrier-split-1214 S3 · 裁定丙：过程账整体迁出，其余事件状态照转、
+ * history 一字不动）。Queue tier derivation is read-face only since the S3 de-store
+ * (fsm-carrier-split-1214): callers derive via `deriveQueue`. Refusals are
+ * structured (never thrown surprises): forbidden / not-applicable /
+ * guard-refused / token-refused.
  * Complete matrix coverage is a TEST-time assertion (§2.3), not runtime work.
  * @module @linxin666/dsh-task-fsm/core/fsm
  */
 
 import { cellFor, type EventId, type State, type TransferCell } from './table.ts'
 import { runGuard, type GuardDeps } from './guards.ts'
-import type { TaskRecord } from './schema.ts'
-import { deriveQueue } from './queue.ts'
+import { ROW_LIGHT_EVENTS, historyOf, type HistoryEntry, type TaskRecord, type TaskRecordWithHistory } from './schema.ts'
 
 /** Event payload the caller supplies (ruling target, freeze reason, clock). */
 export interface TransitionPayload {
@@ -43,7 +46,8 @@ export interface TransitionRefusal {
 
 export interface TransitionSuccess {
   ok: true
-  record: TaskRecord
+  /** 转移面恒带 history 键（S3：三灯才 append，但键恒在 = `TaskRecordWithHistory`）。 */
+  record: TaskRecordWithHistory
   cell: TransferCell
 }
 
@@ -115,19 +119,27 @@ export function applyTransition(
   }
 
   const effects = cell.effects
-  const next: TaskRecord = {
+  // history 写面（fsm-carrier-split-1214 S3 · 裁定丙）：过程账整体迁出 —— 只有
+  // 行级三灯（`ROW_LIGHT_EVENTS` = E1/E8/E17，stage-event-map 同源）append 条目，
+  // 其余事件状态照转、history 一字不动（存量透传不删；读口 = `historyOf`）。
+  // 走 historyOf 而非直读：纯函数调用方可能给无 history 键的直造记录（夹具），
+  // 缺键回 [] 不炸；运行面键对已过 schema 的记录恒在（zod default([]) 注入）。
+  const hist = historyOf(record)
+  const lit = ROW_LIGHT_EVENTS.includes(event)
+  const next: TaskRecord & { history: HistoryEntry[] } = {
     ...record,
     state: to,
-    attempts: { ...record.attempts },
     // stage（分期证据，legA-stage-overreach-1203）：payload 带才落——附加事实随
     // 事件 append，不带则条目形如旧账（缺键 = schemastery 对象语义不报）。
-    history: [...record.history, {
-      event,
-      from: record.state,
-      to,
-      at: payload.at ?? new Date().toISOString(),
-      ...(payload.stage !== undefined ? { stage: payload.stage } : {}),
-    }],
+    history: lit
+      ? [...hist, {
+          event,
+          from: record.state,
+          to,
+          at: payload.at ?? new Date().toISOString(),
+          ...(payload.stage !== undefined ? { stage: payload.stage } : {}),
+        }]
+      : hist,
   }
 
   // D 机看态 (§2.2/§3.1): freeze mark, release, or clear.
@@ -157,26 +169,14 @@ export function applyTransition(
   if (effects?.cause !== undefined) next.cause = effects.cause
   if (effects?.clearCause === true) delete next.cause
 
-  // §2.6 attempts counters.
-  for (const counter of effects?.counters ?? []) {
-    next.attempts[counter] = (next.attempts[counter] ?? 0) + 1
-  }
-
-  // 熔断归人（fsm-e14-redispatch-1205 §4，ask `e14-blowout-writer-5` 裁 a）：
-  // redisp 计数在本次写账达到 maxRedisp → cause 翻 `redisp-blowout` 进红 ——
-  // queue.ts:52「重派到 N 次熔断时 cause 翻 redisp-blowout 才进红」的缺席写者
-  // 就此补上（全仓原无任何生产写者）。转移 from/to/guards 与 G5 极性零改：翻因
-  // 只发生在计数**落到帽上**的那次原子写里；到帽后再来的 E13/E14 仍先被 G5 拒
-  // （409 拒且不写），红行保持等人。
-  if ((effects?.counters ?? []).includes('redisp')) {
-    const hb = deps.heartbeat()
-    if ((next.attempts.redisp ?? 0) >= hb.maxRedisp) next.cause = 'redisp-blowout'
-  }
+  // §2.6 attempts 计数与 redisp-blowout 熔断写者已随字段退场（fsm-carrier-split-1214
+  // S3）：`effects.counters` 变 declare-only 机械（table.ts 声明不改），G5 守卫保留
+  // 但生产输入恒 0（routes depsFor），cause 不再产生 redisp-blowout（存量残值照读）。
 
   // §5 终态通知子注.
   if (effects?.pendingAck !== undefined) next.pendingAck = effects.pendingAck
 
-  // C 轴 is derived (§2.2): recompute on every accepted transition.
-  next.queue = deriveQueue(next).tier
+  // C 轴 queue 去存储化（fsm-carrier-split-1214 S3）：派生量不再写回记录——
+  // 读面在消费处现算 deriveQueue（queue.ts 单源），存量残键随记录透传不更新。
   return { ok: true, record: next, cell }
 }

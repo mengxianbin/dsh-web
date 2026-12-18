@@ -5,7 +5,7 @@
  * @module @linxin666/dsh-task-fsm/core/subreason
  */
 
-import type { HistoryEntry, TaskRecord } from './schema.ts'
+import { historyOf, type HistoryEntry, type TaskRecord } from './schema.ts'
 import { deriveQueue } from './queue.ts'
 import { EVENT_LABELS } from './table.ts'
 
@@ -67,7 +67,10 @@ const NEXT_BY_STATE: Readonly<Record<string, string>> = {
  */
 export function deriveSubReasons(record: TaskRecord): SubReasons {
   const verdict = deriveQueue(record)
-  const last = record.history.length > 0 ? record.history[record.history.length - 1] : undefined
+  // S3：history 出型（裁定丙过程账迁出）—— 读口 = historyOf（运行面键仍在；
+  // 三灯稀疏化后末条多为 E1/E8/E17，存量记录照旧读到原末条）。
+  const hist = historyOf(record)
+  const last = hist.length > 0 ? hist[hist.length - 1] : undefined
   const lastLabel = last ? `${historyEventLabel(last.event)}（${last.event}）→ ${last.to}` : '无转移记录'
 
   const what = WHAT_BY_CAUSE[record.cause ?? '']

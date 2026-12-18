@@ -16,7 +16,7 @@ import { describe, expect, it } from 'vitest'
 import { applyTransition, type TransitionPayload } from '../src/core/fsm.ts'
 import { cellFor } from '../src/core/table.ts'
 import type { GuardDeps } from '../src/core/guards.ts'
-import type { TaskRecord } from '../src/core/schema.ts'
+import type { TaskRecord, TaskRecordWithHistory } from '../src/core/schema.ts'
 
 function deps(overrides: Partial<GuardDeps> = {}): GuardDeps {
   return {
@@ -30,14 +30,12 @@ function deps(overrides: Partial<GuardDeps> = {}): GuardDeps {
   }
 }
 
-function backlogRecord(extra: Partial<TaskRecord> = {}): TaskRecord {
+function backlogRecord(extra: Partial<TaskRecordWithHistory> = {}): TaskRecordWithHistory {
   return {
     version: 1,
     taskRef: 'content/tech/ai/dsh/tasks.md#e1-split',
     scope: 'content/tech/ai/dsh',
     state: 'backlog',
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [],
     ...extra,
   }
@@ -105,8 +103,8 @@ describe('E1 拆冻结副作用（§6.5 施工序①）', () => {
     if (!woke.ok) return
     expect(woke.record.session).toEqual({ id: 'session-legacy', mode: 'active', reason: '' })
     expect(woke.record.state).toBe('active')
-    // 存量留痕原样保留（只追加 E4，不改写既有历史行）。
-    expect(woke.record.history.map((h) => h.event)).toEqual(['E1', 'E4'])
+    // 存量留痕原样保留；E4 非三灯 → S3 停写（裁定丙：不追加、不改写既有历史行）。
+    expect(woke.record.history.map((h) => h.event)).toEqual(['E1'])
     expect(woke.record.history[0]).toEqual(legacy.history[0])
   })
 })

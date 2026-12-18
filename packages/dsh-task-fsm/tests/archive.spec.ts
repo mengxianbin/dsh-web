@@ -5,22 +5,20 @@
  */
 import { describe, expect, it } from 'vitest'
 import { archivePlan, childrenOf, pendingReceipts } from '../src/core/archive.ts'
-import { emptyFsmFile, type FsmFile, type TaskRecord } from '../src/core/schema.ts'
+import { emptyFsmFile, type FsmFile, type TaskRecord, type TaskRecordWithHistory } from '../src/core/schema.ts'
 
-function task(taskRef: string, extra: Partial<TaskRecord> = {}): TaskRecord {
+function task(taskRef: string, extra: Partial<TaskRecordWithHistory> = {}): TaskRecordWithHistory {
   return {
     version: 1,
     taskRef,
     scope: 'content/tech/ai/dsh',
     state: 'active',
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [],
     ...extra,
   }
 }
 
-function fileWith(tasks: TaskRecord[]): FsmFile {
+function fileWith(tasks: TaskRecordWithHistory[]): FsmFile {
   const file = emptyFsmFile()
   for (const record of tasks) file.tasks[record.taskRef] = record
   return file

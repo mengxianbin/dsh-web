@@ -6,17 +6,15 @@
 import { describe, expect, it } from 'vitest'
 import { deriveQueue, queueTier } from '../src/core/queue.ts'
 import { deriveSubReasons } from '../src/core/subreason.ts'
-import type { TaskRecord } from '../src/core/schema.ts'
+import type { TaskRecord, TaskRecordWithHistory } from '../src/core/schema.ts'
 import type { State } from '../src/core/table.ts'
 
-function record(state: State, extra: Partial<TaskRecord> = {}): TaskRecord {
+function record(state: State, extra: Partial<TaskRecordWithHistory> = {}): TaskRecordWithHistory {
   return {
     version: 1,
     taskRef: 'content/tech/ai/dsh/tasks.md#demo',
     scope: 'content/tech/ai/dsh',
     state,
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [{ event: 'E1', from: 'backlog', to: 'active', at: '2026-11-23T12:00:00.000Z' }],
     ...extra,
   }
@@ -45,9 +43,9 @@ describe('不入 (等外部 · 轮换 · 可修机检红 · 主动中止)', () =
   it('quota wait stays off the tiers (走冻结行)', () => {
     expect(deriveQueue(record('active', { cause: 'quota-wait' })).tier).toBe('none')
   })
-  it('autofix running (可修机检红) stays off the tiers', () => {
-    expect(deriveQueue(record('active', { attempts: { redisp: 0, autofix: 2 } })).tier).toBe('none')
-  })
+  // it('autofix running (可修机检红) stays off the tiers') 已随 attempts 字段退场删除
+  // （fsm-carrier-split-1214 S3：active+autofix>0 现落本行默认档，与下方 plain active 同断言；
+  //   hover reason 由 autofix-running 变 idle/cause）
   it('chain-dead (机械重派中, 可修) stays off the tiers until the N-cap', () => {
     expect(deriveQueue(record('blocked', { cause: 'chain-dead' })).tier).toBe('none')
   })

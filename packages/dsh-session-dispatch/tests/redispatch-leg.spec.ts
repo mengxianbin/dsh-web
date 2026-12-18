@@ -204,7 +204,7 @@ describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）',
     rmSync(dir, { recursive: true, force: true })
   })
 
-  it('① 死会话全链：skip 决定 → E13 释放+计数 → E14 解阻 → 派新恰 1 + attach 认领', async () => {
+  it('① 死会话全链：skip 决定 → E13 释放（史停写） → E14 解阻 → 派新恰 1 + attach 认领', async () => {
     await seed(TASK_A, 'session-dead-a')
     appendWorkspace('session-dead-a')
 
@@ -214,50 +214,43 @@ describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）',
     expect(record).toBeDefined()
     expect(record!.state).toBe('active') // E14 解阻
     expect(record!.session?.id).toBe('session-fresh-1') // B案 attach 认领
-    expect(record!.attempts.redisp).toBe(1) // E13 递增
+    // E13/E14 非三灯 → history 停写（fsm-carrier-split-1214 S3 裁定丙；计数断言
+    // 已随 attempts 字段退场删除）。
     const events = (record!.history ?? []).map((entry) => entry.event)
-    expect(events.indexOf('E13')).toBeGreaterThanOrEqual(0)
-    expect(events.indexOf('E13')).toBeLessThan(events.indexOf('E14'))
+    expect(events).not.toContain('E13')
+    expect(events).not.toContain('E14')
     expect(counters.created).toBe(1) // 恰一新会话 = 不双跑
     expect(counters.prompted).toBe(1)
     expect(logs.filter((line) => line.event === 'redispatch-ok')).toHaveLength(1)
     expect(logs.at(-1)).toMatchObject({ event: 'redispatch-ok', sessionId: 'session-dead-a' })
   })
 
-  it('② 熔断归人边界：第 3 次重派 E13 翻因 redisp-blowout 进红 → E14 帽拒 → 腿停手零派发', async () => {
+  it('② 第 3 次重派照常放行：次数熔断随 attempts 字段退场（fsm-carrier-split-1214 S3）', async () => {
     await seed(TASK_B, 'session-dead-b0')
     appendWorkspace('session-dead-b0')
 
-    // 第 1 次重派：红isp 0→1，新会话 session-fresh-2 认领。
+    // 第 1 次重派：新会话 session-fresh-2 认领。
     await leg.onStallDeath({ sessionId: 'session-dead-b0', at: Date.now(), records: skipDecision('session-dead-b0'), relaying: false })
-    expect(store.load().tasks[TASK_B]!.attempts.redisp).toBe(1)
     expect(store.load().tasks[TASK_B]!.session?.id).toBe('session-fresh-2')
 
-    // 第 2 次重派：session-fresh-2 死 → redisp 1→2，session-fresh-3 认领。
+    // 第 2 次重派：session-fresh-2 死 → session-fresh-3 认领。
     appendWorkspace('session-fresh-2')
     await leg.onStallDeath({ sessionId: 'session-fresh-2', at: Date.now(), records: skipDecision('session-fresh-2'), relaying: false })
-    expect(store.load().tasks[TASK_B]!.attempts.redisp).toBe(2)
     expect(store.load().tasks[TASK_B]!.session?.id).toBe('session-fresh-3')
 
-    // 第 3 次：E13 落到帽上（2→3）→ core 翻因进红；E14 被 G5 帽拒 → 腿停手。
+    // 第 3 次（原熔断点）：redisp 2→3 → redisp-blowout 翻因 → G5 帽拒 → 腿停手 的旧合同
+    // 已随 attempts 字段退场（r-attempts 零消费；G5 生产输入恒 0，守卫单测另在 guards.spec 注入直测）。
+    // 现合同：照常放行——E14 解阻 → 派新恰 1 → session-fresh-4 认领；归人面改走板行 C 轴 T2。
     appendWorkspace('session-fresh-3')
     const before = counters.created
     logs.length = 0
     await leg.onStallDeath({ sessionId: 'session-fresh-3', at: Date.now(), records: skipDecision('session-fresh-3'), relaying: false })
 
     const record = store.load().tasks[TASK_B]!
-    expect(record.attempts.redisp).toBe(3)
-    expect(record.cause).toBe('redisp-blowout') // Q2=a core 翻因（queue.ts:52 缺席写者补上）
-    expect(record.state).toBe('blocked')
-    expect(record.queue).toBe('red') // 归人面：红行可见
-    expect(counters.created).toBe(before) // 熔断后零派发
-    expect(logs.at(-1)).toMatchObject({ event: 'redispatch-blowout', sessionId: 'session-fresh-3', detail: { guard: 'G5' } })
-
-    // 帽保持：再来 E13 照拒（409 拒且不写），红行不回退。
-    const again = await fsmCall('/api/task-fsm/transition', { taskRef: TASK_B, event: 'E13', evidence: { stalled: true } })
-    expect(again.status).toBe(409)
-    expect(again.json).toMatchObject({ kind: 'guard-refused', guard: 'G5' })
-    expect(store.load().tasks[TASK_B]!.cause).toBe('redisp-blowout')
-    expect(store.load().tasks[TASK_B]!.attempts.redisp).toBe(3)
+    expect(record.state).toBe('active') // E14 解阻照常
+    expect(record.session?.id).toBe('session-fresh-4') // 派新照常
+    expect(record.cause).not.toBe('redisp-blowout') // 熔断因不再产生
+    expect(counters.created).toBe(before + 1) // 恰一新会话 = 不双跑
+    expect(logs.at(-1)).toMatchObject({ event: 'redispatch-ok', sessionId: 'session-fresh-3' }) // 不再是 redispatch-blowout
   })
 })

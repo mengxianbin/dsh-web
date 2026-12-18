@@ -25,8 +25,6 @@ function sample(): FsmFile {
     taskRef: 'content/tech/ai/dsh/tasks.md#demo',
     scope: 'content/tech/ai/dsh',
     state: 'active',
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [{ event: 'E1', from: 'backlog', to: 'active', at: '2026-11-23T12:00:00.000Z' }],
   }
   return file
@@ -271,8 +269,6 @@ describe('启动迁移落盘链 (freeze-side × FsmStore: 老账进 → 会话�
       taskRef: 'content/tech/ai/dsh/tasks.md#unbound',
       scope: 'content/tech/ai/dsh',
       state: 'active',
-      queue: 'none',
-      attempts: { redisp: 0, autofix: 0 },
       history: [],
       session: { id: '', mode: 'active', reason: '' },
       freezeControl: 'human-freeze',
@@ -285,7 +281,6 @@ describe('启动迁移落盘链 (freeze-side × FsmStore: 老账进 → 会话�
       scope: 'content/tech/ai/dsh',
       state: 'active',
       queue: 'none',
-      attempts: { redisp: 0, autofix: 0 },
       history: [],
       session: { id: SID_DEAD, mode: 'active', reason: '' },
       controlAudit: [],

@@ -1419,22 +1419,34 @@ describe('常设锚终态记录复用三分形 (record-reuse-1209)', () => {
   const REUSE_REF = 'content/tech/ai/dsh/tasks.md#record-reuse-fixture'
   const PLAN = 'worktree 预案 = 开 .wt/record-reuse-fixture 后动手'
   const doneBody = e1StateBody(REUSE_REF, { state: 'done', session: { id: 'session-dead' } })
-  const ORIGINAL_409 = 'E1_BLOCKED 记录态=done 非 backlog/active（终态/冻结拒派）'
+  const E1_ON_DONE_409 = 'taskRef already has a live session: session-dead'
 
-  /** done 记录 + create 恒 409（记录在场）的 seam double；E22 回应可注入。 */
+  /** done 记录 + create 恒 409（记录在场）的 seam double；E22 回应可注入、E1 按真实表语义终裁。 */
   function reuseSeam(opts: { e22?: { status: number; json: Record<string, unknown> } } = {}) {
     const transitions: Array<{ event?: string }> = []
-    const seam: DispatchFsmSeam = {
-      async get() { return doneBody },
+    let gets = 0
+    let reopened = false
+    const seam: DispatchFsmSeam & { gets: number } = {
+      async get() { gets += 1; return doneBody },
       async post(_origin, path, body) {
         if (path === 'create') return { status: 409, json: { ok: false, error: 'record exists' } }
         if (path === 'transition') {
           const b = body as { event?: string }
           transitions.push(b)
-          if (b.event === 'E22') return opts.e22 ?? { status: 200, json: { ok: true } }
+          if (b.event === 'E22') {
+            const resp = opts.e22 ?? { status: 200, json: { ok: true } }
+            if (resp.status === 200) reopened = true
+            return resp
+          }
+          // 真实表语义（fsm table done×E1 = forbid）：E22 未开回 → E1 forbidden 终裁；
+          // 开回 backlog 后 → 受理 200。S3 摘六值分流读后，记录态只由 E1/attach 终裁。
+          if (b.event === 'E1' && !reopened) {
+            return { status: 409, json: { ok: false, kind: 'forbidden', detail: '终态已定；taskRef 409 防双跑（G2）' } }
+          }
         }
         return { status: 200, json: { ok: true } }
       },
+      get gets() { return gets },
     }
     return { seam, transitions }
   }
@@ -1463,19 +1475,27 @@ describe('常设锚终态记录复用三分形 (record-reuse-1209)', () => {
     expect(warns.some((w) => w.includes('REUSED') && w.includes('E22'))).toBe(true) // 复用可观测，不静默
   })
 
-  it('② done 无 reuse → 逐字原 409（默认终态门零改），零 transition 零会话', async () => {
+  it('② done 无 reuse → S3 摘六值分流读后交 E1 终裁（forbidden → 复读 session.id 409），会话已建 orphan 留痕', async () => {
+    const warns: string[] = []
+    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
     const { seam, transitions } = reuseSeam()
     const creates: string[] = []
     const prompts: string[] = []
-    const captured = await post(reuseServices(seam, creates, prompts), {})
-    expect(captured.status).toBe(409)
-    expect(String((captured.body as { error: string }).error)).toBe(ORIGINAL_409)
-    expect(transitions).toHaveLength(0)
-    expect(creates).toHaveLength(0)
+    try {
+      const captured = await post(reuseServices(seam, creates, prompts), {})
+      expect(captured.status).toBe(409)
+      expect(String((captured.body as { error: string }).error)).toBe(E1_ON_DONE_409) // forbidden 复读 session.id 分流的 409 形
+    } finally {
+      spy.mockRestore()
+    }
+    expect(transitions.map((t) => t.event)).toEqual(['E1']) // 无 pre-E1 state 分流读，E1 终裁（分流读已摘）
+    expect(seam.gets).toBe(2) // 闸① + E1 forbidden 复读；六值分流读在场时 = 3（S3 摘读锚）
+    expect(creates).toHaveLength(1) // 拒在 E1 后 = 会话已建（orphan 留痕承接，fail-closed 不投递）
     expect(prompts).toHaveLength(0)
+    expect(warns.some((w) => w.includes('orphanSession=session-new'))).toBe(true) // 留痕响亮
   })
 
-  it('③ done + reuse 但 E22 被拒（G2 等）→ 回落逐字原 409，E1 不发、会话零建', async () => {
+  it('③ done + reuse 但 E22 被拒（G2 等）→ 落因响亮 + 交 E1 终裁 409（不再逐字回落原分流报文）', async () => {
     const warns: string[] = []
     const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
     const { seam, transitions } = reuseSeam({ e22: { status: 409, json: { ok: false, kind: 'guard-refused', guard: 'G2', detail: 'FSM 记录有 active 会话（409 防双跑）' } } })
@@ -1484,14 +1504,15 @@ describe('常设锚终态记录复用三分形 (record-reuse-1209)', () => {
     try {
       const captured = await post(reuseServices(seam, creates, prompts), { reuse: true })
       expect(captured.status).toBe(409)
-      expect(String((captured.body as { error: string }).error)).toBe(ORIGINAL_409) // fail-closed 回落逐字
+      expect(String((captured.body as { error: string }).error)).toBe(E1_ON_DONE_409) // E22 拒后记录仍 done → E1 forbidden 终裁同形
     } finally {
       spy.mockRestore()
     }
-    expect(transitions.map((t) => t.event)).toEqual(['E22']) // 只试了开回，没发 E1
-    expect(creates).toHaveLength(0)
+    expect(transitions.map((t) => t.event)).toEqual(['E22', 'E1']) // 盲试开回（写面）→ 被拒仍交 E1（读面已摘）
+    expect(creates).toHaveLength(1)
     expect(prompts).toHaveLength(0)
     expect(warns.some((w) => w.includes('reuse REFUSED') && w.includes('status=409') && w.includes('E22'))).toBe(true) // 落因响亮
+    expect(warns.some((w) => w.includes('orphanSession=session-new'))).toBe(true)
   })
 
   it('parseDispatchBody：reuse 布尔透传；非布尔 400 拒（协议面）', () => {

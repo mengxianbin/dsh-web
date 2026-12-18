@@ -30,12 +30,14 @@ boss 会话。机器权威 = 单个平铺文件 `~/.dsh/task-fsm-state.json`
   "version": 1,
   "taskRef": "content/tech/ai/dsh/tasks.md#<anchor>",
   "state": "backlog",
-  "queue": "none",
   "session": { "id": "session-…", "mode": "active" },
-  "attempts": { "redisp": 0, "autofix": 0 },
   "history": []
 }
 ```
+
+`queue` / `attempts` 已不再写入（S3 去存储化：fsm-carrier-split-1214——
+queue 读面现算、attempts 随 FSM 退场；存量残键照常解析透传）。`history`
+只留行级三灯 E1 / E8 / E17（板行三格的判据事件；其余事件停写）。
 
 旧机制（`taskbot-state.json`、dispatch bindings）与本文件零读写交集；
 双轨期两边只共享服务层（taskRef 409、配额、revive、归档插件、入队判据）。

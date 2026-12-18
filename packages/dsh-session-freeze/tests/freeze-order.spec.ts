@@ -15,7 +15,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import type { TaskRecord } from '../../dsh-task-fsm/src/core/schema.ts'
+import type { TaskRecord, TaskRecordWithHistory } from '../../dsh-task-fsm/src/core/schema.ts'
 import type { AttentionTable } from '../src/host/freeze-permission.ts'
 import {
   EMPTY_ORDER_CONTEXT, buildOrderContext, classifyKillCmd,
@@ -28,14 +28,12 @@ const NOW = Date.parse('2026-12-02T12:00:00.000Z')
 
 let dir: string
 
-function record(taskRef: string, sessionId: string, extra: Partial<TaskRecord> = {}): TaskRecord {
+function record(taskRef: string, sessionId: string, extra: Partial<TaskRecordWithHistory> = {}): TaskRecordWithHistory {
   return {
     version: 1,
     taskRef,
     scope: 'content/tech/ai/dsh',
     state: 'active',
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [],
     session: { id: sessionId, mode: 'active', reason: '' },
     ...extra,
@@ -114,7 +112,8 @@ describe('冻结序 freezeOrder（§6.6.3 D14：持闸者 → 运行中 → 空�
 
   it('同键行按 taskRef 字典序（D10：出生/资历不进排序键，序可复算）', () => {
     const rows: FreezeRow[] = [
-      row('t-zzz', 'session-b', { attempts: { redisp: 9, autofix: 9 } }),
+      // attempts 字段已随 S3 退场（r-attempts 零消费）——字典序判据不变（D10）
+      row('t-zzz', 'session-b'),
       row('t-aaa', 'session-a'),
     ]
     expect(freezeOrder(rows, ATTENTION, SCOPES, ctx())).toEqual(['t-aaa', 't-zzz'])
@@ -206,14 +205,9 @@ describe('杀序数据面 killOrder（D14 / #4 白名单 / 释放MB ÷ 重跑损
     expect(human.map((c) => c.pid)).toEqual([3]) // 恒人不进 auto 列
   })
 
-  it('attempts 抬高重跑损失 → 同 MB 下排序后移（#4+heldMs+attempts 三输入在场）', () => {
-    const candidates: KillCandidate[] = [
-      { pid: 1, sessionId: 'session-a', cmd: 'vitest run', releaseMB: 1000, heldMs: 0, attempts: 5 },
-      { pid: 2, sessionId: 'session-b', cmd: 'vitest run', releaseMB: 900, heldMs: 0 },
-    ]
-    const { auto } = killOrder(candidates)
-    expect(auto.map((c) => c.pid)).toEqual([2, 1]) // 900 ÷ 1 > 1000 ÷ 6
-  })
+  // 原「attempts 抬高重跑损失 → 同 MB 下排序后移」测试随 attempts 字段退场删除
+  // （fsm-carrier-split-1214 S3；r-attempts 零消费裁定 → rerunLoss = 1 + heldMs 单输入，
+  //   heldMs 分母在场由上方「auto 序 = 释放MB ÷ 重跑损失」测试覆盖）。
 })
 
 describe('buildOrderContext（§6.6.3 谓词表数据源：history 持闸者 / metrics 足迹 / ledger grace）', () => {

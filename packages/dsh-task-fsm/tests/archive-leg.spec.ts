@@ -18,6 +18,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { makeTaskFsmRoutes } from '../src/host/routes.ts'
 import { FsmStore } from '../src/host/store.ts'
 import { ArchiveLeg, ARCHIVE_ACTOR, type ArchiveFetch } from '../src/host/archive-leg.ts'
+import { deriveQueue } from '../src/core/queue.ts'
 
 const SCOPE = 'content/tech/ai/dsh'
 const ROOT_REF = 'content/tech/ai/dsh/tasks.md#archive-leg-root'
@@ -152,8 +153,10 @@ describe('S2 archive execution leg (event-driven triggers → POST /archive)', (
       // 触发①: 根落 done 自动补 E18（同笔原子写；生产零调用方的断头根因接通）。
       expect(e8.body.record?.state).toBe('done')
       expect(e8.body.record?.pendingAck).toBe(true)
-      expect(e8.body.record?.history?.some((h) => h.event === 'E18')).toBe(true)
-      expect(t.store.load().tasks[ROOT_REF]?.queue).toBe('yellow')
+      // E18 转移效果面照走（pendingAck 在上）；history 停写（S3 裁定丙：非三灯）。
+      expect(e8.body.record?.history?.some((h) => h.event === 'E18')).toBe(false)
+      const rootAfter = t.store.load().tasks[ROOT_REF]
+      expect(rootAfter !== undefined && deriveQueue(rootAfter).tier).toBe('yellow')
       await leg.idle()
 
       // ③ 解耦（archive-abort-save-1202）: save 未背书（history 无 E17）→ 零 POST，
@@ -341,7 +344,8 @@ describe('S2 archive execution leg (event-driven triggers → POST /archive)', (
       const record = t.store.load().tasks[ROOT_REF]
       expect(record?.state).toBe('done') // FSM 转移不回滚
       expect(record?.pendingAck).toBe(false) // E19 回执不因归档失败撤销
-      expect(record?.history?.some((h) => h.event === 'E18')).toBe(true)
+      // E18 history 停写（S3 裁定丙：非三灯）——效果面 pendingAck/state 已在上断言。
+      expect(record?.history?.some((h) => h.event === 'E18')).toBe(false)
     } finally {
       spy.mockRestore()
       t.cleanup()

@@ -39,12 +39,16 @@ rebuilt):
   "version": 1,
   "taskRef": "content/tech/ai/dsh/tasks.md#<anchor>",
   "state": "backlog",
-  "queue": "none",
   "session": { "id": "session-…", "mode": "active" },
-  "attempts": { "redisp": 0, "autofix": 0 },
   "history": []
 }
 ```
+
+`queue` / `attempts` are no longer written (S3 de-store:
+fsm-carrier-split-1214 — queue derives at read time, attempts retired;
+legacy residue keys still parse through). `history` keeps only the
+row-light events E1 / E8 / E17 (the board's three-light evidence;
+other events stop appending).
 
 Old mechanisms (`taskbot-state.json`, dispatch bindings) have zero
 read/write overlap with this file; the two tracks share services only

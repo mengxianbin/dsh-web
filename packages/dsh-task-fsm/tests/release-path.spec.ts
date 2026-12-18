@@ -19,7 +19,7 @@ import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { applyTransition } from '../src/core/fsm.ts'
 import type { GuardDeps } from '../src/core/guards.ts'
-import type { FsmFile, TaskRecord } from '../src/core/schema.ts'
+import type { FsmFile, TaskRecord, TaskRecordWithHistory } from '../src/core/schema.ts'
 import { countLiveTaskSessions } from '../src/host/sources.ts'
 import { makeTaskFsmRoutes } from '../src/host/routes.ts'
 import { FsmStore } from '../src/host/store.ts'
@@ -29,20 +29,18 @@ const SCOPE = 'content/tech/ai/dsh'
 const at = '2026-12-05T06:00:00.000Z'
 
 /** 死/活绑定记录：active + 绑定 session.id（G2 活口径的输入形状）。 */
-function bound(id: string): TaskRecord {
+function bound(id: string): TaskRecordWithHistory {
   return {
     version: 1,
     taskRef: TASK_REF,
     scope: SCOPE,
     state: 'active',
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [],
     session: { id, mode: 'active', reason: '' },
   }
 }
 
-function fileOf(record: TaskRecord): FsmFile {
+function fileOf(record: TaskRecordWithHistory): FsmFile {
   return { version: 1, scopes: { [SCOPE]: { prio: 'red', intent: '夹具', declaredAt: '2026-12-05' } }, tasks: { [TASK_REF]: record } }
 }
 
@@ -50,7 +48,7 @@ function fileOf(record: TaskRecord): FsmFile {
  * 守卫依赖——与 makeHostDeps 同构：G2 的 liveTaskSessions 走真 countLiveTaskSessions
  * （按被测记录现算，双跑反例不靠手工注入），G5 的 heartbeat = evidence.stalled 映射面。
  */
-function deps(record: TaskRecord, stalled: boolean, redisp = 0, maxRedisp = 3): GuardDeps {
+function deps(record: TaskRecordWithHistory, stalled: boolean, redisp = 0, maxRedisp = 3): GuardDeps {
   return {
     taskbookHasWorktreePlan: () => true,
     liveTaskSessions: (ref) => countLiveTaskSessions(fileOf(record), ref),
@@ -69,7 +67,7 @@ describe('死会话释放通路（fsm-release-path-1205，E13/G5 极性）', () 
     if (!result.ok) return
     expect(result.record.state).toBe('blocked')
     expect(result.record.session?.id).toBe('')
-    expect(result.record.attempts.redisp).toBe(1)
+    // E13 计数递增断言随 attempts 字段退场删除（fsm-carrier-split-1214 S3）
     expect(result.record.cause).toBe('chain-dead')
     // 闸① 判据（fsm-seam fsmLiveGateOf 同口径）：释放后 = clear，dispatch 不再 409。
     expect(countLiveTaskSessions(fileOf(result.record), TASK_REF)).toBe(0)
@@ -87,11 +85,10 @@ describe('死会话释放通路（fsm-release-path-1205，E13/G5 极性）', () 
   })
 
   it('③ 双跑反例：旧绑定仍在（blocked ∧ id 非空，live=1）→ E14 被 G2 拒', () => {
-    const record: TaskRecord = {
+    const record: TaskRecordWithHistory = {
       ...bound('session-still-alive-1205'),
       state: 'blocked',
       cause: 'chain-dead',
-      attempts: { redisp: 1, autofix: 0 },
     }
     const result = applyTransition(record, 'E14', deps(record, true), { at })
     expect(result.ok).toBe(false)
@@ -102,11 +99,10 @@ describe('死会话释放通路（fsm-release-path-1205，E13/G5 极性）', () 
   })
 
   it('④ 释放后 E14 机械重派认领新会话 → active + 新 session.id（换人重派通）', () => {
-    const released: TaskRecord = {
+    const released: TaskRecordWithHistory = {
       ...bound(''),
       state: 'blocked',
       cause: 'chain-dead',
-      attempts: { redisp: 1, autofix: 0 },
     }
     const result = applyTransition(released, 'E14', deps(released, true, 1), { at, sessionId: 'session-new-1205' })
     expect(result.ok).toBe(true)
@@ -204,7 +200,7 @@ describe('E13 路由级两向读数（现场复跑面，fsm-release-path-1205）
       record = t.store.load().tasks[TASK_REF]
       expect(record?.state).toBe('blocked')
       expect(record?.session?.id).toBe('')
-      expect(record?.attempts.redisp).toBe(1)
+      // E13 计数递增断言随 attempts 字段退场删除（fsm-carrier-split-1214 S3）
       expect(countLiveTaskSessions(t.store.load(), TASK_REF)).toBe(0)
       // 解阻认领：E14 → active（id 空 = 派发 attach 路可认领）。
       const redis = await call(t.transition, { taskRef: TASK_REF, event: 'E14', evidence: { stalled: true } })

@@ -1,13 +1,21 @@
 /**
  * Queue tier derivation (C 轴) — design §4.1 红 / 黄 / 不入三分. The queue is
- * a DERIVED field (§2.2): this function recomputes it from the record's
- * state + cause + counters + pendingAck, so the stored value can never drift
- * from the judgment table. Red purity is the point of §4.3 (gap-H 病灶):
- * 主动中止 / 可修机检红 / 配额排队 never enter the red or yellow tiers.
+ * DERIVED only since the S3 de-store (fsm-carrier-split-1214): this function
+ * recomputes it from the record's state + cause + pendingAck — no copy is
+ * persisted any more, so the answer can never drift from the judgment table.
+ * Red purity is the point of §4.3 (gap-H 病灶): 主动中止 / 可修机检红 /
+ * 配额排队 never enter the red or yellow tiers.
  * @module @linxin666/dsh-task-fsm/core/queue
  */
 
-import type { QueueTier, TaskRecord } from './schema.ts'
+import type { TaskRecord } from './schema.ts'
+
+/**
+ * Queue tier (C 轴, §4.1 三分域) — the derived value's type lives with its
+ * derivation since the stored `TaskRecord.queue` field retired (S3 去存储化,
+ * fsm-carrier-split-1214): nothing persists it, everything derives it.
+ */
+export type QueueTier = 'none' | 'red' | 'yellow'
 
 /** Why a record sits in a tier — hover 子原因 input (§4.2). */
 export interface QueueVerdict {
@@ -62,13 +70,13 @@ export function deriveQueue(record: TaskRecord): QueueVerdict {
     }
     return { tier: 'yellow', reason: cause, label: '黄', example: '等前置未终态（[/] ⏸）' }
   }
-  // backlog / active：等外部（配额排队走冻结行）、轮换节拍、可修机检红（E9 修轮中）一律不入。
+  // backlog / active：等外部（配额排队走冻结行）、轮换节拍一律不入。
+  // （autofix-running 分支已随 attempts 字段退场摘除，fsm-carrier-split-1214 S3：
+  // active+autofix>0 现落本行默认档，tier 同为 none，hover reason 由
+  // autofix-running 变 idle/cause。）
   const cause = record.cause ?? ''
   if (cause === 'quota-wait') {
     return { tier: 'none', reason: cause, label: '不入', example: '配额排队（走冻结行不占红黄位）' }
-  }
-  if (record.attempts.autofix > 0 && record.state === 'active') {
-    return { tier: 'none', reason: 'autofix-running', label: '不入', example: '可修机检红（E9 自动修轮中）' }
   }
   return { tier: 'none', reason: cause || 'idle', label: '不入', example: '进行中/待办无入队理由（轮换节拍同此档）' }
 }

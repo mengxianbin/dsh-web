@@ -14,8 +14,9 @@
  * 杀序 (D14, consumed by 施工序 step 6) = 已裁 #15「释放 MB ÷ 重跑损失」:
  * candidates partition through the #4 whitelist (构建/测试 = 低损幂等 → auto;
  * 写入·git 及未知 → 恒人), auto rows sort by releaseMB ÷ rerunLoss where
- * rerunLoss = (1 + heldMs 分钟) × (1 + attempts) — progress and retry count
- * are the sanctioned inputs (§6.6.3 谓词表 重跑损失档).
+ * rerunLoss = 1 + heldMs 分钟 — progress is the sanctioned input (§6.6.3 谓词表
+ * 重跑损失档); the attempts 权重已随 FSM attempts 字段退场摘除
+ * (fsm-carrier-split-1214 S3, 无生产者曾置位该输入).
  *
  * Zero-state hard constraints riding this module (D5/D9/D13):
  *   · D5 深线阀 is pure watermark — this module holds NO valve state at all
@@ -228,8 +229,6 @@ export interface KillCandidate {
   readonly releaseMB: number
   /** Stage progress (gate heldMs) — the rerun-loss input. */
   readonly heldMs: number
-  /** FSM redisp attempts of the owning row, when attributable (rerun-loss input). */
-  readonly attempts?: number
 }
 
 /** Partitioned kill order: auto rows sorted to kill first, human rows reported only. */
@@ -242,7 +241,7 @@ export interface KillOrderResult {
 
 function rerunLoss(candidate: KillCandidate): number {
   const heldMinutes = Math.max(0, candidate.heldMs) / 60_000
-  return (1 + heldMinutes) * (1 + Math.max(0, candidate.attempts ?? 0))
+  return 1 + heldMinutes
 }
 
 /**

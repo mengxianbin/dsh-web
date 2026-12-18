@@ -62,10 +62,8 @@ function syntheticLedger(tasks = 283, planRepeat = 3): FsmFile {
       taskRef: ref,
       scope: 'content/tech/ai/dsh',
       state: 'done',
-      queue: 'none',
       title: `合成基准任务 ${i} —— FSM 路由逐请求全量校验性能面的等规模夹具（fsm-route-perf-1202）`,
       worktreePlan: plan.repeat(planRepeat),
-      attempts: { redisp: 0, autofix: 0 },
       history: Array.from({ length: 10 }, (_, j) => ({
         event: 'E1' as const,
         from: 'backlog' as const,

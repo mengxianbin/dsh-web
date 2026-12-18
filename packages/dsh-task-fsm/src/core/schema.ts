@@ -11,9 +11,6 @@ import z from 'schemastery'
 import type { EventId, State } from './table.ts'
 import { EVENTS, STATES } from './table.ts'
 
-/** Queue tier (C 轴, derived field §2.2). */
-export type QueueTier = 'none' | 'red' | 'yellow'
-
 /** D 机看态 (§2.2): active / ❄️ frozen / 🔒 locked. */
 export type SessionMode = 'active' | 'frozen' | 'locked'
 
@@ -80,7 +77,19 @@ export type ClaimTakeoverEvent = 'claim-takeover'
 /** The claim-takeover history event (schema validation face). */
 export const TAKEOVER_EVENTS: readonly ClaimTakeoverEvent[] = ['claim-takeover']
 
-/** One history entry appended by every accepted transition (§2.6). */
+/**
+ * 行级三灯判据事件（fsm-carrier-split-1214 S3 · 裁定丙「E8/E17 留判据可达处」
+ * 的零断实现）：`history` 写面整体停写后**只留这仨**——与 m-note
+ * `scripts/guard/stage-event-map.json` 三规则（立行落账→E1 / 门绿→E8 /
+ * 落点头→E17）同源。它们是板行【分期】三格的唯一生产证据：腿A
+ * （turnend-nudge）与 fsm-accept 逐格核读 history 事件集作路线2证据。
+ * E1 为实测同源第三灯（2026-12-19 施工实读：审计「只有 E8/E17 有读者」漏计
+ * 经映射表的 E1 间接读点），随三灯一并留写 = 判读源真零断。
+ * ⛔ 其余事件（E3–E7 / E9–E16 / E18–E22 / rebind·attach·takeover 伪事件）写面停写。
+ */
+export const ROW_LIGHT_EVENTS: readonly EventId[] = ['E1', 'E8', 'E17']
+
+/** One history entry — 过程账已整体迁出（裁定丙），现只承载行级三灯（`ROW_LIGHT_EVENTS`）。 */
 export interface HistoryEntry {
   event: EventId | RebindEvent | RetiredEvent | SessionAttachEvent | ClaimTakeoverEvent
   from: State
@@ -119,14 +128,12 @@ export interface HeldArchiveEntry {
   at: string
 }
 
-/** One task's FSM record (§2.6 shape + two derived-queue inputs). */
+/** One task's FSM record (§2.6 shape). */
 export interface TaskRecord {
   version: 1
   taskRef: string
   scope: string
   state: State
-  /** 派生字段（C 轴）：written by `deriveQueue` on every transition. */
-  queue: QueueTier
   /** 任务标题（会话行预立用, §3.1 名字 = 任务标题）。 */
   title?: string
   /** G1 证据：任务书 worktree 预案（create 时落，E1 过闸读此字段）。 */
@@ -152,8 +159,6 @@ export interface TaskRecord {
    */
   freezeControl?: FreezeControl
   session?: SessionNode
-  attempts: { redisp: number; autofix: number }
-  history: HistoryEntry[]
   /**
    * ARCHIVE-HELD 押后意图持久化（archive-held-race-1214）：E8/E17 交归档腿时
    * 押后（no-E17-yet）或 POST fail-open 的会话记在记录本体上，归档侧轮 end
@@ -172,14 +177,39 @@ export interface ScopeDecl {
   declaredAt: string
 }
 
+/**
+ * `history` 的运行面读口（fsm-carrier-split-1214 S3）：TaskRecord 类型面已出
+ * `history`（类型面 0），但 zod 声明仍在位（`RecordSchema.history` +
+ * `default([])` 注入）→ 运行面键恒在、存量数据透传。**判据读者（E17 归档
+ * preflight / E8 验收维 / subreason 末条标签 / 三灯映射表）一律经本读口，
+ * ⛔ 不直读字段**（类型面没有该字段）。
+ * @param record - 已过 schema 的任务记录。
+ * @returns history 数组（键缺席时回 `[]`，与读方 `?? []` 语义同）。
+ */
+export function historyOf(record: TaskRecord): HistoryEntry[] {
+  const history = (record as TaskRecord & { history?: unknown }).history
+  return Array.isArray(history) ? history as HistoryEntry[] : []
+}
+
+/**
+ * 解析面 / 转移面的诚实窄型（fsm-carrier-split-1214 S3）：`TaskRecord` 本体
+ * 不再声明 `history`（类型面 0），但两条面**运行面恒有键**——① 过 schema 解析
+ * （`RecordSchema.history` + `default([])` 注入）② `applyTransition` 返回
+ * （fsm.ts 显式置键）。故 `FsmFile.tasks` / 转移成功出参 / store 读面用本窄型
+ * 直读；**手造无键夹具与不确定面一律走 `historyOf`**。⛔ 不是记录形状声明——
+ * 形状单源仍是 `TaskRecord`（无 history 行）。
+ */
+export type TaskRecordWithHistory = TaskRecord & { history: HistoryEntry[] }
+
 /** The whole file (flat: one JSON document, keyed maps inside). */
 export interface FsmFile {
   version: 1
   scopes: Record<string, ScopeDecl>
-  tasks: Record<string, TaskRecord>
+  tasks: Record<string, TaskRecordWithHistory>
 }
 
 const StateSchema = z.union(STATES.map((s) => z.const(s)) as [ReturnType<typeof z.const>, ...ReturnType<typeof z.const>[]])
+// 解析容忍面（见 RecordSchema.queue 注）：只校验存量残键，无 default、写面零置位。
 const QueueSchema = z.union([z.const('none'), z.const('red'), z.const('yellow')])
 const ModeSchema = z.union([z.const('active'), z.const('frozen'), z.const('locked')])
 
@@ -218,6 +248,12 @@ const RecordSchema = z.object({
   taskRef: z.string(),
   scope: z.string().default(''),
   state: StateSchema,
+  // `queue` 出型不出 schema（fsm-carrier-split-1214 S3 去存储化）：TaskRecord 类型面
+  // 已删、写面停写（fsm.ts/create），读面全走 `deriveQueue`（queue.ts 单源）；本声明
+  // 只为**存量 444 条残键的解析容忍**保留——① 键位留在 dict 原位 = 段 memo 的
+  // JSON.stringify 键序与存量字节逐位一致（store-write-validate 首存快径合同；
+  // 转未知键会被 merge 挪到键尾 → 全量重验，实测 445 段）② 坏值 fail-closed 照旧。
+  // ⛔ 生产写面永不再置位本键（新记录缺键照常解析 = 无 default 不注入）。
   queue: QueueSchema,
   title: z.string(),
   worktreePlan: z.string(),
@@ -233,7 +269,18 @@ const RecordSchema = z.object({
   // `.default([])` 注入，数据面才真正归零。
   freezeControl: z.union([z.const('auto'), z.const('human-freeze'), z.const('human-thaw')]),
   session: SessionSchema,
+  // `attempts` 出型不出 schema（fsm-carrier-split-1214 S3 随 FSM 退场）：TaskRecord
+  // 类型面已删、计数写面停写（fsm.ts counters/redisp-blowout 段摘）、读者同批摘
+  // （queue.ts autofix 分支 / routes depsFor）。本声明只为**存量残键解析容忍**保留
+  // （queue 同款）：键位留 dict 原位 = 段 memo 键序与存量字节一致（store-write-validate
+  // 首存快径合同），坏值 fail-closed 照旧；⛔ 生产写面永不再置位。
   attempts: z.object({ redisp: z.number().default(0), autofix: z.number().default(0) }),
+  // `history` 出型不出 schema（fsm-carrier-split-1214 S3 · 裁定丙）：TaskRecord 类型面
+  // 已删（读口 = `historyOf`），本声明只为 ① 存量 6695 行数据解析透传（⛔ 裁定丙
+  // 不删数据；转未知键会被 merge 挪到键尾 → 段 memo 键序与存量字节错位 → 首存快径
+  // 失效全量重验，queue 同款实测）② 写面只留行级三灯（`ROW_LIGHT_EVENTS`）时新条目
+  // 照常校验、坏值 fail-closed。`default([])` = 新记录缺键注入空数组（键位固定 =
+  // 键序合同不破）。⛔ 过程事件（其余 E* / 伪事件）写面已停。
   history: z.array(HistorySchema).default([]),
   // ARCHIVE-HELD 押后意图（archive-held-race-1214）：可选、真缺位 —— schemastery
   // 裸数组缺键会注入 []（3.18 实测），必须 `.default(undefined)` 才保住「解析层
@@ -260,7 +307,7 @@ const ScopeSchema = z.object({
 export interface FsmFileShape {
   version: 1
   scopes: Record<string, ScopeDecl>
-  tasks: Record<string, TaskRecord>
+  tasks: Record<string, TaskRecordWithHistory>
 }
 
 /** Schema-level parse (structure + enum domains). Throws on violation. */
@@ -375,7 +422,7 @@ interface SegmentEntry<T> {
  * write itself; there is no filesystem stat in the loop.
  */
 export interface FsmSegmentMemo {
-  tasks: Map<string, SegmentEntry<TaskRecord>>
+  tasks: Map<string, SegmentEntry<TaskRecordWithHistory>>
   scopes: Map<string, SegmentEntry<ScopeDecl>>
   /** Machine-checkable engagement counters (observability only). */
   stats: { fast: number; fallback: number; revalidated: number }
@@ -388,7 +435,7 @@ export function createFsmSegmentMemo(): FsmSegmentMemo {
 
 // Schemastery schemas are callable; the object/dict wrappers type their input
 // as the output shape, which the write path cannot promise before validating.
-const validateRecord = RecordSchema as unknown as (value: unknown) => TaskRecord
+const validateRecord = RecordSchema as unknown as (value: unknown) => TaskRecordWithHistory
 const validateScope = ScopeSchema as unknown as (value: unknown) => ScopeDecl
 
 /** `__proto__` would hit the setter on `Object.prototype` instead of becoming a key. */
@@ -425,9 +472,9 @@ function segmentParse(raw: unknown, memo: FsmSegmentMemo): FsmFile {
   const prevScopes = memo.scopes
   const prevTasks = memo.tasks
   const nextScopes = new Map<string, SegmentEntry<ScopeDecl>>()
-  const nextTasks = new Map<string, SegmentEntry<TaskRecord>>()
+  const nextTasks = new Map<string, SegmentEntry<TaskRecordWithHistory>>()
   const scopes: Record<string, ScopeDecl> = {}
-  const tasks: Record<string, TaskRecord> = {}
+  const tasks: Record<string, TaskRecordWithHistory> = {}
   let revalidated = 0
 
   for (const [key, value] of Object.entries(scopesRaw)) {

@@ -265,17 +265,17 @@ describe('E1 dispatch seam (host route registers + fires E1 before session work)
     const beforeTransition = fsmHits('POST /api/task-fsm/transition')
     // When the same taskRef dispatches again
     const again = await dispatch({ prompt: PROMPT, taskRef: TASK_REF, title: 'seam 夹具', sessionClass: 'bot-worker' })
-    // Then the gate clears (session.id 空 ∧ 快账无活绑定), create 409 → active 空洞
-    // 分流 → 会话建出后经 session/attach 补挂（e1-burn-fix-1127 §2-③a 回补）
+    // Then the gate clears (session.id 空 ∧ 快账无活绑定), create 409 → S3 摘六值
+    // 分流读后不再预读 state 跳 E1：会话建出 → E1 试发（active×E1 = 表 forbid 拒、
+    // 零写）→ forbidden 复读 session.id 空 → session/attach 回补（e1-burn-fix-1127 §2-③a）。
     expect(again.status).toBe(200)
-    expect(fsmHits('POST /api/task-fsm/create')).toBe(1) // 409 幂等分流
-    // 闸①读 + 分流读都改走本地文件（fsm-state-readfail-1201）→ HTTP 面零 state GET；
-    // 两次读的新鲜度由下方 attach 回补断言承载（分流必须读到「active 空洞」才会走 B 案）。
+    expect(fsmHits('POST /api/task-fsm/create')).toBe(1) // 409 幂等（记录在场）
+    // 闸①读 + forbidden 复读都走本地机器权威文件（fsm-state-readfail-1201）→ HTTP 面零 state GET。
     expect(fsmHits('GET /api/task-fsm/state')).toBe(0)
-    expect(fsmHits('POST /api/task-fsm/transition')).toBe(beforeTransition) // E1 跳过
+    expect(fsmHits('POST /api/task-fsm/transition')).toBe(beforeTransition + 1) // S3：E1 试发一次（表拒零写），不再跳过
     expect(fsmHits('POST /api/task-fsm/session/attach')).toBe(1) // B 案兜底挂载
     expect(store.load().tasks[TASK_REF]?.session?.id).toBe(again.body.sessionId) // 回补：id 落账
-    // event-axis-attach-1127：attach 实际改写 → 留痕一条 session-attach 伪事件（幂等二发不重复写）。
-    expect(store.load().tasks[TASK_REF]?.history.map((h) => h.event)).toEqual(['E1', 'session-attach'])
+    // S3（裁定丙）：session-attach 留痕停写 —— history 仍是种子 E1，零新增。
+    expect(store.load().tasks[TASK_REF]?.history.map((h) => h.event)).toEqual(['E1'])
   })
 })

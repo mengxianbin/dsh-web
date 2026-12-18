@@ -46,7 +46,7 @@ import {
   type FreezeRecordPayload,
   type FrozenProjectionDefinition,
 } from '../src/host/freeze-side.ts'
-import type { FsmFile, TaskRecord } from '../../dsh-task-fsm/src/core/schema.ts'
+import type { FsmFile, TaskRecord, TaskRecordWithHistory } from '../../dsh-task-fsm/src/core/schema.ts'
 import {
   attentionRecordEvent,
   freezeRecordEvent,
@@ -67,14 +67,12 @@ function payload(partial: Partial<FreezeRecordPayload>): FreezeRecordPayload {
   return { freezeControl: null, controlAudit: [], frozen: null, ...partial }
 }
 
-function task(taskRef: string, extra: Partial<TaskRecord>): TaskRecord {
+function task(taskRef: string, extra: Partial<TaskRecordWithHistory>): TaskRecordWithHistory {
   return {
     version: 1,
     taskRef,
     scope: 'content/tech/ai/dsh',
     state: 'active',
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [],
     ...extra,
   }

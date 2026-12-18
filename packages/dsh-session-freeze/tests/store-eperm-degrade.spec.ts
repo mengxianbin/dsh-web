@@ -30,7 +30,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { emptyFsmFile, type FsmFile, type TaskRecord } from '../../dsh-task-fsm/src/core/schema.ts'
+import { emptyFsmFile, type FsmFile, type TaskRecord, type TaskRecordWithHistory } from '../../dsh-task-fsm/src/core/schema.ts'
 import { FsmStore } from '../../dsh-task-fsm/src/host/store.ts'
 import {
   DEFAULT_TIME_AXIS_MS,
@@ -80,14 +80,12 @@ function sample(): FsmFile {
   return file
 }
 
-function record(taskRef: string, extra: Partial<TaskRecord> = {}): TaskRecord {
+function record(taskRef: string, extra: Partial<TaskRecordWithHistory> = {}): TaskRecordWithHistory {
   return {
     version: 1,
     taskRef,
     scope: 'content/tech/ai/dsh',
     state: 'active',
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [],
     ...extra,
   }

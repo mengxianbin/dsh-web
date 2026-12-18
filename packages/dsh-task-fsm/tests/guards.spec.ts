@@ -10,7 +10,7 @@ import {
   g5Heartbeat, g6TerminalWrite, runGuard, type GuardDeps,
 } from '../src/core/guards.ts'
 import { makeHostDeps } from '../src/host/sources.ts'
-import type { FsmFile, TaskRecord } from '../src/core/schema.ts'
+import type { FsmFile, TaskRecord, TaskRecordWithHistory } from '../src/core/schema.ts'
 import type { State } from '../src/core/table.ts'
 
 function deps(overrides: Partial<GuardDeps> = {}): GuardDeps {
@@ -27,13 +27,11 @@ function deps(overrides: Partial<GuardDeps> = {}): GuardDeps {
 
 /** One-record fsm file wired through the REAL G2 source (fsm-rebind-1126). */
 function fileWith(taskRef: string, state: State, session?: TaskRecord['session']): FsmFile {
-  const record: TaskRecord = {
+  const record: TaskRecordWithHistory = {
     version: 1,
     taskRef,
     scope: 'content/tech/ai/dsh',
     state,
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [],
     ...(session === undefined ? {} : { session }),
   }

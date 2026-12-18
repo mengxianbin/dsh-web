@@ -24,7 +24,7 @@ import type { MemFloorTickInfo } from '../src/host/mem-floor-watcher.ts'
 import type { FreezeOrderContext } from '../src/host/freeze-order.ts'
 import { TIER1_SIGNAL_NAME } from '../src/host/tier1-signal.ts'
 import type { KillState, KillTickInput } from '../src/host/reclaim-kill.ts'
-import type { ScopeDecl, TaskRecord } from '../../dsh-task-fsm/src/core/schema.ts'
+import type { ScopeDecl, TaskRecord, TaskRecordWithHistory } from '../../dsh-task-fsm/src/core/schema.ts'
 import type { SessionClass } from '../src/host/freeze-permission.ts'
 import { defaultFreezeControl } from '../src/host/freeze-side.ts'
 import { makeFakeFreezeSide, type FakeFreezeSide } from '../../dsh-task-fsm/tests/freeze-side-fixture.ts'
@@ -47,14 +47,12 @@ let freezeSide: FakeFreezeSide
 /** seed() 的 attention 账（session → 类）——分档缺省的类维输入，生产同源. */
 let classOf: Map<string, SessionClass>
 
-function record(taskRef: string, extra: Partial<TaskRecord> = {}): TaskRecord {
+function record(taskRef: string, extra: Partial<TaskRecordWithHistory> = {}): TaskRecordWithHistory {
   return {
     version: 1,
     taskRef,
     scope: 'content/tech/ai/dsh',
     state: 'active',
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [],
     ...extra,
   }
@@ -67,7 +65,7 @@ interface SeedOptions {
   classes?: Record<string, SessionClass>
 }
 
-function seed(tasks: TaskRecord[], opts: SeedOptions = {}): void {
+function seed(tasks: TaskRecordWithHistory[], opts: SeedOptions = {}): void {
   const scopes = opts.scopes ?? Object.fromEntries(
     [...new Set(tasks.map((t) => t.scope).filter((s) => s !== ''))]
       .map((s): [string, ScopeDecl] => [s, { intent: '', prio: 'yellow', declaredAt: '2026-11-27T00:00:00.000Z' }]),
@@ -174,11 +172,12 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
 
     const after = store.load().tasks['t-freeze']
     expect(after.state).toBe('active') // 冻结不动任务生命周期（格判退役）
-    // Phase A（摘镜像写, freeze-out-fsm-1216）: 记录面零碰 —— mode/cause/queue
-    // 保持种子原值（active / 无 cause / none），冻结只落会话侧单源。
+    // Phase A（摘镜像写, freeze-out-fsm-1216）: 记录面零碰 —— mode/cause
+    // 保持种子原值（active / 无 cause），冻结只落会话侧单源。
     expect(after.session).toMatchObject({ id: 'session-a', mode: 'active', reason: '' })
     expect(after.cause).toBeUndefined()
-    expect(after.queue).toBe('none')
+    // queue 字段已随 S3 退场（fsm-carrier-split-1214）——零碰断言改查键缺席（写者若写键会现身）
+    expect(JSON.stringify(after)).not.toContain('"queue"')
     expect(after.history).toHaveLength(0) // 分期 3: 冻结腿⛔ 零 E 发射 = 零 history 行
     // 写面单源 = 会话侧 freezeSide（机冻不带档位参数 ⇒ 三态不动）。
     expect(freezeSide.freezeCalls).toHaveLength(1)
@@ -262,7 +261,8 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
     const after = store.load().tasks['t-mirrorless']
     expect(after.session).toMatchObject({ id: 's-ml', mode: 'active', reason: '' }) // 逐键原样（种子值）
     expect(after.cause).toBeUndefined()
-    expect(after.queue).toBe('none')
+    // queue 字段已随 S3 退场（fsm-carrier-split-1214）——零碰断言改查键缺席
+    expect(JSON.stringify(after)).not.toContain('"queue"')
     expect(after.history).toHaveLength(0)
     expect(freezeSide.frozenOf('s-ml')).toBeNull() // 冻·醒权威全程只在会话侧
   })
@@ -800,13 +800,13 @@ describe('§6.6.3 冻结序（§6.6 验收③：D14 认稿三断言 + D10 出生
     expect(tickSustained(watcher).frozen).toEqual(['t-ok'])
   })
 
-  it('D10 出生即判：attempts 深浅不参与排序（同足迹下只按 taskRef 字典序）', () => {
+  it('D10 出生即判：同足迹下只按 taskRef 字典序（attempts 字段已随 S3 退场，资历无特判）', () => {
     seed([
       record('t-aaa-fresh', { session: { id: 's-fresh', mode: 'active', reason: '' } }),
-      record('t-zzz-veteran', { session: { id: 's-vet', mode: 'active', reason: '' }, attempts: { redisp: 9, autofix: 9 } }),
+      record('t-zzz-veteran', { session: { id: 's-vet', mode: 'active', reason: '' } }),
     ])
     free = BELOW
-    // 老兵（9 次重派）taskRef 字典序在后就排后 —— 资历/出生无特判、无插队
+    // 同足迹下 taskRef 字典序在后就排后 —— 资历/出生无特判、无插队
     expect(tickSustained(makeWatcher()).frozen).toEqual(['t-aaa-fresh'])
   })
 

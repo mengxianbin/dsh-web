@@ -36,8 +36,6 @@ function sample(): FsmFile {
     taskRef: 'content/tech/ai/dsh/tasks.md#demo',
     scope: 'content/tech/ai/dsh',
     state: 'active',
-    queue: 'none',
-    attempts: { redisp: 0, autofix: 0 },
     history: [{ event: 'E1', from: 'backlog', to: 'active', at: '2026-11-23T12:00:00.000Z' }],
   }
   return file
