@@ -332,9 +332,12 @@ describe('启动迁移落盘链 (freeze-side × FsmStore: 老账进 → 会话�
     expect(diskTasks['content/tech/ai/dsh/tasks.md#demo'].controlAudit).toBeUndefined()
     // 绑定记录的空审计死键（旧 .default([]) 注入）也清 —— 数据面归零。
     expect(diskTasks['content/tech/ai/dsh/tasks.md#deadkey'].controlAudit).toBeUndefined()
-    // 不可迁残值（未绑定）与记录镜像（本波展示残留）保留。
+    // 不可迁残值（未绑定）保留；记录镜像随 Wave 2 撤除归形（refreeze-migrate-1219）。
     expect(diskTasks['content/tech/ai/dsh/tasks.md#unbound'].freezeControl).toBe('human-freeze')
-    expect((diskTasks['content/tech/ai/dsh/tasks.md#demo'].session as { mode?: string }).mode).toBe('frozen')
+    const demoSession = diskTasks['content/tech/ai/dsh/tasks.md#demo'].session as { id?: string; mode?: string; reason?: string }
+    expect(demoSession.mode).toBe('active') // 消费过的镜像归形，不再留 frozen 残值
+    expect(demoSession.reason).toBe('')
+    expect(demoSession.id).toBe(SID) // 绑定 id 逐字不动
     // history 一字不动（白名单 fail-closed 语义不动）。
     expect(diskTasks['content/tech/ai/dsh/tasks.md#demo'].history).toHaveLength(1)
   })
@@ -465,7 +468,7 @@ describe('启动迁移落盘链 (freeze-side × FsmStore: 老账进 → 会话�
       expect(report.ok).toBe(false)
       expect(report.failures.join('; ')).toContain('no session write surface (sessionPersistence/sessionProjectionCache absent)')
       expect(report.failures.length).toBeGreaterThan(0)
-      expect(report.strip).toEqual({ gearKeys: [], recordRefs: [] })
+      expect(report.strip).toEqual({ gearKeys: [], recordRefs: [], mirrorRefs: [] })
       expect(readFileSync(path, 'utf8')).toBe(before)
     } finally {
       warn.mockRestore()

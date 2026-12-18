@@ -123,8 +123,8 @@ export const apply = mountOnce('dsh-task-fsm', (ctx: Context, config?: Config): 
         })
         if (!report.ok) {
           console.error(`[task-fsm] freeze ledger migration incomplete (file kept, retried next boot): ${report.failures.join('; ')}`)
-        } else if (report.migratedControls > 0 || report.migratedFrozen > 0 || report.deadSkipped > 0 || report.strip.gearKeys.length > 0 || report.strip.recordRefs.length > 0) {
-          console.warn(`[task-fsm] freeze ledger migrated: controls=${report.migratedControls} frozen=${report.migratedFrozen} deadSkipped=${report.deadSkipped} stripped=${report.strip.gearKeys.length + report.strip.recordRefs.length}`)
+        } else if (report.migratedControls > 0 || report.migratedFrozen > 0 || report.deadSkipped > 0 || report.strip.gearKeys.length > 0 || report.strip.recordRefs.length > 0 || report.strip.mirrorRefs.length > 0) {
+          console.warn(`[task-fsm] freeze ledger migrated: controls=${report.migratedControls} frozen=${report.migratedFrozen} deadSkipped=${report.deadSkipped} stripped=${report.strip.gearKeys.length + report.strip.recordRefs.length + report.strip.mirrorRefs.length}`)
         }
       } catch (error) {
         console.error(`[task-fsm] freeze ledger migration failed (fail-open, file kept): ${error instanceof Error ? error.message : String(error)}`)

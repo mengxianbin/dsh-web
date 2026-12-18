@@ -78,7 +78,7 @@ export function makeFakeFreezeSide(): FakeFreezeSide {
     async whenWriteSurface() { return true /* permissive face: this fixture always serves a write surface */ },
     async backfill() { /* fixtures seed `state` directly */ },
     async migrateLegacyLedger(): Promise<LegacyMigrationReport> {
-      return { ok: true, migratedControls: 0, migratedFrozen: 0, deadSkipped: 0, strip: { gearKeys: [], recordRefs: [] }, failures: [] }
+      return { ok: true, migratedControls: 0, migratedFrozen: 0, deadSkipped: 0, strip: { gearKeys: [], recordRefs: [], mirrorRefs: [] }, failures: [] }
     },
     async setControl(key, control, actor): Promise<FreezeWriteResult> {
       setControlCalls.push({ key, control, actor })

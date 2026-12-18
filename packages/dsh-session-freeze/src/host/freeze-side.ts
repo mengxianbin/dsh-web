@@ -65,12 +65,25 @@
  *    clear the file side (半败不半清, loud `failures[]`, retried next boot;
  *    a session that no longer exists skips as success — there is nothing to
  *    own). Re-running against an already-migrated ledger writes nothing.
- *  · **Record mirror** (实施决定 2026-12-04, lead-approved): the E7 leg and
- *    wake also structurally mirror `record.session.mode`/`reason` with ZERO
- *    history rows, because this wave's badge / frozen card / watcher still
- *    read `view.session.mode`. The mirror is not part of 反两本账 (only the
- *    gear map + record `freezeControl` are) and withdraws in Wave 2 when
- *    clients read summary `frozen`.
+ *  · **Refreeze guard** (refreeze-migrate-1219): the mirror import never
+ *    resurrects a freeze the session side already went through — a cold log
+ *    that ever carried a `frozen != null` freeze record has SPOKEN
+ *    session-side (current `null` = a human thaw or an auto wake landed
+ *    since), and a landed `control='human-thaw'` is the same evidence on the
+ *    live path (`wake` lands control+frozen in ONE record). Without this the
+ *    boot pass re-froze every thawed row on EVERY restart (the reported bug:
+ *    人工解冻 → 重启复冻; log evidence = `frozen=192/201/202 stripped=0`
+ *    on each boot while the mirror stayed behind).
+ *  · **Record mirror** (实施决定 2026-12-04, lead-approved; Wave 2 撤除 =
+ *    refreeze-migrate-1219): the E7 leg and wake also structurally mirror
+ *    `record.session.mode`/`reason` with ZERO history rows. The mirror is
+ *    not part of 反两本账 (only the gear map + record `freezeControl` are)
+ *    and withdraws in Wave 2 when clients read summary `frozen` — that
+ *    read swap landed (freeze-out-fsm-1216), so this migration now
+ *    CONSUMES the mirror too: every consumed row rides `strip.mirrorRefs`
+ *    and `applyLegacyStrip` normalizes the node to `{id, mode:'active',
+ *    reason:''}` (id = the binding, byte-untouched; `record.cause` stays —
+ *    its label face leaves with the FSM retirement, not here).
  *
  * Public API (names frozen — Wave 2 wires the watcher and revive against
  * exactly these):
@@ -160,6 +173,14 @@ export interface LegacyStripPlan {
   gearKeys: string[]
   /** TaskRefs whose record-side control residue was migrated (or superseded). */
   recordRefs: string[]
+  /**
+   * TaskRefs whose record mirror (`session.mode ∈ {frozen, locked}`) this run
+   * consumed — imported, or superseded by an existing session-side freeze
+   * history (Wave 2 撤除, refreeze-migrate-1219). The strip normalizes each
+   * node to `{id, mode:'active', reason:''}`: `id` is the binding and stays
+   * byte-untouched; `record.cause` is not this plan's business.
+   */
+  mirrorRefs: string[]
 }
 
 /** One boot migration's verdict — `ok:false` keeps the file side untouched. */
@@ -499,6 +520,33 @@ function payloadOf(current: FreezeCurrent): FreezeRecordPayload {
 }
 
 /**
+ * Log-history facts a `mutate` may consult (cold path only; refreeze-
+ * migrate-1219). The live path cannot read the log and passes `undefined`
+ * = unknown — callers fall back to state they can see.
+ */
+interface FreezeWriteHistory {
+  /** True when the log ever carried a freeze record with `frozen != null`. */
+  carriedFrozen: boolean
+}
+
+/**
+ * Whether a cold log ever carried a frozen value — the session side has
+ * SPOKEN if so, whatever its current fold says (a later thaw/wake record
+ * cleared it on purpose). Malformed payloads never count (fold stance).
+ * @param events - the cold log's committed events.
+ * @returns true on the first freeze record that answered a frozen value.
+ */
+function carriedFrozenIn(events: readonly SessionEvent[]): boolean {
+  for (const event of events) {
+    const record = pluginRecordOf(event)
+    if (record?.type !== FREEZE_RECORD) continue
+    const payload = ownPayload(record.data)
+    if (payload !== undefined && payload.frozen !== null) return true
+  }
+  return false
+}
+
+/**
  * One own record's payload as the current state of a cold log's tail: scan
  * backward for the newest valid freeze record (a malformed newest record
  * keeps scanning older ones — the fold's stance).
@@ -705,12 +753,15 @@ export function createFreezeSide(
    * write-open + flush + mandatory checkpoint write-back.
    * @param sessionId - any spelling; the index keys it as given.
    * @param mutate - the pure state transition (dedupe happens by comparing before/after).
+   *                 The second argument carries log-history facts only the
+   *                 cold path can know (refreeze-migrate-1219); `undefined`
+   *                 on the live path = unknown.
    * @param onApplied - invoked once with the applied/unchanged state (report counters).
    * @returns the write verdict.
    */
   const writeState = async (
     sessionId: string,
-    mutate: (current: FreezeCurrent) => FreezeCurrent,
+    mutate: (current: FreezeCurrent, history?: FreezeWriteHistory) => FreezeCurrent,
     onApplied?: (current: FreezeCurrent, changed: boolean) => void,
   ): Promise<FreezeWriteResult> => {
     if (disposed) return { ok: false, reason: 'freeze-side disposed' }
@@ -718,7 +769,7 @@ export function createFreezeSide(
     /** The live channel: fold-fresh read → whole-value cross-copy append. */
     const applyLiveWrite = (live: Session): FreezeWriteResult => {
       const current = readCurrent(sessionId)
-      const next = mutate(current)
+      const next = mutate(current, undefined)
       const changed = !sameCurrent(current, next)
       if (!changed) {
         // Idempotent zero-write: an unchanged target never touches the log.
@@ -800,7 +851,11 @@ export function createFreezeSide(
         try {
           const { events } = await handle.read()
           const current = currentFromEvents(events)
-          const next = mutate(current)
+          // Log-history facts for the mutate (refreeze-migrate-1219): one
+          // forward pass over the SAME events the fold just read — a past
+          // `frozen != null` record means the session side already spoke.
+          const history: FreezeWriteHistory = { carriedFrozen: carriedFrozenIn(events) }
+          const next = mutate(current, history)
           const changed = !sameCurrent(current, next)
           let complete: readonly SessionEvent[] = events
           if (changed) {
@@ -1059,6 +1114,7 @@ export function createFreezeSide(
     const gearBySid = new Map<string, { control: FreezeControl; audit: FreezeAuditEntry[] }>()
     const frozenBySid = new Map<string, FrozenState>()
     const recordRefs = new Set<string>()
+    const mirrorRefs = new Set<string>()
     let gearKeyPresent = false
     // ① The retired top-level gear map (exact assembled key, see header).
     const raw = file as unknown as Record<string, unknown>
@@ -1118,15 +1174,20 @@ export function createFreezeSide(
         }
       }
       if (bound && sid !== undefined && record.session !== undefined
-        && (record.session.mode === 'frozen' || record.session.mode === 'locked')
-        && !frozenBySid.has(sid)) {
-        frozenBySid.set(sid, { mode: record.session.mode, reason: record.session.reason })
+        && (record.session.mode === 'frozen' || record.session.mode === 'locked')) {
+        // Wave 2 撤除 (refreeze-migrate-1219): every consumed mirror row
+        // rides the strip plan — imported or superseded, the residue dies
+        // with this run so the next boot has nothing left to re-import.
+        mirrorRefs.add(taskRef)
+        if (!frozenBySid.has(sid)) {
+          frozenBySid.set(sid, { mode: record.session.mode, reason: record.session.reason })
+        }
       }
     }
     // Malformed file-side data fails loud BEFORE any write: half a
     // migration nobody can finish is worse than none (data stays inspectable).
     if (failures.length > 0) {
-      return { ok: false, migratedControls: 0, migratedFrozen: 0, deadSkipped: 0, strip: { gearKeys: [], recordRefs: [] }, failures }
+      return { ok: false, migratedControls: 0, migratedFrozen: 0, deadSkipped: 0, strip: { gearKeys: [], recordRefs: [], mirrorRefs: [] }, failures }
     }
     const report = { migratedControls: 0, migratedFrozen: 0, deadSkipped: 0 }
     const sids = new Set([...gearBySid.keys(), ...frozenBySid.keys()])
@@ -1138,7 +1199,7 @@ export function createFreezeSide(
       let result: FreezeWriteResult
       try {
         // eslint-disable-next-line no-await-in-loop -- 逐会话串行即契约: 每拍一次读+append (pacing), 失败可归因到单会话 (半败不半清)
-        result = await writeState(sid, (current) => {
+        result = await writeState(sid, (current, history) => {
           // Flags reset per invocation: `mutate` may run twice (pre-check +
           // log-read), and only the last run may count.
           tookGear = false
@@ -1150,7 +1211,14 @@ export function createFreezeSide(
             next = { ...next, control: gear.control, audit: gear.audit }
             tookGear = true
           }
-          if (frozen !== undefined && current.frozen === null) {
+          // 复冻守卫 (refreeze-migrate-1219): a session side that ever carried
+          // a frozen value has SPOKEN — current null = a human thaw / auto
+          // wake landed since, and the retired mirror must not resurrect it.
+          // Live path (history unknown): a landed `human-thaw` is the same
+          // evidence (wake lands control+frozen in ONE record; a directly
+          // set `human-thaw` says "never auto-freeze me" all the same).
+          const alreadySpoke = history?.carriedFrozen === true || current.control === 'human-thaw'
+          if (frozen !== undefined && current.frozen === null && !alreadySpoke) {
             next = { ...next, frozen }
             tookFrozen = true
           }
@@ -1183,8 +1251,9 @@ export function createFreezeSide(
     const strip: LegacyStripPlan = {
       gearKeys: ok && gearKeyPresent ? [LEGACY_GEAR_KEY] : [],
       recordRefs: ok ? [...recordRefs] : [],
+      mirrorRefs: ok ? [...mirrorRefs] : [],
     }
-    if (ok && (strip.gearKeys.length > 0 || strip.recordRefs.length > 0)) commitStrip(strip)
+    if (ok && (strip.gearKeys.length > 0 || strip.recordRefs.length > 0 || strip.mirrorRefs.length > 0)) commitStrip(strip)
     return { ok, ...report, strip, failures }
   }
 
@@ -1232,5 +1301,17 @@ export function applyLegacyStrip(file: FsmFile, plan: LegacyStripPlan): void {
     delete record.freezeControl
     const residue = record as { controlAudit?: unknown }
     delete residue.controlAudit
+  }
+  // Wave 2 撤除 (refreeze-migrate-1219): normalize the consumed mirror rows.
+  // 整值归形与 `fsm.ts` cleared 效果同形 — `id` is the binding and stays
+  // byte-untouched; a row a transition already moved off frozen keeps its
+  // newer value (read-then-normalize, never a blind overwrite).
+  for (const taskRef of plan.mirrorRefs) {
+    const record = file.tasks[taskRef]
+    if (record === undefined) continue
+    const session = record.session
+    if (session !== undefined && (session.mode === 'frozen' || session.mode === 'locked')) {
+      record.session = { id: session.id, mode: 'active', reason: '' }
+    }
   }
 }
