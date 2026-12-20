@@ -1,31 +1,35 @@
 /**
- * 死会话释放→重派端到端（fsm-release-path-1205）：REAL dispatch route × REAL
- * task-fsm routes × scratch loopback（fsm-seam.spec 同款 harness）。
+ * 409 活行闸端到端（fsm-retire L8b 批3a）：REAL dispatch route × scratch
+ * loopback serving a FAKE `session.query` — the production gate code
+ * (`readNativeLiveGate`) builds the URL, parses the envelope and applies the
+ * live-row predicate against real HTTP responses, while the route keeps its
+ * 409/503 wire shapes.
  *
- * ① 死会话绑定：E13 {stalled:true} 释放 → E14 解阻 → **dispatch 200 且恰铸 1 个
- *    新会话**（释放后派发不再 409；不双跑 = 恰一）；
- * ② 双跑反例：活绑定记录（active ∧ session.id 非空）→ dispatch 照旧 409、零建会话；
- * ③ 活链 E13 照拒：stalled:false → 409 guard G5，绑定原样（②的门由此保持）。
+ * ① 清态（无行 / 行全归档）→ dispatch 200 且恰铸 1 个新会话；
+ * ② 活行（开着或在跑）→ 409 拦、零建会话（响应体形状不变）；
+ * ③ query 读挂（服务端 500）→ 503 fail-closed、零建会话；
+ * ④ 豁免（无 '#' 合成锚 / bot-boss）→ 零 query 命中、照常放行。
  *
- * test-standards-allow: route unit tests over a synthetic FSM record; titles state the contract, not user roles
+ * 沿革：本夹具原为「死会话释放→重派」E13/E14 × REAL FSM 路由端到端
+ * （fsm-release-path-1205）—— FSM 记录面随包退役，E13/E14 流断言移入
+ * FSM 包内 release-path.spec（覆盖至批4 包摘）；dispatch 侧合同（清态放行 /
+ * 活行 409 / 读挂 503 / 豁免零查）由本文件承接。行级谓词矩阵另在
+ * native-live-gate.spec。
+ *
+ * test-standards-allow: route unit tests over synthetic session rows; titles state the contract, not user roles
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { makeDispatchRoute, type DispatchServices } from '../src/host/routes.ts'
-import { makeLoopbackFsmSeam } from '../src/host/fsm-seam.ts'
-// Cross-package fixture（fsm-seam.spec 同款施工取舍）：seam 自呼 REAL task-fsm 路由。
-import { makeTaskFsmRoutes } from '../../dsh-task-fsm/src/host/routes.ts'
-import { FsmStore } from '../../dsh-task-fsm/src/host/store.ts'
+import { readNativeLiveGate } from '../src/host/native-live-gate.ts'
 
 const WORKSPACE = 'workspace-release-fixture'
-const SCOPE = 'content/tech/ai/dsh'
-const TASK_DEAD = 'content/tech/ai/dsh/tasks.md#release-dispatch-dead-fixture'
-const TASK_LIVE = 'content/tech/ai/dsh/tasks.md#release-dispatch-live-fixture'
+const TASK_REF = 'content/tech/ai/dsh/tasks.md#release-dispatch-fixture'
 const PROMPT = '# 任务书\n\nworktree 预案 = 开 .wt/release-dispatch-fixture 后动手\n正文'
 
 interface FakeRes {
@@ -64,75 +68,51 @@ interface DispatchBody {
   sessionId?: string
   taskRef?: string
   error?: string
-  guard?: string
 }
 
-describe('死会话释放→重派 dispatch 端到端（fsm-release-path-1205）', () => {
+/** Fake `session.query` state: per-taskRef rows, plus an error switch. */
+interface QueryFixture {
+  rowsByTaskRef: Map<string, unknown[]>
+  failWith?: number
+  hits: string[]
+}
+
+describe('409 活行闸端到端（fsm-retire L8b 批3a，REAL gate × scratch session.query）', () => {
   let dir = ''
   let server: Server | undefined
   let host = ''
-  let store: FsmStore
   let route: ReturnType<typeof makeDispatchRoute>
-  let previousDshHome: string | undefined
   const counters = { created: 0, prompted: 0, renamed: 0 }
+  const fixture: QueryFixture = { rowsByTaskRef: new Map(), hits: [] }
 
-  const fsmRoutes: Array<ReturnType<typeof makeTaskFsmRoutes>[number]> = []
-
-  const fsmCall = async (path: string, payload: unknown): Promise<{ status: number; body: Record<string, unknown> }> => {
-    const target = fsmRoutes.find((r) => r.kind === 'exact' && r.path === path)
-    if (target === undefined) throw new Error(`route missing: ${path}`)
-    const res = fakeRes()
-    await target.handler(fakeReq(path, payload, host), res as unknown as ServerResponse)
-    return { status: res.status, body: res.body === '' ? {} : JSON.parse(res.body) as Record<string, unknown> }
-  }
-
-  const dispatch = async (taskRef: string): Promise<{ status: number; body: DispatchBody }> => {
+  const dispatch = async (payload: Record<string, unknown>): Promise<{ status: number; body: DispatchBody }> => {
     const res = fakeRes()
     await route.handler(
-      fakeReq(route.path, { workspaceId: WORKSPACE, prompt: PROMPT, taskRef, title: '释放重派夹具', sessionClass: 'bot-worker' }, host),
+      fakeReq(route.path, { workspaceId: WORKSPACE, prompt: PROMPT, title: '活行闸夹具', ...payload }, host),
       res as unknown as ServerResponse,
     )
     return { status: res.status, body: res.body === '' ? {} : JSON.parse(res.body) as DispatchBody }
   }
 
-  /** 派发缝形态落一条绑定记录：create → E1 带 sessionId。 */
-  const seed = async (taskRef: string, sessionId: string): Promise<void> => {
-    const cr = await fsmCall('/api/task-fsm/create', {
-      taskRef,
-      worktreePlan: '开 worktree .wt/release-dispatch-fixture 再动手（worktree 预案）',
-      scope: SCOPE,
-      title: '释放重派夹具',
-    })
-    expect(cr.status).toBe(200)
-    const e1 = await fsmCall('/api/task-fsm/transition', { taskRef, event: 'E1', payload: { sessionId } })
-    expect(e1.status).toBe(200)
-  }
-
   beforeAll(async () => {
-    dir = mkdtempSync(join(tmpdir(), 'fsm-release-dispatch-'))
-    // 腿② hermetic credentials（fsm-seam.spec 同款）：seam 从夹具 secret 签回环 cookie。
-    previousDshHome = process.env.DSH_HOME
-    process.env.DSH_HOME = dir
-    writeFileSync(
-      join(dir, '.credentials.yaml'),
-      `client-connection/browser-session:\n  secret: ${Buffer.alloc(32, 7).toString('base64url')}\n`,
-    )
-    store = new FsmStore(join(dir, 'task-fsm-state.json'))
-    fsmRoutes.push(...makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true }))
+    dir = mkdtempSync(join(tmpdir(), 'native-gate-e2e-'))
     const scratch = createServer((req, res) => {
-      const path = (req.url ?? '').split('?')[0]
-      const fsmRoute = fsmRoutes.find((r) => r.kind === 'exact' && r.path === path)
-      if (fsmRoute === undefined) {
+      const url = new URL(req.url ?? '/', `http://${host}`)
+      if (url.pathname !== '/api/session.query') {
         res.writeHead(404, { 'content-type': 'application/json' })
         res.end('{"ok":false,"error":"no route"}')
         return
       }
-      void Promise.resolve(fsmRoute.handler(req, res)).catch(() => {
-        if (!res.headersSent) {
-          res.writeHead(500, { 'content-type': 'application/json' })
-          res.end('{"ok":false}')
-        }
-      })
+      fixture.hits.push(url.search)
+      if (fixture.failWith !== undefined) {
+        res.writeHead(fixture.failWith, { 'content-type': 'application/json' })
+        res.end('{"ok":false,"error":"boom"}')
+        return
+      }
+      const taskRef = url.searchParams.get('meta.taskRef') ?? ''
+      const rows = fixture.rowsByTaskRef.get(taskRef) ?? []
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, rows }))
     })
     server = scratch
     await new Promise<void>((resolve) => scratch.listen(0, '127.0.0.1', resolve))
@@ -150,60 +130,83 @@ describe('死会话释放→重派 dispatch 端到端（fsm-release-path-1205）
         findAlive: async () => undefined,
         record: async () => undefined,
       },
-      fsm: makeLoopbackFsmSeam(),
+      // Production gate — the very function index.ts binds.
+      liveGate: readNativeLiveGate,
     }
     route = makeDispatchRoute(services)
-
-    // G3 输入：scope 经 REAL 路由声明（直调，不进断言面）。
-    const sc = await fsmCall('/api/task-fsm/scope', { key: SCOPE, prio: 'red', intent: '释放重派夹具' })
-    expect(sc.status).toBe(200)
   })
 
   afterAll(() => {
     server?.close()
-    if (previousDshHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousDshHome
     rmSync(dir, { recursive: true, force: true })
   })
 
-  it('① 死会话绑定：E13 释放 → E14 解阻 → dispatch 200 且恰铸 1 个新会话（不再 409、不双跑）', async () => {
-    await seed(TASK_DEAD, 'session-dead-1205')
-    // 断链判死在场 → 放行 + 释放（现场 stalled:true 那次 409 的绿读数）。
-    const rel = await fsmCall('/api/task-fsm/transition', { taskRef: TASK_DEAD, event: 'E13', evidence: { stalled: true } })
-    expect(rel.status).toBe(200)
-    expect(store.load().tasks[TASK_DEAD]?.session?.id).toBe('')
-    // 机械重派解阻 → active ∧ id 空（dispatch attach 路认领形状）。
-    const unblock = await fsmCall('/api/task-fsm/transition', { taskRef: TASK_DEAD, event: 'E14', evidence: { stalled: true } })
-    expect(unblock.status).toBe(200)
-    expect(store.load().tasks[TASK_DEAD]?.state).toBe('active')
-
+  it('① 清态（无行）→ 200 恰铸 1 个新会话；query URL 带编码后的 meta.taskRef', async () => {
+    fixture.hits = []
     const before = counters.created
-    const r = await dispatch(TASK_DEAD)
+    const r = await dispatch({ taskRef: TASK_REF })
     expect(r.status).toBe(200)
     expect(r.body.ok).toBe(true)
     expect(r.body.sessionId).toBeTruthy()
-    expect(counters.created - before).toBe(1) // 恰一新会话 = 不双跑
-    expect(store.load().tasks[TASK_DEAD]?.session?.id).toBe(r.body.sessionId) // attach 认领落盘
+    expect(counters.created - before).toBe(1)
+    expect(fixture.hits).toHaveLength(1)
+    expect(fixture.hits[0]).toBe(`?meta.taskRef=${encodeURIComponent(TASK_REF)}`)
   })
 
-  it('② 双跑反例：活绑定记录（active ∧ id 非空）→ dispatch 照旧 409、零建会话', async () => {
-    await seed(TASK_LIVE, 'session-live-1205')
+  it('①b 行全归档（archived ∧ ¬running）→ 同清态放行', async () => {
+    fixture.rowsByTaskRef.set(TASK_REF, [{ id: 'session-archived', archived: true, running: false }])
     const before = counters.created
-    const r = await dispatch(TASK_LIVE)
-    expect(r.status).toBe(409)
-    expect(String(r.body.error)).toContain('taskRef already has a live session: session-live-1205')
-    expect(counters.created).toBe(before)
-    expect(store.load().tasks[TASK_LIVE]?.session?.id).toBe('session-live-1205') // 绑定未被误释放
+    const r = await dispatch({ taskRef: TASK_REF })
+    expect(r.status).toBe(200)
+    expect(counters.created - before).toBe(1)
+    fixture.rowsByTaskRef.delete(TASK_REF)
   })
 
-  it('③ 活链 E13 照拒：stalled:false → 409 guard G5，记录原样（②的门由此保持）', async () => {
-    const rel = await fsmCall('/api/task-fsm/transition', { taskRef: TASK_LIVE, event: 'E13', evidence: { stalled: false } })
-    expect(rel.status).toBe(409)
-    expect(rel.body).toMatchObject({ kind: 'guard-refused', guard: 'G5' })
-    expect(store.load().tasks[TASK_LIVE]?.state).toBe('active')
-    expect(store.load().tasks[TASK_LIVE]?.session?.id).toBe('session-live-1205')
-    // 活绑定仍在 → 派发闸仍 409（防双跑不因本单松动）。
-    const r = await dispatch(TASK_LIVE)
+  it('② 活行（开着或在跑）→ 409 拦、零建会话（响应体形状不变）', async () => {
+    fixture.rowsByTaskRef.set(TASK_REF, [{ id: 'session-live-1205', archived: false, running: false }])
+    const before = counters.created
+    const r = await dispatch({ taskRef: TASK_REF })
     expect(r.status).toBe(409)
+    expect(String(r.body.error)).toBe('taskRef already has a live session: session-live-1205')
+    expect(r.body).toMatchObject({ ok: false, taskRef: TASK_REF, sessionId: 'session-live-1205' })
+    expect(counters.created).toBe(before)
+    fixture.rowsByTaskRef.delete(TASK_REF)
+  })
+
+  it('②b 归档但在跑（archived ∧ running）→ 仍算活（执行中的会话不放双跑进来）', async () => {
+    fixture.rowsByTaskRef.set(TASK_REF, [{ id: 'session-executing', archived: true, running: true }])
+    const before = counters.created
+    const r = await dispatch({ taskRef: TASK_REF })
+    expect(r.status).toBe(409)
+    expect(r.body).toMatchObject({ sessionId: 'session-executing' })
+    expect(counters.created).toBe(before)
+    fixture.rowsByTaskRef.delete(TASK_REF)
+  })
+
+  it('③ query 读挂（服务端 500）→ 503 fail-closed、零建会话', async () => {
+    fixture.failWith = 500
+    const before = counters.created
+    try {
+      const r = await dispatch({ taskRef: TASK_REF })
+      expect(r.status).toBe(503)
+      expect(String(r.body.error)).toContain('fail-closed')
+      expect(r.body).toMatchObject({ ok: false, taskRef: TASK_REF })
+      expect(counters.created).toBe(before)
+    } finally {
+      delete fixture.failWith
+    }
+  })
+
+  it('④ 豁免（无 # 合成锚 / bot-boss）→ 零 query 命中、照常放行（boss 轮换不被双跑拦）', async () => {
+    fixture.hits = []
+    const before = counters.created
+    const synthetic = await dispatch({ taskRef: 'taskbot-takeover-1125', sessionClass: 'bot-boss' })
+    expect(synthetic.status).toBe(200)
+    const plain = await dispatch({ taskRef: 'plain-conversation-ref', sessionClass: 'bot-worker' })
+    expect(plain.status).toBe(200)
+    const anchoredBoss = await dispatch({ taskRef: 'content/tech/ai/dsh/tasks.md#boss-anchored', sessionClass: 'bot-boss' })
+    expect(anchoredBoss.status).toBe(200)
+    expect(fixture.hits).toHaveLength(0)
+    expect(counters.created - before).toBe(3)
   })
 })

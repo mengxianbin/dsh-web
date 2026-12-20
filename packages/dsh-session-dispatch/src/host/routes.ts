@@ -11,14 +11,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import { checkWorkerBoardRow } from './board-gate.ts'
 import { decideBossGate, type BossGateDecision, type DispatchBossGate } from './boss-gate.ts'
-import {
-  fsmLiveGateOf,
-  planSeam,
-  recordBriefOf,
-  type DispatchFsmSeam,
-} from './fsm-seam.ts'
 import { readBoundedJson, writeBodyReadError, writeJson } from './http.ts'
 import { isLoopbackRequest } from './loopback.ts'
+import { type DispatchLiveGate, type LiveGateVerdict } from './native-live-gate.ts'
 
 export const DISPATCH_API_PREFIX = '/api/session-dispatch'
 
@@ -76,12 +71,6 @@ export interface DispatchRequest {
   readonly permission?: string
   readonly taskRef?: string
   readonly sessionClass?: SessionClass
-  /**
-   * 记录复用显式标志（record-reuse-1209）：true = 当 FSM 记录停在 `done` 时
-   * 允许经 E22 开回 backlog 续派（常设锚二代新失败）。缺省/ false = 终态门
-   * 行为逐字不变（默认拒）。
-   */
-  readonly reuse?: boolean
 }
 
 /**
@@ -179,8 +168,8 @@ export interface DispatchServices {
   readonly commands?: DispatchCommandExecutor
   /**
    * Quick-ledger binding store; when absent, taskRef dispatches record
-   * nothing. The 409 gate no longer reads it (fsm-rebind-1126: it reads the
-   * FSM seam below) — the ledger is history until `#bindings-retire-1126`.
+   * nothing. The ledger serves the 409 gate's regression leg (findAlive) —
+   * history since bindings-writer-drop-1203, read face kept.
    */
   readonly bindings?: DispatchBindingStore
   /** Attention ledger; when absent, dispatches record no class and apply no pin default. */
@@ -192,12 +181,14 @@ export interface DispatchServices {
    */
   readonly bossGate?: DispatchBossGate
   /**
-   * E1 task-fsm seam (fsm-seam-archive-build-1125 S1, 方案 A): the loopback
-   * client that registers the task and fires E1 before session work. When
-   * absent the seam is off entirely — pre-seam deployments and tests stay
-   * byte-identical (no FSM call is ever attempted).
+   * 闸① 409 防双跑的活行读源 (fsm-retire L8b 批3a 换源): native
+   * `GET /api/session.query?meta.taskRef=` 活行判定 — 判据继承
+   * fsm-rebind-1126「会话在场」语义, 读源从 FSM state 换原生面. When absent
+   * the gate is off entirely — pre-gate deployments and tests stay
+   * byte-identical (no live query is ever attempted). Production binds
+   * `readNativeLiveGate`; specs inject verdict doubles.
    */
-  readonly fsm?: DispatchFsmSeam
+  readonly liveGate?: DispatchLiveGate
 }
 
 /** Body-parse verdict. */
@@ -214,7 +205,7 @@ export function parseDispatchBody(body: unknown): DispatchBodyResult {
     return { ok: false, error: 'body must be a JSON object' }
   }
   const record = body as Record<string, unknown>
-  const { workspaceId, prompt, title, mode, permission, taskRef, sessionClass, reuse } = record
+  const { workspaceId, prompt, title, mode, permission, taskRef, sessionClass } = record
   if (typeof workspaceId !== 'string' || workspaceId.trim() === '') {
     return { ok: false, error: 'workspaceId must be a non-empty string' }
   }
@@ -243,9 +234,6 @@ export function parseDispatchBody(body: unknown): DispatchBodyResult {
   if (sessionClass !== undefined && !isWireSessionClass(sessionClass)) {
     return { ok: false, error: `sessionClass must be one of ${SESSION_CLASS_WIRE.slice(0, 3).join(' | ')}` }
   }
-  if (reuse !== undefined && typeof reuse !== 'boolean') {
-    return { ok: false, error: 'reuse must be a boolean when present (record-reuse-1209)' }
-  }
   return {
     ok: true,
     value: {
@@ -258,7 +246,6 @@ export function parseDispatchBody(body: unknown): DispatchBodyResult {
       // Legacy `bot` collapses to `bot-worker` so the ledger only ever holds
       // triclass values; `sessionClass ?? 'human'` below is the wire default.
       ...(sessionClass === undefined ? {} : { sessionClass: sessionClass === 'bot' ? 'bot-worker' : sessionClass }),
-      ...(reuse === undefined ? {} : { reuse }),
     },
   }
 }
@@ -286,12 +273,13 @@ function errorDetail(error: unknown): string {
 
 /**
  * In-process FIFO keyed by taskRef. The 409 gate is check-then-act: its window
- * spans the FSM state read through session create and the ledger append, so
+ * spans the native live-row read through session create and the ledger append, so
  * without a queue two concurrent dispatches of one taskRef can both pass the
  * check and fork the work. Running that whole section one request at a time
- * per taskRef makes the loser's FSM read observe the winner's E1 landing and
- * answer 409. Scope is deliberately process-local: a single Host process owns
- * these routes, so no file lock or cross-process protocol is involved.
+ * per taskRef makes the loser's gate query observe the winner's created row
+ * (extensions.taskRef lands with the session create) and answer 409. Scope is
+ * deliberately process-local: a single Host process owns these routes, so no
+ * file lock or cross-process protocol is involved.
  * Rejected sections do not poison the chain; an idle taskRef key is dropped
  * again.
  */
@@ -333,7 +321,7 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
         writeJson(res, 400, { ok: false, error: parsed.error })
         return
       }
-      const { workspaceId, prompt, title, mode, permission, taskRef, sessionClass, reuse } = parsed.value
+      const { workspaceId, prompt, title, mode, permission, taskRef, sessionClass } = parsed.value
       const workspace = services.workspaces.get(workspaceId)
       if (workspace === undefined) {
         writeJson(res, 404, { ok: false, error: `workspace not found: ${workspaceId}` })
@@ -378,7 +366,7 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
       // 撞车核「板行行存在」查表面): bot-worker 派发必须带 taskRef; 带锚时板行
       // 必须存在 —— fail-closed 拒派 400 响亮带因, 不静默放行 (反例 ③ 夹具 =
       // 不带 taskRef 派发被拒)。挂点 = boss 闸之后 (428/wake 语义原样: 被拒派发
-      // 仍算「新工作到达」)、S1 封缝之前 (零副作用段, 此刻还没建会话/写 FSM)。
+      // 仍算「新工作到达」)、闸① 之前 (零副作用段, 此刻还没建会话)。
       // human / bot-boss 豁免 (人派发与 boss 轮换不受 worker 底线约束); legacy
       // `bot` 已在 parseDispatchBody 折叠为 bot-worker, 此处一并拦。
       if ((sessionClass ?? 'human') === 'bot-worker') {
@@ -403,43 +391,40 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
           }
         }
       }
-      // S1 封缝 (fsm-seam-archive-build-1125 方案 A, 挂点 = allow 之后): E1 段的
-      // 零副作用前段 —— 豁免（taskRef 无 '#' 合成锚 / sessionClass=bot-boss）直接
-      // 跳过不入 FSM；带锚派发先抽 scope 键 + G1 任务书 worktree 预案，缺 = 400
-      // 拒派 fail-closed（此刻还没建会话、没写 FSM，零孤儿）。create/E1 本体在
-      // proceed() 内（409 活会话闸之后），语义与 scripts/dsh/dispatch-send.mjs 同源。
-      const fsmSeam = services.fsm
+      // S1 封缝退役 (fsm-retire L8b 批3a): E1 段的零副作用前段整体摘除 ——
+      // planSeam 的 G1 预案拒 / scope 空拒 / 豁免判定随 FSM 记录死 (G1 外部
+      // 镜像 = m-note dispatch-send.mjs 自带 PLAN_PATTERNS 照旧; 可派性权威
+      // = 板行闸四值, S3 既定). 豁免语义 (无 '#' 合成锚 / bot-boss 不进闸)
+      // 由下方闸① 的 exempt 判定原样继承 —— boss 轮换不被双跑拦。
       const origin = typeof req.headers.host === 'string' && req.headers.host !== ''
         ? `http://${req.headers.host}`
         : undefined
-      let seam: { scope: string; worktreePlan: string } | undefined
-      if (taskRef !== undefined && fsmSeam !== undefined) {
-        const planned = planSeam({ taskRef, sessionClass: sessionClass ?? 'human', prompt })
-        if (planned.kind === 'refuse') {
-          console.warn(`[dispatch-fsm-e1] REFUSED status=400 taskRef=${taskRef} detail=${planned.error}`)
-          writeJson(res, 400, { ok: false, error: `E1_BLOCKED ${planned.error}` })
-          return
-        }
-        if (planned.kind === 'run') seam = { scope: planned.scope, worktreePlan: planned.worktreePlan }
-      }
       // One critical section per taskRef: 409 gate -> session create -> ledger append.
       const proceed = async (): Promise<void> => {
-        // 闸① 409 防双跑 (fsm-rebind-1126): 改读 FSM state —— 「活」= state 非终态 ∧
-        // session.id 非空（与 E1 G2 同口径, 设计 §1P2）, 读面 = GET /state (fsm-seam 通路)。
-        // 方向反转: 原快账 findAlive 读失败 = fail-open 放行 → 现 FSM 读失败 = 503 拒
-        // (可用性四问拍定 fail-closed); 无记录 / 非活 → 放行建会话。快账写者已摘
-        // (bindings-writer-drop-1203: 本路由不再写快账, 写者归零、文件不再长; 快账只余
-        // 读口 findAlive 回归门——GET /bindings 端点与其 list 读面已随
-        // bindings-retire-consumers-1202 摘除)。409 响应体形状不变。
-        if (seam !== undefined && taskRef !== undefined && fsmSeam !== undefined && origin !== undefined) {
-          const verdict = fsmLiveGateOf(await fsmSeam.get(origin, 'state'), taskRef)
+        // 闸① 409 防双跑 (fsm-rebind-1126 判据, fsm-retire L8b 批3a 换源):
+        // 读 native 活行 (GET /api/session.query?meta.taskRef=) —— 「活」= 行
+        // 开着或在跑 (archived≠true ∨ running), 与旧「记录非终态 ∧ session.id
+        // 非空」的会话在场语义对齐: 空闲但未归档的绑定会话照样拦 (只看 running
+        // 会漏拦空闲绑定 = 20:48 双跑复燃). 读失败 = 503 fail-closed (与旧 FSM
+        // 读同向, fsm-state-readfail-1201 合同源换). 豁免形不变: 无 '#' 合成锚
+        // / bot-boss 不进闸. 409 响应体形状不变。
+        const exempt = taskRef === undefined || !taskRef.includes('#')
+          || (sessionClass ?? 'human') === 'bot-boss'
+        if (!exempt && taskRef !== undefined && services.liveGate !== undefined && origin !== undefined) {
+          let verdict: LiveGateVerdict
+          try {
+            verdict = await services.liveGate(origin, taskRef)
+          } catch (error) {
+            // A gate that throws fails CLOSED — never a silent pass.
+            verdict = { kind: 'unreadable', detail: errorDetail(error) }
+          }
           if (verdict.kind === 'unreadable') {
-            console.warn(`[dispatch-gate] 409 gate REFUSED status=503 taskRef=${taskRef} source=fsm detail=${verdict.detail} (fail-closed)`)
-            writeJson(res, 503, { ok: false, error: `fsm state unreadable (fail-closed): ${verdict.detail}`, taskRef })
+            console.warn(`[dispatch-gate] 409 gate REFUSED status=503 taskRef=${taskRef} source=native detail=${verdict.detail} (fail-closed)`)
+            writeJson(res, 503, { ok: false, error: `session query unreadable (fail-closed): ${verdict.detail}`, taskRef })
             return
           }
           if (verdict.kind === 'live') {
-            console.warn(`[dispatch-gate] 409 taskRef=${taskRef} source=fsm sessionId=${verdict.sessionId}`)
+            console.warn(`[dispatch-gate] 409 taskRef=${taskRef} source=native sessionId=${verdict.sessionId}`)
             writeJson(res, 409, {
               ok: false,
               error: `taskRef already has a live session: ${verdict.sessionId}`,
@@ -448,12 +433,12 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
             })
             return
           }
-          // 回归门（e1-burn-fix-1127 设计 §2-④，20:48 双跑事故的反向门）：FSM 判
-          // clear（无记录 / 终态 / 非终态但 session.id 空）∧ 快账有**活绑定** → 该
-          // taskRef 已有真会话在跑，重派必须 409（钩子烧空的记录对 G2 盲，活绑定不盲）。
+          // 回归门（e1-burn-fix-1127 设计 §2-④，20:48 双跑事故的反向门）：native 判
+          // clear（无行 / 行全归档）∧ 快账有**活绑定** → 该 taskRef 已有真会话在跑，
+          // 重派必须 409（extensions 前存量会话无 taskRef 行、对 native 盲，活绑定不盲）。
           // 快账只读复用 findAlive（#bindings-retire-1126 面 = 写入退役，读口复用零改）；
-          // 读失败 = 503 fail-closed（与 FSM 读同向）；bindings 未组成 = 跳过（既有可选形）。
-          if (verdict.kind === 'clear' && taskRef !== undefined && services.bindings !== undefined) {
+          // 读失败 = 503 fail-closed（与 native 读同向）；bindings 未组成 = 跳过（既有可选形）。
+          if (taskRef !== undefined && services.bindings !== undefined) {
             let alive: DispatchBinding | undefined
             try {
               alive = await services.bindings.findAlive(taskRef)
@@ -474,48 +459,12 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
             }
           }
         }
-        // S3 摘六值分流读（fsm-carrier-split-1214 §6.4「读者只认板行」，先立后破）：
-        // create 409 = 记录在场，⛔ 不再 GET state 按六值分流——可派性由板行闸
-        // （board-gate 四值，dispatch-gate-add-1216）在前裁决，活会话由闸① + 快账
-        // 回归门裁决，记录态由 E1 自带守卫（G1/G2/G3）与 session/attach 预检终裁
-        // （forbidden → 复读 session.id 分流，见下；拒 = fail-closed 零放行）。
-        // 排在 409 活会话闸之后：被 409 拒的派发不落 backlog 记录（零残留）。
-        let needE1 = seam !== undefined
-        let needAttach = false // B 案兜底（e1-burn-fix-1127 §2-③a）：active ∧ session.id 空 → 建会话后经 E1 forbidden 复读补挂
-        if (seam !== undefined && taskRef !== undefined && fsmSeam !== undefined && origin !== undefined) {
-          const created = await fsmSeam.post(origin, 'create', {
-            taskRef,
-            worktreePlan: seam.worktreePlan,
-            scope: seam.scope,
-            ...(title === undefined ? {} : { title }),
-          })
-          if (created.status === 409) {
-            // 记录复用（record-reuse-1209，ask 回执「立单，并原地施工」2026-12-09）：
-            // 显式 reuse=true → 盲试 POST E22 开回队列（写面非读面：非 done 记录被
-            // E22 表拒 = no-op 零写，done 则开回 backlog 再走 E1）。默认行为零改：
-            // 未带标志不发 E22；开回被拒 = 落因响亮，交 E1 终裁（fail-closed）。
-            if (reuse === true) {
-              const reopened = await fsmSeam.post(origin, 'transition', {
-                taskRef,
-                event: 'E22',
-                payload: { reason: 'record-reuse-1209 常设锚复用续派' },
-              })
-              if (reopened.status === 200) {
-                console.warn(`[dispatch-fsm-e1] REUSED taskRef=${taskRef} event=E22 done→backlog（record-reuse-1209）`)
-              } else {
-                const detail = typeof reopened.json.detail === 'string' ? reopened.json.detail
-                  : typeof reopened.json.error === 'string' ? reopened.json.error : JSON.stringify(reopened.json)
-                console.warn(`[dispatch-fsm-e1] reuse REFUSED taskRef=${taskRef} event=E22 status=${reopened.status} detail=${detail} — 记录非 done 或开回被拒，交 E1 终裁`)
-              }
-            }
-          } else if (created.status !== 200) {
-            const status = created.status >= 400 ? created.status : 503
-            const detail = typeof created.json.error === 'string' ? created.json.error : JSON.stringify(created.json)
-            console.warn(`[dispatch-fsm-e1] REFUSED status=${status} taskRef=${taskRef} detail=create status=${created.status} ${detail}`)
-            writeJson(res, status, { ok: false, error: `E1_BLOCKED create=${created.status} ${detail}` })
-            return
-          }
-        }
+        // FSM记录面随包死 (fsm-retire L8b 批3a): create/E22 复用/E1 注册/session
+        // attach 五腿整体摘除 —— 可派性由板行闸（board-gate 四值，
+        // dispatch-gate-add-1216）在前裁决，活会话由闸① + 快账回归门裁决；
+        // 终态门（reuse 记录复用）随记录死 = human 派发 done 单放行（板行可见，
+        // 可派性权威归板行，S3「读者只认板行」既定延伸）。排在 409 活会话闸之后：
+        // 被 409 拒的派发不建会话（零孤儿）。
         const signal = new AbortController().signal
         let sessionId: string
         let attentionError: string | undefined
@@ -528,82 +477,6 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
             ...(taskRef === undefined ? {} : { extensions: { taskRef } }),
           })
           sessionId = created.sessionId
-          // S1: transition E1 带 payload.sessionId —— fsm.ts:102 的既有 sessionId
-          // 合并语义就是 session id 回写（schema 零改，§3.2 决定⑤）：记录落
-          // {id, mode:'active'} 生而 active（§6.5 拆冻结副作用，分期2：E1 不再写
-          // frozen/排队位，冻结改由 watcher（E7）/ 宣告面显式驱动）。
-          // kind 字面修正（e1-burn-fix-1127 §4 施工发现）：fsm.ts wire 上的 refusal
-          // kind = 'forbidden'（旧判 'forbid' 恒 false，幂等跳过从未生效）。
-          // forbidden 分流：session.id 空 → B 案兜底补挂（§2-③b）；非空 → 迟到活会话 409。
-          // E1 拒（G2/G3 等）= 拒派 + orphanSession 留痕（会话已建未投递，warn 带 id
-          // 供清理；fail-closed 不放行）。
-          if (seam !== undefined && needE1 && taskRef !== undefined && fsmSeam !== undefined && origin !== undefined) {
-            const e1 = await fsmSeam.post(origin, 'transition', { taskRef, event: 'E1', payload: { sessionId } })
-            const forbidden = e1.status === 409 && e1.json.kind === 'forbidden'
-            if (forbidden) {
-              const brief = recordBriefOf(await fsmSeam.get(origin, 'state'), taskRef)
-              if (brief.sessionId === '') {
-                needAttach = true
-              } else {
-                console.warn(`[dispatch-fsm-e1] REFUSED status=409 taskRef=${taskRef} event=E1 kind=forbidden detail=已有活会话 ${brief.sessionId} orphanSession=${sessionId}`)
-                writeJson(res, 409, {
-                  ok: false,
-                  error: `taskRef already has a live session: ${brief.sessionId}`,
-                  taskRef,
-                  sessionId: brief.sessionId,
-                })
-                return
-              }
-            } else if (e1.status !== 200) {
-              // 幂等续投 (dispatch-timeout-halfstate-1207 修法 a): status 0 = loopback
-              // fetch 被 `AbortSignal.timeout(5_000)` 掐掉 (fsm-seam fsmFetch)，只是
-              // 客户端等待被放弃——服务端 transition 可能已完成落盘 (E1.at 在 abort 前
-              // 1–4s 落，三例日志实读)。本地复读 FSM (seat C 直读、零 loopback、无 5s
-              // 竞速) 确认 session.id 已回写本次 sessionId → E1 已受理，跳过拒派继续
-              // 入队 prompt 回 200 (语义 = 「没入队就续投」，半态不再产生)；不匹配 /
-              // 复读不到 → 原 503 fail-closed 一字不改 (诚实失败，5c 判据面零碰)。
-              let landed = false
-              if (e1.status === 0 && taskRef !== undefined && fsmSeam !== undefined && origin !== undefined) {
-                const reread = await fsmSeam.get(origin, 'state')
-                landed = reread.status === 200 && recordBriefOf(reread, taskRef).sessionId === sessionId
-                if (!landed) {
-                  // 未落也要响亮留痕（可用性四问④：修后半态再现必须可查，不许静默）。
-                  const why = reread.status === 200
-                    ? `session.id 不匹配（复读=${recordBriefOf(reread, taskRef).sessionId || '空'}）`
-                    : `复读失败 status=${reread.status}`
-                  console.warn(`[dispatch-fsm-e1] timeout but E1 NOT landed — fail-closed 503 (dispatch-timeout-halfstate-1207) taskRef=${taskRef} sessionId=${sessionId} ${why}`)
-                }
-              }
-              if (landed) {
-                console.warn(`[dispatch-fsm-e1] timeout but E1 landed — idempotent continuation (dispatch-timeout-halfstate-1207) taskRef=${taskRef} sessionId=${sessionId}`)
-              } else {
-                const guard = typeof e1.json.guard === 'string' ? e1.json.guard : undefined
-                const detail = typeof e1.json.detail === 'string' ? e1.json.detail
-                  : typeof e1.json.error === 'string' ? e1.json.error : JSON.stringify(e1.json)
-                const hint = guard === 'G3'
-                  ? `；hint=开 scope 归人：POST /api/task-fsm/scope {key:"${seam.scope}",prio:"red|yellow",intent}`
-                  : guard === 'G2' ? '；hint=同 taskRef FSM 已有 active 会话（409 防双跑）' : ''
-                console.warn(`[dispatch-fsm-e1] REFUSED status=${e1.status} taskRef=${taskRef} event=E1 guard=${guard ?? '-'} detail=${detail} orphanSession=${sessionId}${hint}`)
-                writeJson(res, e1.status >= 400 ? e1.status : 503, {
-                  ok: false,
-                  error: `E1_BLOCKED E1=${e1.status} ${detail}${hint}`,
-                  ...(guard === undefined ? {} : { guard }),
-                  taskRef,
-                })
-                return
-              }
-            }
-          }
-          // B 案兜底挂载（§2-③）：会话已建，把 id 补写到空洞记录。失败 = 留痕继续
-          // 派发（可用性四问④：兜底失败不累派发本体；记录仍空洞归轮尾对账）。
-          if (needAttach && taskRef !== undefined && fsmSeam !== undefined && origin !== undefined) {
-            const attached = await fsmSeam.post(origin, 'session/attach', { taskRef, sessionId })
-            if (attached.status !== 200) {
-              const detail = typeof attached.json.detail === 'string' ? attached.json.detail
-                : typeof attached.json.error === 'string' ? attached.json.error : JSON.stringify(attached.json)
-              console.warn(`[dispatch-fsm-e1] attach fallback FAILED status=${attached.status} taskRef=${taskRef} sessionId=${sessionId} detail=${detail} — 留痕继续派发（记录仍空洞，归轮尾对账）`)
-            }
-          }
           if (services.attention !== undefined) {
             try {
               await services.attention.declare(sessionId, sessionClass ?? 'human')
@@ -653,9 +526,9 @@ export function makeDispatchRoute(services: DispatchServices): WebRoute {
         }, { 'cache-control': 'no-store' })
       }
       // The queue serializes the gate check-then-act window whenever either
-      // occupancy source is composed (FSM seam since fsm-rebind-1126, quick
-      // ledger before it).
-      if (taskRef !== undefined && (services.bindings !== undefined || services.fsm !== undefined)) {
+      // occupancy source is composed (native live gate since fsm-retire L8b
+      // 批3a, quick ledger regression gate before it).
+      if (taskRef !== undefined && (services.bindings !== undefined || services.liveGate !== undefined)) {
         await runQueued(taskRef, proceed)
       } else {
         await proceed()

@@ -12,8 +12,7 @@ import { defaultStorePaths, FileBindingStore } from './host/bindings.ts'
 import { AttentionLedger, defaultAttentionPath, type AttentionRegistry } from './host/attention.ts'
 import { createClassProjection } from './host/class-projection.ts'
 import { makeDispatchRoutes, makeSessionSendRoute, makeSessionStopRoute, type DispatchSessionApi } from './host/routes.ts'
-import { makeLoopbackFsmSeam } from './host/fsm-seam.ts'
-import { createTurnEndFsmSync, makeNativeTaskRefResolver } from './host/turn-end-fsm.ts'
+import { readNativeLiveGate } from './host/native-live-gate.ts'
 import { TaskbotBossGate } from './host/boss-gate.ts'
 import { SteerAckTracker } from './host/steer-ack.ts'
 
@@ -35,8 +34,8 @@ export const Config: z<Config> = z.object({
  * pinned to a named Workspace through the Host's own session service and
  * queues its first prompt, answering `{ ok: true, sessionId }`. A dispatch
  * that carries an opaque `taskRef` is refused with 409 while that taskRef
- * still has a live session (FSM state first, then the quick ledger's
- * live-binding regression gate); the quick ledger
+ * still has a live session (native `GET /api/session.query` live row first,
+ * then the quick ledger's live-binding regression gate); the quick ledger
  * (`$DSH_HOME/dispatch-bindings.json`) lost its writer with
  * bindings-writer-drop-1203 — dispatch appends no row — and its bindings
  * read endpoint was removed by bindings-retire-consumers-1202 (consumers
@@ -121,11 +120,11 @@ export const apply = mountOnce('dsh-session-dispatch', (ctx: Context, config?: C
         // dispatches while a stale halt wedge is provable, and clears a
         // leftover halt so the self-heal chain re-arms.
         bossGate: new TaskbotBossGate({ statePath: join(dshHome, 'taskbot-state.json') }),
-        // E1 task-fsm seam (fsm-seam-archive-build-1125 S1 方案 A): every
-        // taskRef-with-anchor dispatch registers + passes E1 through loopback
-        // self-calls before a session exists (G1/G2/G3 同 dispatch-send.mjs);
-        // synthetic anchors (no '#') and bot-boss dispatches are exempt.
-        fsm: makeLoopbackFsmSeam(),
+        // 闸① 409 防双跑 (fsm-retire L8b 批3a 换源): native
+        // `GET /api/session.query?meta.taskRef=` 活行 —— 判据继承
+        // fsm-rebind-1126「会话在场」, 读源随 FSM 包退役换原生面; 合成锚 (no '#')
+        // 与 bot-boss 派发照旧豁免不进闸 (boss 轮换不被拦)。
+        liveGate: readNativeLiveGate,
       }),
       // Delivery onto an existing Session: queue by default, steer on request.
       makeSessionSendRoute({ sessions }, { steerAck }),
@@ -133,25 +132,10 @@ export const apply = mountOnce('dsh-session-dispatch', (ctx: Context, config?: C
       makeSessionStopRoute({ sessions }),
     ]
     const disposers = routes.map((route) => ctx.webServer.register({ ...route, auth: 'anonymous' }))
-    // C leg — host-side full-coverage FSM entry (fsm-turnend-wire-1126 §3.3):
-    // every session's `turn/end` reconciles its ledger-bound taskRef into the
-    // FSM (absent → create+E1 入机 / backlog → E1 推进 / past backlog → no-op),
-    // covering the trees where the Stop hook cannot run. Same entry judgment
-    // as the A leg (exemptions → scope → create/E1), loopback through the very
-    // seam dispatch uses. ⛔ No new config key: this rides the existing plugin,
-    // so it lands on the next dsh web restart — 生效重启归人，本单不自行重启。
-    const turnEndFsm = createTurnEndFsmSync(ctx, {
-      // Native face `GET /api/session.query?ids=` resolver (migrated off the
-      // quick ledger by #bindings-retire-consumers-1202) — read-only, ⛔ no
-      // binding semantics are touched; factory doc carries the mapping.
-      resolveTaskRef: makeNativeTaskRefResolver(() => ctx.webServer.getOrigin()),
-      // bot-boss exemption parity with the dispatch seam (防分裂).
-      resolveClass: async (sessionId) =>
-        (await attention.classes().catch(() => undefined))?.[sessionId],
-      fsm: makeLoopbackFsmSeam(),
-      origin: () => ctx.webServer.getOrigin(),
-    })
-    turnEndFsm.start()
+    // C leg 退役 (fsm-retire L8b 批3a): host-side turn/end FSM entry
+    // (fsm-turnend-wire-1126 §3.3) 走随 FSM 包死 —— 其唯一职责 = 每轮 end
+    // 把绑定 taskRef 入机/推进 FSM 记录, 记录面没了职责即消; 原生读层
+    // (makeNativeTaskRefResolver) 与 seam 装配一并摘。
     // First real user message is the classification fallback: a Session the
     // startup pass and its dispatch never covered (created in the UI mid-run)
     // gets the human default here. The membership gate lives in the ledger,
@@ -165,7 +149,6 @@ export const apply = mountOnce('dsh-session-dispatch', (ctx: Context, config?: C
       void attention.ensureFirstMessage(String(session.id)).catch(() => {})
     })
     return () => {
-      turnEndFsm.stop() // idempotent teardown (spec ③)
       classProjection.dispose()
       disposeEvents()
       for (const dispose of disposers) {

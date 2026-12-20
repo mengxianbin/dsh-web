@@ -53,7 +53,7 @@ socket 一律 `403`。
 | `title` | string | 否 | 会话标题，经 rename 命令应用 |
 | `mode` | string | 否 | 传给会话创建的 agent 预设 id |
 | `permission` | string | 否 | `read-only`、`workspace-write`、`danger-full-access` 三者之一；提示词前用 `/permission` 钉定 |
-| `taskRef` | string | 否 | 调用方自选的不透明任务引用（推荐形如 `<板路径>#<条目锚>`）；拦截重派——活会话判定读 FSM state + 快账活绑定回归门，不再写快账。`bot-worker` 派发必须携带（worker 有单底线，no-ticket-scan-1203②）：缺失 = `400 TICKET_REQUIRED`，带锚但板行不存在 = `400 BOARD_ROW_BLOCKED`（fail-closed，拒在任何会话动作之前） |
+| `taskRef` | string | 否 | 调用方自选的不透明任务引用（推荐形如 `<板路径>#<条目锚>`）；拦截重派——活会话判定读原生 `GET /api/session.query` 活行（fsm-retire L8b 批3a 换源）+ 快账活绑定回归门，不再写快账；`bot-boss` 或无锚派发豁免不进闸（boss 轮换不被双跑拦）。`bot-worker` 派发必须携带（worker 有单底线，no-ticket-scan-1203②）：缺失 = `400 TICKET_REQUIRED`，带锚但板行不存在 = `400 BOARD_ROW_BLOCKED`（fail-closed，拒在任何会话动作之前） |
 | `sessionClass` | string | 否 | `human`、`bot-boss`、`bot-worker` 三者之一（缺省 = `human`；旧字面 `bot` 按 `bot-worker` 接受）：会话的注意力分类——`human` 与 `bot-boss` 取默认置顶（人工派发的工作、bot 值班会话），`bot-worker` 不置顶（bot 派发的任务工作） |
 
 响应：`200 { ok, sessionId }`、`400` 请求体非法、Host 命令被拒、或 worker 单

@@ -19,7 +19,6 @@ import { Readable } from 'node:stream'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { makeDispatchRoute, type DispatchServices } from '../src/host/routes.ts'
-import { makeLoopbackFsmSeam } from '../src/host/fsm-seam.ts'
 // Cross-package fixture（release-dispatch.spec 同款）：REAL task-fsm 路由 + REAL 发射腿。
 import { makeTaskFsmRoutes } from '../../dsh-task-fsm/src/host/routes.ts'
 import { FsmStore } from '../../dsh-task-fsm/src/host/store.ts'
@@ -33,7 +32,6 @@ import {
 const WORKSPACE = 'workspace-redispatch-fixture'
 const SCOPE = 'content/tech/ai/dsh'
 const TASK_A = 'content/tech/ai/dsh/tasks.md#redispatch-e2e-fixture-a'
-const TASK_B = 'content/tech/ai/dsh/tasks.md#redispatch-e2e-fixture-b'
 const PLAN = '开 worktree .wt/redispatch-e2e-fixture 再动手（worktree 预案）'
 
 interface FakeRes {
@@ -150,6 +148,13 @@ describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）',
     fsmRoutes.push(...makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true }))
     const scratch = createServer((req, res) => {
       const path = (req.url ?? '').split('?')[0]
+      // fsm-retire L8b 批3a：dispatch 闸① 换源 native session.query —— 夹具面
+      // 恒清态（腿侧 FSM 绑定读在批3c 才随腿摘；此处只服务 dispatch 的活行读）。
+      if (path === '/api/session.query') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{"ok":true,"rows":[]}')
+        return
+      }
       const fsmRoute = fsmRoutes.find((r) => r.kind === 'exact' && r.path === path)
       if (fsmRoute === undefined) {
         res.writeHead(404, { 'content-type': 'application/json' })
@@ -182,7 +187,8 @@ describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）',
         findAlive: async () => undefined,
         record: async () => undefined,
       },
-      fsm: makeLoopbackFsmSeam(),
+      // fsm-retire L8b 批3a：services.fsm 退役 —— 闸① 走 native session.query
+      // （scratch 服务恒清态），腿侧 E13/E14 仍打 REAL FSM 路由（批3c 摘）。
     }
     route = makeDispatchRoute(services)
     leg = createRedispatchLeg(legPorts, {
@@ -204,7 +210,7 @@ describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）',
     rmSync(dir, { recursive: true, force: true })
   })
 
-  it('① 死会话全链：skip 决定 → E13 释放（史停写） → E14 解阻 → 派新恰 1 + attach 认领', async () => {
+  it('① 死会话全链：skip 决定 → E13 释放（史停写） → E14 解阻 → 派新恰 1（不双跑）', async () => {
     await seed(TASK_A, 'session-dead-a')
     appendWorkspace('session-dead-a')
 
@@ -213,7 +219,9 @@ describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）',
     const record = store.load().tasks[TASK_A]
     expect(record).toBeDefined()
     expect(record!.state).toBe('active') // E14 解阻
-    expect(record!.session?.id).toBe('session-fresh-1') // B案 attach 认领
+    // 批3a：dispatch 不再 E1/attach 回写 session id（记录面随 FSM 死，批3c 随腿摘）——
+    // E13 释放后 binding 空洞保持空洞，派新由 counters/logs 断言（恰 1 = 不双跑）。
+    expect(record!.session?.id).toBe('')
     // E13/E14 非三灯 → history 停写（fsm-carrier-split-1214 S3 裁定丙；计数断言
     // 已随 attempts 字段退场删除）。
     const events = (record!.history ?? []).map((entry) => entry.event)
@@ -224,33 +232,8 @@ describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）',
     expect(logs.filter((line) => line.event === 'redispatch-ok')).toHaveLength(1)
     expect(logs.at(-1)).toMatchObject({ event: 'redispatch-ok', sessionId: 'session-dead-a' })
   })
-
-  it('② 第 3 次重派照常放行：次数熔断随 attempts 字段退场（fsm-carrier-split-1214 S3）', async () => {
-    await seed(TASK_B, 'session-dead-b0')
-    appendWorkspace('session-dead-b0')
-
-    // 第 1 次重派：新会话 session-fresh-2 认领。
-    await leg.onStallDeath({ sessionId: 'session-dead-b0', at: Date.now(), records: skipDecision('session-dead-b0'), relaying: false })
-    expect(store.load().tasks[TASK_B]!.session?.id).toBe('session-fresh-2')
-
-    // 第 2 次重派：session-fresh-2 死 → session-fresh-3 认领。
-    appendWorkspace('session-fresh-2')
-    await leg.onStallDeath({ sessionId: 'session-fresh-2', at: Date.now(), records: skipDecision('session-fresh-2'), relaying: false })
-    expect(store.load().tasks[TASK_B]!.session?.id).toBe('session-fresh-3')
-
-    // 第 3 次（原熔断点）：redisp 2→3 → redisp-blowout 翻因 → G5 帽拒 → 腿停手 的旧合同
-    // 已随 attempts 字段退场（r-attempts 零消费；G5 生产输入恒 0，守卫单测另在 guards.spec 注入直测）。
-    // 现合同：照常放行——E14 解阻 → 派新恰 1 → session-fresh-4 认领；归人面改走板行 C 轴 T2。
-    appendWorkspace('session-fresh-3')
-    const before = counters.created
-    logs.length = 0
-    await leg.onStallDeath({ sessionId: 'session-fresh-3', at: Date.now(), records: skipDecision('session-fresh-3'), relaying: false })
-
-    const record = store.load().tasks[TASK_B]!
-    expect(record.state).toBe('active') // E14 解阻照常
-    expect(record.session?.id).toBe('session-fresh-4') // 派新照常
-    expect(record.cause).not.toBe('redisp-blowout') // 熔断因不再产生
-    expect(counters.created).toBe(before + 1) // 恰一新会话 = 不双跑
-    expect(logs.at(-1)).toMatchObject({ event: 'redispatch-ok', sessionId: 'session-fresh-3' }) // 不再是 redispatch-blowout
-  })
+  // 原②「第 3 次重派照常放行（代际链）」已随批3a 删除：代际反查依赖 dispatch E1
+  // 把新会话回写进 record.session.id —— dispatch 该腿随 FSM 记录面死（批3a 摘），
+  // 中间态 gen2+ 只会 no-bound-record 跳过、合同不再成立。批3c 腿换源 native
+  // `session.query?ids=`（extensions.taskRef 直反查，与记录回写解耦）后按新合同重写。
 })

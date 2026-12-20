@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import type { DispatchFsmSeam } from '../src/host/fsm-seam.ts'
+import { liveGateOfRows, type DispatchLiveGate, type LiveGateVerdict } from '../src/host/native-live-gate.ts'
 import {
   makeDispatchRoutes,
   makeHealthRoute,
@@ -298,26 +298,24 @@ function fakeBindings(overrides: Partial<DispatchBindingStore> = {}): DispatchBi
   }
 }
 
-/** A task book carrying a G1 worktree 预案 (planSeam → run, so the gate runs). */
+/** A task book prompt (G1 预案门已随 E1 摘 — fsm-retire L8b 批3a; 保留字面 = 夹具沿革). */
 const PLAN_PROMPT = '# 任务书\n\nworktree 预案 = 开 .wt/gate-fixture 后动手\n正文'
 
 const GATE_REF = 'board.md#item-1'
 
 /**
- * FSM seam double for 闸① (fsm-rebind-1126): serves GET state from one
- * optional record and answers create/transition 200 (the gate verdict is the
- * unit under test; the create/E1 flow has its own real-server spec).
+ * 闸① native 活行 double (fsm-retire L8b 批3a): the verdict derives from the
+ * very row fixtures the real `session.query` would answer, via the production
+ * predicate (`liveGateOfRows`) — the gate verdict is the unit under test; the
+ * real HTTP round-trip has its own integration spec (release-dispatch.spec).
  */
-function fakeFsm(record?: { state: string; session?: { id: string } }): DispatchFsmSeam {
-  return {
-    async get() {
-      const tasks = record === undefined ? {} : { [GATE_REF]: record }
-      return { status: 200, json: { ok: true, file: { version: 1, scopes: {}, tasks } } }
-    },
-    async post() {
-      return { status: 200, json: { ok: true } }
-    },
-  }
+function fakeGateRows(rows: readonly unknown[]): DispatchLiveGate {
+  return async () => liveGateOfRows(rows)
+}
+
+/** 闸① unreadable double: readfail → 503 fail-closed arm (fsm-state-readfail-1201 合同源换). */
+function fakeGateUnreadable(detail: string): DispatchLiveGate {
+  return async (): Promise<LiveGateVerdict> => ({ kind: 'unreadable', detail })
 }
 
 describe('dispatch route taskRef bindings', () => {
@@ -336,12 +334,12 @@ describe('dispatch route taskRef bindings', () => {
     expect(bindings.recorded).toHaveLength(0)
   })
 
-  it('operator gets 409 with the existing sessionId when the FSM record holds a live session', async () => {
-    // Given an FSM record for the taskRef in active state with a bound session
-    const fsm = fakeFsm({ state: 'active', session: { id: 'session-live' } })
+  it('operator gets 409 with the existing sessionId when the taskRef holds a live native row', async () => {
+    // Given an open (unarchived) session.query row bound to the taskRef
+    const liveGate = fakeGateRows([{ id: 'session-live', archived: false, running: false }])
     let created = false
     const services = happyServices({
-      fsm,
+      liveGate,
       sessions: {
         async create() { created = true; return { sessionId: 's' } },
         async rename() { return {} },
@@ -350,7 +348,7 @@ describe('dispatch route taskRef bindings', () => {
       },
     })
     const handler = makeDispatchRoutes(services)[0].handler!
-    // When the operator dispatches that taskRef (a plan-bearing task book)
+    // When the operator dispatches that taskRef
     const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: PLAN_PROMPT, taskRef: GATE_REF }))
     // Then it answers 409 with the unchanged body shape and mints no session
     expect(captured.status).toBe(409)
@@ -359,19 +357,19 @@ describe('dispatch route taskRef bindings', () => {
     expect(created).toBe(false)
   })
 
-  it('operator re-dispatches on absent and terminal FSM records (清态放行)', async () => {
-    // Given an FSM seam with no record, then one holding a terminal record
+  it('gate clear on absent and durably-archived rows → re-dispatch proceeds (清态放行)', async () => {
+    // Given no row, then a row whose session is durably archived (not executing)
     // When the operator dispatches the taskRef against each
-    const services = happyServices({ fsm: fakeFsm() })
-    const handler = makeDispatchRoutes(services)[0].handler!
-    const absent = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: PLAN_PROMPT, taskRef: GATE_REF }))
-    const terminalServices = happyServices({ fsm: fakeFsm({ state: 'done', session: { id: 'session-dead' } }) })
-    const terminalHandler = makeDispatchRoutes(terminalServices)[0].handler!
-    const terminal = await run(terminalHandler, fakeReq('POST', { workspaceId: 'ws-1', prompt: PLAN_PROMPT, taskRef: GATE_REF }))
+    const absentServices = happyServices({ liveGate: fakeGateRows([]) })
+    const absentHandler = makeDispatchRoutes(absentServices)[0].handler!
+    const absent = await run(absentHandler, fakeReq('POST', { workspaceId: 'ws-1', prompt: PLAN_PROMPT, taskRef: GATE_REF }))
+    const archivedServices = happyServices({ liveGate: fakeGateRows([{ id: 'session-dead', archived: true, running: false }]) })
+    const archivedHandler = makeDispatchRoutes(archivedServices)[0].handler!
+    const archived = await run(archivedHandler, fakeReq('POST', { workspaceId: 'ws-1', prompt: PLAN_PROMPT, taskRef: GATE_REF }))
     // Then the gate clears both (no live session) and both dispatch
     expect(absent.status).toBe(200)
     expect(absent.body).toEqual({ ok: true, sessionId: 'session-abc' })
-    expect(terminal.status).toBe(200)
+    expect(archived.status).toBe(200)
   })
 
   it('dispatches without taskRef exactly as before, recording nothing', async () => {
@@ -384,13 +382,9 @@ describe('dispatch route taskRef bindings', () => {
     expect(bindings.recorded).toHaveLength(0)
   })
 
-  it('operator is refused 503 when the FSM state read fails (fail-closed, 原快账 fail-open 反转)', async () => {
-    // Given an FSM seam whose GET state cannot be answered (fetch failed = status 0)
-    const fsm: DispatchFsmSeam = {
-      async get() { return { status: 0, json: { error: 'fetch failed' } } },
-      async post() { return { status: 200, json: { ok: true } } },
-    }
-    const services = happyServices({ fsm })
+  it('operator is refused 503 when the native live query fails (fail-closed, fsm-state-readfail-1201 合同源换)', async () => {
+    // Given a gate whose session.query read cannot be answered (fetch failed / non-200 / bad envelope)
+    const services = happyServices({ liveGate: fakeGateUnreadable('session.query fetch failed: fetch failed') })
     const handler = makeDispatchRoutes(services)[0].handler!
     // When the operator dispatches the taskRef
     const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: PLAN_PROMPT, taskRef: GATE_REF }))
@@ -398,6 +392,17 @@ describe('dispatch route taskRef bindings', () => {
     expect(captured.status).toBe(503)
     expect(String((captured.body as { error: string }).error)).toContain('fail-closed')
     expect(captured.body).toMatchObject({ ok: false, taskRef: GATE_REF })
+  })
+
+  it('a gate that THROWS also refuses 503 fail-closed (⛔ 永不静默放行)', async () => {
+    const services = happyServices({
+      liveGate: async () => { throw new Error('gate blew up') },
+    })
+    const handler = makeDispatchRoutes(services)[0].handler!
+    const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: PLAN_PROMPT, taskRef: GATE_REF }))
+    expect(captured.status).toBe(503)
+    expect(String((captured.body as { error: string }).error)).toContain('fail-closed')
+    expect(String((captured.body as { error: string }).error)).toContain('gate blew up')
   })
 
   it('still dispatches a taskRef when no binding store is composed', async () => {
@@ -422,11 +427,11 @@ describe('dispatch route taskRef bindings', () => {
     expect(bindings.recorded).toHaveLength(0)
   })
 
-  it('双跑回归门：FSM 空洞（active ∧ session.id 空）∧ 快账活绑定 → 重派 409 拒、零建会话（20:48 事故反向门）', async () => {
-    // Given the 20:48 accident shape: the hook burned the record to active with an
-    // empty session id (闸① fsmLiveGateOf 判 clear), while the quick ledger still
-    // holds a LIVE binding — the second session was minted exactly through this gap.
-    const fsm = fakeFsm({ state: 'active', session: { id: '' } })
+  it('双跑回归门：native 无活行（extensions 前存量会话对 meta.taskRef 盲）∧ 快账活绑定 → 重派 409 拒、零建会话（20:48 事故反向门）', async () => {
+    // Given the 20:48 accident shape: the bound session predates extensions.taskRef
+    // (no native row → 闸① 判 clear), while the quick ledger still holds a LIVE
+    // binding — the second session was minted exactly through this gap.
+    const liveGate = fakeGateRows([])
     const bindings = fakeBindings({
       async findAlive() {
         return { taskRef: GATE_REF, sessionId: 'session-alive-binding', workspaceId: 'ws-1', createdAt: '2026-11-27T12:48:48.000Z' }
@@ -434,7 +439,7 @@ describe('dispatch route taskRef bindings', () => {
     })
     let created = false
     const services = happyServices({
-      fsm,
+      liveGate,
       bindings,
       sessions: {
         async create() { created = true; return { sessionId: 's' } },
@@ -444,7 +449,7 @@ describe('dispatch route taskRef bindings', () => {
       },
     })
     const handler = makeDispatchRoutes(services)[0].handler!
-    // When the operator re-dispatches that taskRef (plan-bearing task book)
+    // When the operator re-dispatches that taskRef
     const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: PLAN_PROMPT, taskRef: GATE_REF }))
     // Then it answers 409 with the unchanged live-session body shape and mints no session
     expect(captured.status).toBe(409)
@@ -453,23 +458,22 @@ describe('dispatch route taskRef bindings', () => {
     expect(created).toBe(false)
   })
 
-  it('回归门只看活绑定：快账无活绑定的空洞记录照常放行（清态语义不回归）', async () => {
-    // FSM 空洞 + findAlive → undefined（死绑定/无绑定）→ 闸放行，派发照走
-    const fsm = fakeFsm({ state: 'active', session: { id: '' } })
+  it('回归门只看活绑定：快账无活绑定（死绑定/无绑定）→ 闸放行，派发照走', async () => {
+    const liveGate = fakeGateRows([])
     const bindings = fakeBindings({ async findAlive() { return undefined } })
-    const services = happyServices({ fsm, bindings })
+    const services = happyServices({ liveGate, bindings })
     const handler = makeDispatchRoutes(services)[0].handler!
     const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: PLAN_PROMPT, taskRef: GATE_REF }))
     expect(captured.status).toBe(200)
     expect(captured.body).toEqual({ ok: true, sessionId: 'session-abc' })
   })
 
-  it('快账读失败 → 503 fail-closed（回归门与 FSM 读同向，不静默放行）', async () => {
-    const fsm = fakeFsm({ state: 'active', session: { id: '' } })
+  it('快账读失败 → 503 fail-closed（回归门与 native 读同向，不静默放行）', async () => {
+    const liveGate = fakeGateRows([])
     const bindings = fakeBindings({
       async findAlive() { throw new Error('ledger corrupt') },
     })
-    const services = happyServices({ fsm, bindings })
+    const services = happyServices({ liveGate, bindings })
     const handler = makeDispatchRoutes(services)[0].handler!
     const captured = await run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: PLAN_PROMPT, taskRef: GATE_REF }))
     expect(captured.status).toBe(503)
@@ -480,34 +484,18 @@ describe('dispatch route taskRef bindings', () => {
 
 describe('dispatch gate serialization', () => {
   it('operator sees exactly one of two concurrent same-taskRef dispatches pass; the loser answers 409 with the winner sessionId', async () => {
-    // Given a stateful FSM seam that turns live only when the winner's E1 lands
-    const state: { record?: { state: string; session?: { id: string } } } = {}
-    const fsm: DispatchFsmSeam = {
-      async get() {
-        const tasks = state.record === undefined ? {} : { [GATE_REF]: state.record }
-        return { status: 200, json: { ok: true, file: { version: 1, scopes: {}, tasks } } }
-      },
-      async post(_origin, path, body) {
-        if (path === 'create') {
-          if (state.record !== undefined) return { status: 409, json: { ok: false, error: 'task already exists' } }
-          state.record = { state: 'backlog' }
-          return { status: 200, json: { ok: true } }
-        }
-        if (path === 'transition') {
-          const payload = body as { payload?: { sessionId?: string } }
-          state.record = { state: 'active', session: { id: payload.payload?.sessionId ?? '' } }
-          return { status: 200, json: { ok: true } }
-        }
-        return { status: 200, json: { ok: true } }
-      },
-    }
+    // Given a stateful native gate that turns live only once the winner's
+    // session exists (its extensions.taskRef row is what session.query serves).
     let created = 0
+    const liveGate: DispatchLiveGate = async () => (created > 0
+      ? { kind: 'live', sessionId: 'session-1' }
+      : { kind: 'clear' })
     const services = happyServices({
-      fsm,
+      liveGate,
       sessions: {
         async create() {
           // Widen the check-then-act window: without in-process serialization
-          // both requests clear the gate before either one's E1 lands.
+          // both requests clear the gate before either one's row exists.
           await new Promise((resolve) => setTimeout(resolve, 10))
           created += 1
           return { sessionId: `session-${created}` }
@@ -523,7 +511,7 @@ describe('dispatch gate serialization', () => {
       run(handler, fakeReq('POST', body)),
       run(handler, fakeReq('POST', body)),
     ])
-    // Then exactly one passes; the loser's queued FSM read observes the winner's E1 and answers 409
+    // Then exactly one passes; the loser's queued gate read observes the winner's row and answers 409
     expect([first.status, second.status].sort((a, b) => a - b)).toEqual([200, 409])
     const winner = first.status === 200 ? first : second
     const loser = first.status === 200 ? second : first
@@ -531,7 +519,6 @@ describe('dispatch gate serialization', () => {
     expect(winner.body).toMatchObject({ ok: true, sessionId: expect.stringMatching(/^session-/) })
     expect(loser.body).toMatchObject({ ok: false, taskRef: GATE_REF, sessionId: winnerId })
     expect(created).toBe(1)
-    expect(state.record?.session?.id).toBe(winnerId)
   })
 })
 
@@ -1156,7 +1143,7 @@ describe('worker 有单底线 (no-ticket-scan-1203 ②)', () => {
     }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: HIT })
     expect(captured.status).toBe(400)
     expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED'), taskRef: HIT })
-    expect(String(captured.body.error)).toContain('终态拒派')
+    expect(String((captured.body as { error: string }).error)).toContain('终态拒派')
     expect(create).not.toHaveBeenCalled() // 拒在建会话之前 —— 终态行不得派
   })
 
@@ -1170,7 +1157,7 @@ describe('worker 有单底线 (no-ticket-scan-1203 ②)', () => {
     const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#worker-row-cancelled` })
     expect(captured.status).toBe(400)
     expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED'), taskRef: `${BOARD}#worker-row-cancelled` })
-    expect(String(captured.body.error)).toContain('终态拒派')
+    expect(String((captured.body as { error: string }).error)).toContain('终态拒派')
   })
 
   it('[/] 在途行 → 200 放行 (非终态不误伤)', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
@@ -1183,7 +1170,7 @@ describe('worker 有单底线 (no-ticket-scan-1203 ②)', () => {
     const captured = await dispatch(happyServices({ workspaces: pathfulWorkspaces() }), { prompt: '开工', sessionClass: 'bot-worker', taskRef: `${BOARD}#worker-row-weird` })
     expect(captured.status).toBe(400)
     expect(captured.body).toMatchObject({ ok: false, error: expect.stringContaining('BOARD_ROW_BLOCKED'), taskRef: `${BOARD}#worker-row-weird` })
-    expect(String(captured.body.error)).toContain('四值外')
+    expect(String((captured.body as { error: string }).error)).toContain('四值外')
   })
 
   it('bot-worker 引用的板行不存在 → 400 BOARD_ROW_BLOCKED', async () => { // test-standards-allow: no-ticket-scan-1203 worker-gate cases mirror the file's dispatch-ledger title style
@@ -1235,292 +1222,3 @@ describe('worker 有单底线 (no-ticket-scan-1203 ②)', () => {
   })
 })
 
-/** E1 超时幂等续投夹具（dispatch-timeout-halfstate-1207 修法 a）：FSM state 读面 double。 */
-const e1StateBody = (taskRef: string, record?: { state: string; session?: { id: string } }) => ({
-  status: 200,
-  json: { ok: true, file: { version: 1, scopes: {}, tasks: record === undefined ? {} : { [taskRef]: record } } },
-})
-
-/** Seam double: 第 1 读 = 闸①（记录未建 → 空账 clear），第 2 读 = E1 超时后的复读（opts.reread）。 */
-function e1SeamDouble(opts: {
-  taskRef: string
-  reread: { status: number; json: Record<string, unknown> }
-  transition?: { status: number; json: Record<string, unknown> }
-  create?: { status: number; json: Record<string, unknown> }
-}): { seam: DispatchFsmSeam; gets: () => number; posts: () => string[] } {
-  let gets = 0
-  const posts: string[] = []
-  const seam: DispatchFsmSeam = {
-    async get() {
-      gets += 1
-      return gets === 1 ? e1StateBody(opts.taskRef) : opts.reread
-    },
-    async post(_origin, path) {
-      posts.push(path)
-      if (path === 'create') return opts.create ?? { status: 200, json: { ok: true } }
-      if (path === 'transition') return opts.transition ?? { status: 200, json: { ok: true } }
-      return { status: 200, json: { ok: true } }
-    },
-  }
-  return { seam, gets: () => gets, posts: () => posts }
-}
-
-/** services 双：fsm 换 seam double，sessions 四方法记录调用（prompt 恰一次断言的取证面）。 */
-function e1ServicesWith(opts: {
-  seam: DispatchFsmSeam
-  sessionId: string
-  prompts: string[]
-  creates: string[]
-}): DispatchServices {
-  return happyServices({
-    fsm: opts.seam,
-    sessions: {
-      async create() { opts.creates.push('create'); return { sessionId: opts.sessionId } },
-      async rename() { return {} },
-      async prompt(request: { sessionId: string }) { opts.prompts.push(request.sessionId); return { accepted: true } },
-      async cancel() { return { accepted: true } },
-    },
-  })
-}
-
-describe('E1 超时幂等续投 (dispatch-timeout-halfstate-1207 修法 a)', () => {
-  // 三例同形 = 24h 实证三例的真实 taskRef/sid（板行派发快照在案）；代码路径同一 → 逐例各一夹具。
-  const THREE = [
-    { label: '#guard-ignored-add-1206 12-06 15:07', taskRef: 'content/tech/ai/dsh/tasks.md#guard-ignored-add-1206', sid: 'session-789be76c-d7c8-4955-a661-ea2541493577' },
-    { label: '#handoff-reader-linefind-1207 12-07 02:08', taskRef: 'content/tech/ai/dsh/tasks.md#handoff-reader-linefind-1207', sid: 'session-6cf7c1a4-00ba-44bb-9e86-ecc63636b0b3' },
-    { label: '#alert-inbox-cause-i18n-1207 12-07 13:48', taskRef: 'content/tech/ai/dsh/tasks.md#alert-inbox-cause-i18n-1207', sid: 'session-baf79692-94e7-4076-bd65-e2c53149e356' },
-  ]
-  const TIMEOUT_JSON = { error: 'The operation was aborted due to timeout' }
-  const PLAN = 'worktree 预案 = 开 .wt/e1-timeout-fixture 后动手'
-
-  const post = (services: DispatchServices, taskRef: string): Promise<Captured> => {
-    const handler = makeDispatchRoutes(services)[0].handler!
-    return run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: `${PLAN}\n正文`, taskRef }))
-  }
-
-  for (const c of THREE) {
-    it(`三例同形 ${c.label}: E1 超时但已落盘 → 续投入队回 200（不再半态）`, async () => {
-      const warns: string[] = []
-      const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
-      const prompts: string[] = []
-      const creates: string[] = []
-      const { seam, posts } = e1SeamDouble({
-        taskRef: c.taskRef,
-        reread: e1StateBody(c.taskRef, { state: 'active', session: { id: c.sid } }),
-        transition: { status: 0, json: TIMEOUT_JSON },
-      })
-      try {
-        const captured = await post(e1ServicesWith({ seam, sessionId: c.sid, prompts, creates }), c.taskRef)
-        expect(captured.status).toBe(200)
-        expect(captured.body).toEqual({ ok: true, sessionId: c.sid })
-      } finally {
-        spy.mockRestore()
-      }
-      expect(posts()).toEqual(['create', 'transition']) // 走到了 E1 才超时
-      expect(creates).toHaveLength(1)
-      expect(prompts).toEqual([c.sid]) // 续投恰一次，不多不少
-      expect(warns.some((w) => w.includes('idempotent continuation') && w.includes(c.taskRef))).toBe(true) // 修后可观测，不静默
-    })
-  }
-
-  it('E1 超时且复读未落盘（session.id 空）→ 维持原 503 半态语义，不投递', async () => {
-    const warns: string[] = []
-    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
-    const prompts: string[] = []
-    const creates: string[] = []
-    const taskRef = 'content/tech/ai/dsh/tasks.md#e1-timeout-not-landed'
-    const { seam } = e1SeamDouble({
-      taskRef,
-      reread: e1StateBody(taskRef, { state: 'backlog', session: { id: '' } }),
-      transition: { status: 0, json: TIMEOUT_JSON },
-    })
-    try {
-      const captured = await post(e1ServicesWith({ seam, sessionId: 'session-abc', prompts, creates }), taskRef)
-      expect(captured.status).toBe(503)
-      expect(String((captured.body as { error: string }).error)).toBe('E1_BLOCKED E1=0 The operation was aborted due to timeout')
-      expect(warns.some((w) => w.includes('NOT landed') && w.includes('复读=空'))).toBe(true) // 未落可查
-      expect(prompts).toHaveLength(0)
-    } finally {
-      spy.mockRestore()
-    }
-  })
-
-  it('E1 超时且复读本身读不到 → 503 fail-closed（诚实失败，不猜）', async () => {
-    const warns: string[] = []
-    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
-    const prompts: string[] = []
-    const creates: string[] = []
-    const taskRef = 'content/tech/ai/dsh/tasks.md#e1-timeout-reread-unreadable'
-    const { seam } = e1SeamDouble({
-      taskRef,
-      reread: { status: 0, json: { error: 'local state read failed after 3 attempt(s): EBUSY' } },
-      transition: { status: 0, json: TIMEOUT_JSON },
-    })
-    try {
-      const captured = await post(e1ServicesWith({ seam, sessionId: 'session-abc', prompts, creates }), taskRef)
-      expect(captured.status).toBe(503)
-      // 503 body 沿用 e1.json（原语义一字不改）；复读失败走 NOT-landed warn 留痕
-      expect(String((captured.body as { error: string }).error)).toBe('E1_BLOCKED E1=0 The operation was aborted due to timeout')
-      expect(warns.some((w) => w.includes('NOT landed') && w.includes('复读失败 status=0'))).toBe(true)
-      expect(prompts).toHaveLength(0)
-    } finally {
-      spy.mockRestore()
-    }
-  })
-
-  it('E1 非 0 非超时（服务端 500 拒）→ 原样透传 500 且不复读（复读只给 status 0）', async () => {
-    const prompts: string[] = []
-    const creates: string[] = []
-    const taskRef = 'content/tech/ai/dsh/tasks.md#e1-server-500'
-    const { seam, gets } = e1SeamDouble({
-      taskRef,
-      reread: e1StateBody(taskRef, { state: 'active', session: { id: 'session-other' } }),
-      transition: { status: 500, json: { error: 'boom' } },
-    })
-    const captured = await post(e1ServicesWith({ seam, sessionId: 'session-abc', prompts, creates }), taskRef)
-    expect(captured.status).toBe(500) // 原行为：e1.status>=400 透传，非 503
-    expect(String((captured.body as { error: string }).error)).toBe('E1_BLOCKED E1=500 boom')
-    expect(gets()).toBe(1) // 只有闸①读，无复读
-    expect(prompts).toHaveLength(0)
-  })
-
-  it('create 超时（会话未建）→ 原样 503 create=0，零会话零 prompt（5c-1b 同形服务端面）', async () => {
-    const prompts: string[] = []
-    const creates: string[] = []
-    const taskRef = 'content/tech/ai/dsh/tasks.md#create-timeout-fixture'
-    const { seam, posts } = e1SeamDouble({
-      taskRef,
-      reread: e1StateBody(taskRef),
-      create: { status: 0, json: TIMEOUT_JSON },
-    })
-    const captured = await post(e1ServicesWith({ seam, sessionId: 'session-abc', prompts, creates }), taskRef)
-    expect(captured.status).toBe(503)
-    expect(String((captured.body as { error: string }).error)).toBe('E1_BLOCKED create=0 The operation was aborted due to timeout')
-    expect(posts()).toEqual(['create']) // 没走到 transition
-    expect(creates).toHaveLength(0) // 会话未建
-    expect(prompts).toHaveLength(0)
-  })
-})
-
-/** 复用三分形服务面：done 记录 + 可注入 seam + create/prompt 计数器（模块级定义，不捕获 describe 作用域）。 */
-function reuseServices(seam: DispatchFsmSeam, creates: string[], prompts: string[]): DispatchServices {
-  return happyServices({
-    fsm: seam,
-    sessions: {
-      async create() { creates.push('create'); return { sessionId: 'session-new' } },
-      async rename() { return {} },
-      async prompt(request: { sessionId: string }) { prompts.push(request.sessionId); return { accepted: true } },
-      async cancel() { return { accepted: true } },
-    },
-  })
-}
-
-describe('常设锚终态记录复用三分形 (record-reuse-1209)', () => {
-  const REUSE_REF = 'content/tech/ai/dsh/tasks.md#record-reuse-fixture'
-  const PLAN = 'worktree 预案 = 开 .wt/record-reuse-fixture 后动手'
-  const doneBody = e1StateBody(REUSE_REF, { state: 'done', session: { id: 'session-dead' } })
-  const E1_ON_DONE_409 = 'taskRef already has a live session: session-dead'
-
-  /** done 记录 + create 恒 409（记录在场）的 seam double；E22 回应可注入、E1 按真实表语义终裁。 */
-  function reuseSeam(opts: { e22?: { status: number; json: Record<string, unknown> } } = {}) {
-    const transitions: Array<{ event?: string }> = []
-    let gets = 0
-    let reopened = false
-    const seam: DispatchFsmSeam & { gets: number } = {
-      async get() { gets += 1; return doneBody },
-      async post(_origin, path, body) {
-        if (path === 'create') return { status: 409, json: { ok: false, error: 'record exists' } }
-        if (path === 'transition') {
-          const b = body as { event?: string }
-          transitions.push(b)
-          if (b.event === 'E22') {
-            const resp = opts.e22 ?? { status: 200, json: { ok: true } }
-            if (resp.status === 200) reopened = true
-            return resp
-          }
-          // 真实表语义（fsm table done×E1 = forbid）：E22 未开回 → E1 forbidden 终裁；
-          // 开回 backlog 后 → 受理 200。S3 摘六值分流读后，记录态只由 E1/attach 终裁。
-          if (b.event === 'E1' && !reopened) {
-            return { status: 409, json: { ok: false, kind: 'forbidden', detail: '终态已定；taskRef 409 防双跑（G2）' } }
-          }
-        }
-        return { status: 200, json: { ok: true } }
-      },
-      get gets() { return gets },
-    }
-    return { seam, transitions }
-  }
-
-  const post = (services: DispatchServices, body: Record<string, unknown>): Promise<Captured> => {
-    const handler = makeDispatchRoutes(services)[0].handler!
-    return run(handler, fakeReq('POST', { workspaceId: 'ws-1', prompt: `${PLAN}\n正文`, taskRef: REUSE_REF, ...body }))
-  }
-
-  it('① done + reuse=true → E22 开回队列后续派 200（E22 恰一次先于 E1，REUSED 留痕）', async () => {
-    const warns: string[] = []
-    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
-    const { seam, transitions } = reuseSeam()
-    const creates: string[] = []
-    const prompts: string[] = []
-    try {
-      const captured = await post(reuseServices(seam, creates, prompts), { reuse: true })
-      expect(captured.status).toBe(200)
-      expect(captured.body).toEqual({ ok: true, sessionId: 'session-new' })
-    } finally {
-      spy.mockRestore()
-    }
-    expect(transitions.map((t) => t.event)).toEqual(['E22', 'E1']) // 先开回、后派发
-    expect(creates).toHaveLength(1)
-    expect(prompts).toEqual(['session-new'])
-    expect(warns.some((w) => w.includes('REUSED') && w.includes('E22'))).toBe(true) // 复用可观测，不静默
-  })
-
-  it('② done 无 reuse → S3 摘六值分流读后交 E1 终裁（forbidden → 复读 session.id 409），会话已建 orphan 留痕', async () => {
-    const warns: string[] = []
-    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
-    const { seam, transitions } = reuseSeam()
-    const creates: string[] = []
-    const prompts: string[] = []
-    try {
-      const captured = await post(reuseServices(seam, creates, prompts), {})
-      expect(captured.status).toBe(409)
-      expect(String((captured.body as { error: string }).error)).toBe(E1_ON_DONE_409) // forbidden 复读 session.id 分流的 409 形
-    } finally {
-      spy.mockRestore()
-    }
-    expect(transitions.map((t) => t.event)).toEqual(['E1']) // 无 pre-E1 state 分流读，E1 终裁（分流读已摘）
-    expect(seam.gets).toBe(2) // 闸① + E1 forbidden 复读；六值分流读在场时 = 3（S3 摘读锚）
-    expect(creates).toHaveLength(1) // 拒在 E1 后 = 会话已建（orphan 留痕承接，fail-closed 不投递）
-    expect(prompts).toHaveLength(0)
-    expect(warns.some((w) => w.includes('orphanSession=session-new'))).toBe(true) // 留痕响亮
-  })
-
-  it('③ done + reuse 但 E22 被拒（G2 等）→ 落因响亮 + 交 E1 终裁 409（不再逐字回落原分流报文）', async () => {
-    const warns: string[] = []
-    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => { warns.push(args.join(' ')) })
-    const { seam, transitions } = reuseSeam({ e22: { status: 409, json: { ok: false, kind: 'guard-refused', guard: 'G2', detail: 'FSM 记录有 active 会话（409 防双跑）' } } })
-    const creates: string[] = []
-    const prompts: string[] = []
-    try {
-      const captured = await post(reuseServices(seam, creates, prompts), { reuse: true })
-      expect(captured.status).toBe(409)
-      expect(String((captured.body as { error: string }).error)).toBe(E1_ON_DONE_409) // E22 拒后记录仍 done → E1 forbidden 终裁同形
-    } finally {
-      spy.mockRestore()
-    }
-    expect(transitions.map((t) => t.event)).toEqual(['E22', 'E1']) // 盲试开回（写面）→ 被拒仍交 E1（读面已摘）
-    expect(creates).toHaveLength(1)
-    expect(prompts).toHaveLength(0)
-    expect(warns.some((w) => w.includes('reuse REFUSED') && w.includes('status=409') && w.includes('E22'))).toBe(true) // 落因响亮
-    expect(warns.some((w) => w.includes('orphanSession=session-new'))).toBe(true)
-  })
-
-  it('parseDispatchBody：reuse 布尔透传；非布尔 400 拒（协议面）', () => {
-    expect(parseDispatchBody({ workspaceId: 'ws-1', prompt: 'x', reuse: true })).toEqual({
-      ok: true, value: { workspaceId: 'ws-1', prompt: 'x', reuse: true },
-    })
-    expect(parseDispatchBody({ workspaceId: 'ws-1', prompt: 'x', reuse: 'yes' })).toMatchObject({
-      ok: false, error: expect.stringContaining('reuse'),
-    })
-  })
-})

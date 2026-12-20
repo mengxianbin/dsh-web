@@ -1,8 +1,14 @@
 {
   "// purpose": "Type-checks the test files without emitting them into lib/. The main tsconfig only covers src; tests run under vitest (no type gate) and are checked here instead. Standalone project — no composite/references.",
+  "// paths (fsm-retire L8b 批3a)": "redispatch-leg.spec pulls dsh-task-fsm SOURCES in (REAL routes × leg e2e); FSM resolves dsh-session-freeze by NAME through paths (freeze-out-fsm-1216 Phase B, not a package dep), and freeze sources resolve FSM back the same way — so this test program mirrors both directions or the bare specifiers fail (pre-existing red on dev, fixed here). Dropped with the FSM imports in 批3c.",
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "tsBuildInfoFile": "./node_modules/.cache/tsconfig.test.tsbuildinfo"
+    "tsBuildInfoFile": "./node_modules/.cache/tsconfig.test.tsbuildinfo",
+    "paths": {
+      "dsh-session-freeze": ["../dsh-session-freeze/src/index.ts"],
+      "dsh-session-freeze/*": ["../dsh-session-freeze/src/*"],
+      "dsh-task-fsm/src/*": ["../dsh-task-fsm/src/*"]
+    }
   },
   "include": [
     "src/**/*.ts",
