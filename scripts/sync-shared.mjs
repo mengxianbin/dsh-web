@@ -140,6 +140,10 @@ const MANIFEST = [
       // task-fsm's copy was never listed, so nothing ever fanned out to it
       // (orphan found by the sync-shared-orphan-probe-1128 sweep).
       'packages/dsh-task-fsm/src/dsh-home.ts',
+      // L8b (fsm-retire-closeout-1219): the freeze plugin mounts its own host
+      // entry, so it carries its own resolveDshHome copy (批4 摘 task-fsm 后
+      // freeze 成为本条的最后在册目标之一).
+      'packages/dsh-session-freeze/src/dsh-home.ts',
     ],
   },
   {
@@ -193,6 +197,9 @@ const MANIFEST = [
       'packages/dsh-task-fsm/src/mount-once.ts',
       'packages/dsh-mimo-relogin/src/mount-once.ts',
       'packages/dsh-update/src/mount-once.ts',
+      // L8b (fsm-retire-closeout-1219): the freeze plugin's own entry guards
+      // with the same mount-once copy (批4 摘 task-fsm 后 freeze 留守).
+      'packages/dsh-session-freeze/src/mount-once.ts',
     ],
   },
 
@@ -273,6 +280,9 @@ const MANIFEST = [
       'packages/dsh-task-fsm/src/host/loopback.ts',
       'packages/dsh-update/src/loopback.ts',
       'packages/dsh-browser-view/src/host/loopback.ts',
+      // L8b (fsm-retire-closeout-1219): the freeze plugin's own routes fence
+      // loopback themselves once it stops riding fsm's deps bag.
+      'packages/dsh-session-freeze/src/host/loopback.ts',
     ],
   },
   {
@@ -300,6 +310,9 @@ const MANIFEST = [
       'packages/dsh-session-revive/src/host/http.ts',
       'packages/dsh-mimo-relogin/src/host/http.ts',
       'packages/dsh-update/src/http.ts',
+      // L8b (fsm-retire-closeout-1219): freeze's own routes read the bounded
+      // body reader / JSON writer from this copy (deps-bag retirement).
+      'packages/dsh-session-freeze/src/host/http.ts',
     ],
   },
   {

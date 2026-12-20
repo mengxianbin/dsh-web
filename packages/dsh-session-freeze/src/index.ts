@@ -14,6 +14,13 @@ export * from './host/freeze-side.ts'
 export * from './host/freeze-order.ts'
 export * from './host/freeze-permission.ts'
 export * from './host/freeze-routes.ts'
+// L8b 批1 (fsm-retire-closeout-1219): the post-FSM half — plugin entry,
+// `/api/session-freeze/*` routes and the native session face. Dormant until
+// the roster switch (批4); the legacy `/api/task-fsm/*` half above keeps
+// serving until the client migrates (批3d).
+export * from './host/plugin.ts'
+export * from './host/freeze-api.ts'
+export * from './host/native-source.ts'
 export * from './host/kill-audit.ts'
 export * from './host/mem-floor-watcher.ts'
 export * from './host/pid-session-map.ts'
