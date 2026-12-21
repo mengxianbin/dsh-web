@@ -1,24 +1,24 @@
 /**
- * Locale dictionaries for the dsh-task-fsm browser half (zh + en). Copy is
- * registered under the `dsh-task-fsm` namespace; unknown languages fall back
- * to zh (document-language fallback kept in the components' `t` shim).
- * @module @linxin666/dsh-task-fsm/client/locales
+ * Locale dictionaries for the freeze client bundle (zh + en). Copy is
+ * registered under the `dsh-session-freeze` namespace (L8b 批3d: renamed
+ * from `dsh-task-fsm` — the fsm host and its roster row die in 批4, and a
+ * repo-wide grep showed zero external readers of the old namespace); unknown
+ * languages fall back to zh (document-language fallback kept in the
+ * components' `t` shim).
+ *
+ * Dead keys removed with the record face (L8b 批3d, core-fact-8):
+ * `fsm.tier.*` (queue badge), `fsm.what|why|who|next` (four-piece dl) and
+ * `fsm.frozen.state` (task-state line) — zh/en kept symmetric.
+ * @module dsh-session-freeze/client/locales
  */
 
-export const NS = 'dsh-task-fsm'
+export const NS = 'dsh-session-freeze'
 
 export const zh = {
-  'fsm.tier.red': '队列红档',
-  'fsm.tier.yellow': '队列黄档',
-  'fsm.what': '等什么',
-  'fsm.why': '为什么',
-  'fsm.who': '谁',
-  'fsm.next': '下一步',
   'fsm.frozen': '已冻结',
   'fsm.locked': '已锁定',
   'fsm.freeze.reason': '冻结原因',
   'fsm.frozen.readonly': '会话已冻结 · 只读快照（不解冻）',
-  'fsm.frozen.state': '任务状态',
   // 卡片信息行 (frozen-open-1123 原卡内容; 2026-11-29 返工保留 — 它答「机器
   // 何时自动醒」, 非动作; 动作全在行尾三态下拉)。
   'fsm.frozen.wake': '唤醒：前置终态到达 / 配额空（两触发自动解冻）',
@@ -39,17 +39,10 @@ export const zh = {
 } as const
 
 export const en = {
-  'fsm.tier.red': 'Queue: red',
-  'fsm.tier.yellow': 'Queue: yellow',
-  'fsm.what': 'Waiting on',
-  'fsm.why': 'Why',
-  'fsm.who': 'Owner',
-  'fsm.next': 'Next step',
   'fsm.frozen': 'Frozen',
   'fsm.locked': 'Locked',
   'fsm.freeze.reason': 'Freeze reason',
   'fsm.frozen.readonly': 'Session frozen · read-only snapshot',
-  'fsm.frozen.state': 'Task state',
   'fsm.frozen.wake': 'Wake: prerequisite terminal / quota free (two triggers, auto-thaw)',
   // 返工·行尾三态下拉 (freeze-master-switch-1128).
   'fsm.tri.label': 'Freeze three-state control',
@@ -70,8 +63,8 @@ export type FsmKey = keyof typeof zh
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
-    /** dsh-task-fsm UI copy. */
-    'dsh-task-fsm': FsmKey
+    /** dsh-session-freeze UI copy. */
+    'dsh-session-freeze': FsmKey
   }
 }
 
@@ -82,7 +75,7 @@ export function setRuntimeTranslate(fn: (key: string) => string): void {
   runtimeTranslate = fn as (key: FsmKey) => string
 }
 
-/** Translate one key through the bound locale, falling back to the zh dict. */
+/** Translate one key through the bound locale, falling back to the zh dictionary. */
 export function t(key: FsmKey): string {
   try {
     const bound = runtimeTranslate?.(key)

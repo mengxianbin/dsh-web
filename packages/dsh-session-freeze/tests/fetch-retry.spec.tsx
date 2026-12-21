@@ -34,10 +34,7 @@ function ok(body: unknown): Response {
 function viewFor(sessionId: string): Record<string, unknown> {
   return {
     taskRef: `content/tech/ai/dsh/tasks.md#row-${sessionId}`,
-    state: 'active',
-    queue: { tier: 'none', reason: 'idle', label: '不入', example: '进行中' },
-    subreasons: { what: '等什么', why: '为什么', who: '人', next: '下一步' },
-    pendingAck: false,
+    session: { id: sessionId },
     freezeEnabled: true,
   }
 }
@@ -71,7 +68,7 @@ async function advance(ms: number): Promise<void> {
 function sessionUrls(): string[] {
   return fetchMock.mock.calls
     .map(([url]) => String(url))
-    .filter((u) => u.startsWith('/api/task-fsm/session'))
+    .filter((u) => u.startsWith('/api/session-freeze/session'))
 }
 
 beforeEach(() => {
@@ -140,7 +137,7 @@ describe('② 批量读数 (同屏 N 行 → 一发拉全行, 判据 ≤2)', () 
     await advance(1) // the coalescing window drains the whole wave
     const calls = sessionUrls()
     expect(calls).toHaveLength(1)
-    expect(calls[0]).toMatch(/^\/api\/task-fsm\/session\?ids=/)
+    expect(calls[0]).toMatch(/^\/api\/session-freeze\/session\?ids=/)
     expect(query(calls[0] ?? '').get('ids')?.split(',')).toHaveLength(13)
     expect(screen.getAllByRole('button', { name: /冻结三态控制/ })).toHaveLength(13)
     // No follow-up wave: every row was answered by that single request.

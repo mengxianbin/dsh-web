@@ -4,8 +4,11 @@
  * occupant ids (session-row-build-1202 §七: the trailing常驻三态按钮 replaced
  * BOTH the lamp and the hover-strip dropdown — 3 处冻结展示 → 2 处, so the
  * action strip carries no occupant from this package), the freeze mark renders
- * ❄️/🔒 with the reason as its title, and the hover lines render the queue
- * tier + four-piece only when a record exists (quiet absence otherwise).
+ * ❄️/🔒 with the reason as its title, and the hover line renders the freeze
+ * reason only when a freeze state exists (quiet absence otherwise).
+ * L8b 批3d: the queue-tier badge and four-piece dl were record-only faces —
+ * their source died with the FSM file (core-fact-8), so the hover seat
+ * answers exactly one question (why frozen).
  */
 import { act, cleanup, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -26,11 +29,8 @@ function frozenView() {
     found: true,
     view: {
       taskRef: 'content/tech/ai/dsh/tasks.md#demo',
-      state: 'deferred',
-      queue: { tier: 'yellow', reason: 'prereq-unruled', label: '黄', example: '缺前置未裁' },
-      session: { id: 'session-1', mode: 'frozen', reason: '等前置：#hibernate-wake-1122 未终态' },
-      subreasons: { what: '等前置：前置任务未终态/未裁定', why: '黄档：缺前置未裁', who: '人', next: '前置终态到达即解冻续跑' },
-      pendingAck: false,
+      session: { id: 'session-1' },
+      frozen: { mode: 'frozen', reason: '等前置：#hibernate-wake-1122 未终态' },
     },
   }
 }
@@ -101,14 +101,14 @@ describe('FsmFreezeMark', () => {
 
   it('renders 🔒 for a locked session', async () => {
     const body = frozenView()
-    body.view.session = { id: 'session-1', mode: 'locked', reason: '长等待锁定' }
+    body.view.frozen = { mode: 'locked', reason: '长等待锁定' }
     fetchMock.mockResolvedValue(jsonOk(body))
     render(<FsmFreezeMark sessionId="session-1" />)
     await flush()
     expect(screen.getByRole('img').textContent).toBe('🔒')
   })
 
-  it('renders nothing without an FSM record (quiet absence)', async () => {
+  it('renders nothing without a native row (quiet absence)', async () => {
     fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ok: false, found: false }) } as Response)
     const { container } = render(<FsmFreezeMark sessionId="session-x" />)
     await flush()
@@ -117,27 +117,25 @@ describe('FsmFreezeMark', () => {
 })
 
 describe('FsmHoverLines', () => {
-  it('renders the yellow tier + freeze reason + the four-piece', async () => {
+  it('renders the freeze reason line (the only surviving hover face)', async () => {
     fetchMock.mockResolvedValue(jsonOk(frozenView()))
     render(<FsmHoverLines sessionId="session-1" />)
     await flush()
-    expect(screen.getByText('队列黄档')).toBeDefined()
     expect(screen.getByText(/冻结原因/)).toBeDefined()
-    for (const label of ['等什么', '为什么', '谁', '下一步']) {
-      expect(screen.getByText(label), label).toBeDefined()
-    }
-    expect(screen.getByText('等前置：前置任务未终态/未裁定')).toBeDefined()
+    // 值与标签同居一行（一个 div 多文本节点）—— 正则匹整行, 不拆节点。
+    expect(screen.getByText(/等前置：#hibernate-wake-1122 未终态/)).toBeDefined()
+    // L8b 批3d: the record-only faces are gone with the FSM file.
+    expect(screen.queryByText('队列黄档')).toBeNull()
+    expect(screen.queryByText('等什么')).toBeNull()
   })
 
-  it('renders nothing for a plain active task (no tier, not frozen)', async () => {
+  it('renders nothing for a plain active task (not frozen)', async () => {
     fetchMock.mockResolvedValue(jsonOk({
       ok: true,
       found: true,
       view: {
-        taskRef: 't', state: 'active',
-        queue: { tier: 'none', reason: 'idle', label: '不入', example: '进行中' },
-        subreasons: { what: 'a', why: 'b', who: 'worker', next: 'c' },
-        pendingAck: false,
+        taskRef: 't',
+        session: { id: 'session-2' },
       },
     }))
     const { container } = render(<FsmHoverLines sessionId="session-2" />)

@@ -5,8 +5,10 @@ English | [中文](README.zh.md)
 Session freeze chain for DSH Web (`freeze-out-fsm-1216`): the freeze-side
 session projection, the dual-threshold memory-floor watcher, freeze ordering
 and the reclaim kill, extracted out of `dsh-task-fsm` so the upcoming FSM
-deprecation does not take the freeze chain with it. Host-side only — no
-browser half, no npm release; the package is mounted from the fsm host entry.
+deprecation does not take the freeze chain with it. Host + browser (the
+session-row freeze client landed with L8b 批3d), no npm release; the host
+face is mounted by the freeze plugin entry — the legacy `/api/task-fsm/*`
+half stays on the fsm host entry until 批4.
 
 ## What it does
 
@@ -19,8 +21,11 @@ browser half, no npm release; the package is mounted from the fsm host entry.
   freeze it
 - Reclaim kill (`src/host/reclaim-kill.ts`) with the pid-to-session map and
   the tier-1 signal feed
-- The `POST /api/task-fsm/freeze` and `POST /api/task-fsm/wake` routes —
-  behavior unchanged, assembled and mounted by the fsm host entry
+- The four freeze endpoints under `/api/session-freeze/*` (`POST wake`,
+  `POST freeze`, `POST freeze-control`, `GET session`) — assembled by
+  `makeFreezeApiRoutes` on the freeze plugin entry; the legacy
+  `/api/task-fsm/{freeze,wake}` half keeps its old behavior on the fsm host
+  entry until 批4
 
 ## Dependency direction
 

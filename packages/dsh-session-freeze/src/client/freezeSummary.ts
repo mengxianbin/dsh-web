@@ -1,7 +1,8 @@
 /**
  * Session-list summary read face (freeze-exit-fsm-1203 分期 3 · B2 读面换源,
  * design §6.7.1 B2 / §6.7.3 ⑩c⑩d): the five freeze displays stop reading
- * their freeze dimensions off per-row `GET /api/task-fsm/session` views and
+ * their freeze dimensions off per-row `GET /api/session-freeze/session`
+ * views and
  * read the THREE session-list projection keys instead — `freezeControl`
  * (concrete §6.4 control), `frozen` (`{mode, reason} | null`) and
  * `freezeEnabled` (host master switch) — which ride every `session/list`
@@ -27,7 +28,7 @@
  * a late-arriving catalog binds without a reload. A deployment without the
  * service stays unbound: every read answers `undefined` and the five pieces
  * keep their view reads (quiet degradation).
- * @module @linxin666/dsh-task-fsm/client/freezeSummary
+ * @module dsh-session-freeze/client/freezeSummary
  */
 
 import { useEffect, useState } from 'react'
@@ -239,18 +240,18 @@ export function freezeSummarySessionIds(): string[] {
 }
 
 /**
- * The pre-swap view read, kept byte-parity as the fail-open fallback: the
- * record-side `session` mirror (mode + reason), exactly what these displays
- * read before the summary source existed. `null`/absent view and a non-
- * frozen mode all answer undefined (quiet absence).
- * @param view - the resolved record view, or null/undefined when silent.
+ * The view-side read, kept as the fail-open fallback: the freeze view's own
+ * `frozen` key (`{mode, reason}` — the session-side authority, viewOf reads
+ * it straight off freezeSide). L8b 批3d: the old record-side `session`
+ * mirror (mode + reason) died with the FSM file. `null`/absent view and a
+ * view without the key all answer undefined (quiet absence).
+ * @param view - the resolved freeze view, or null/undefined when silent.
  * @returns the frozen state, or undefined when the view does not answer one.
  */
 export function frozenOfView(view: FsmSessionView | null | undefined): SummaryFrozen | undefined {
-  const session = view?.session
-  if (session === undefined) return undefined
-  if (session.mode !== 'frozen' && session.mode !== 'locked') return undefined
-  return { mode: session.mode, reason: session.reason }
+  const frozen = view?.frozen
+  if (frozen === undefined) return undefined
+  return { mode: frozen.mode, reason: frozen.reason }
 }
 
 /** Field-level equality: reads mint fresh objects; React keeps the old ref when nothing moved. */

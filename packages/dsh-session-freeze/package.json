@@ -1,7 +1,7 @@
 {
   "name": "dsh-session-freeze",
   "version": "0.1.0",
-  "description": "Session freeze chain for DSH Web (freeze-out-fsm-1216): freeze-side session projection, dual-threshold mem-floor watcher, freeze ordering and reclaim kill — extracted out of dsh-task-fsm so the FSM deprecation does not take the freeze chain with it. Host-side only, no browser half, no npm release — install with `dsh plugin --profile <name> add link:<repo>/packages/dsh-task-fsm` (mounted from the fsm host entry).",
+  "description": "Session freeze chain for DSH Web (freeze-out-fsm-1216 + L8b 批3d client 迁入): freeze-side session projection, dual-threshold mem-floor watcher, freeze ordering and reclaim kill — extracted out of dsh-task-fsm so the FSM deprecation does not take the freeze chain with it. Host routes + browser row seats (frozen mark / hover reason line / tri-state button / frozen-open takeover), no npm release — install with `dsh plugin --profile <name> add link:<repo>/packages/dsh-session-freeze`.",
   "type": "module",
   "main": "lib/index.js",
   "types": "./lib/types/dsh-session-freeze/src/index.d.ts",
@@ -13,12 +13,25 @@
   "dsh": {
     "engines": {
       "dsh": ">=0.2.1-rc.3"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ],
+      "platform": "web"
     }
   },
   "exports": {
     ".": {
       "types": "./lib/types/dsh-session-freeze/src/index.d.ts",
       "default": "./lib/index.js"
+    },
+    "./client": {
+      "types": "./lib/types/dsh-session-freeze/src/client/index.d.ts",
+      "default": "./lib/client.js"
     },
     "./src/*": "./src/*",
     "./package.json": "./package.json"
@@ -40,14 +53,26 @@
     "zod": "4.4.3"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": ">=0.2.1-rc.3"
+    "@deepseek-ai/dsh": ">=0.2.1-rc.3",
+    "react": "^18.2.0"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.0.5",
+    "@deepseek-ai/dsh-client-connection": "^0.2.1-rc.3",
+    "@deepseek-ai/dsh-client-locale": "^0.2.1-rc.3",
+    "@deepseek-ai/dsh-client-ui-renderer": "^0.2.1-rc.3",
+    "@deepseek-ai/dsh-client-ui-slots": "^0.2.1-rc.3",
     "@deepseek-ai/dsh-host-webserver": "^0.2.3-alpha.2",
     "@deepseek-ai/dsh-session": "^0.2.1-rc.3",
     "@deepseek-ai/dsh-session-projection": "^0.2.1-rc.3",
+    "@testing-library/dom": "^10.4.1",
+    "@testing-library/react": "^16.3.2",
     "@types/node": "^22.20.0",
+    "@types/react": "~18.3.1",
+    "@types/react-dom": "~18.3.1",
+    "jsdom": "29.1.1",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
     "tsdown": "^0.22.2",
     "typescript": "^6.0.3",
     "vite-tsconfig-paths": "^6.1.1",

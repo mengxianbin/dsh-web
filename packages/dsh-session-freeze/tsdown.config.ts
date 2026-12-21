@@ -1,6 +1,8 @@
 /**
- * Host-only build config for the freeze chain: node-half lib/ only (no
- * src/client entry, so the shared preset skips the browser face).
+ * Build config for the freeze chain: node-half lib/ + the browser face —
+ * the shared preset picks `src/client/index.ts` up automatically once it
+ * exists (the `existsSync` probe in shared/tsdown.client.ts; L8b 批3d client
+ * 迁入), so no call-site change is needed for the client pass.
  */
 import { clientBundle } from '../../shared/tsdown.client.ts'
 

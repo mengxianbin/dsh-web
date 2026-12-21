@@ -35,7 +35,7 @@
  * takeover — the composer seat still registers, the selector just never
  * matches. Nothing here touches the freeze mechanism itself (D axis / wake
  * triggers shipped with B2) or the four-state checkbox values.
- * @module @linxin666/dsh-task-fsm/client/frozenOpen
+ * @module dsh-session-freeze/client/frozenOpen
  */
 
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
@@ -193,7 +193,7 @@ function startPublishing(ctx: ClientContext, uiSession: UiSessionFace): void {
     unsubscribeSummary()
     for (const entry of published.values()) entry.dispose()
     published.clear()
-  }, 'dsh-task-fsm: frozen-open publish')
+  }, 'dsh-session-freeze: frozen-open publish')
 }
 
 function serviceOf(ctx: ClientContext): UiSessionFace | undefined {

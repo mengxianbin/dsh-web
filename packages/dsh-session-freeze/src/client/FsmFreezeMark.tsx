@@ -3,13 +3,14 @@
  * locked wait. The title attribute carries the freeze reason, so hovering the
  * mark itself answers "why is this frozen" (判据源 = `direction-close`
  * custom 原话「冻结会话，hover 需要显示 冻结原因」) — the hover card line
- * carries the same reason one surface down. Quiet absence without a record.
+ * carries the same reason one surface down. Quiet absence without a freeze state.
  *
  * B2 读面换源 (freeze-exit-fsm-1203 分期 3): the frozen state rides the
  * session-list summary row (`frozen` key) — while it answers, this mark
  * costs ZERO requests (行级零拉取); an unanswered row falls back to the
- * record view read (fail-open, the pre-swap shape).
- * @module @linxin666/dsh-task-fsm/client/FsmFreezeMark
+ * freeze view's own `frozen` key (fail-open; L8b 批3d: 旧记录 session.mode
+ * 镜像随记录死, `frozenOfView` 已换源).
+ * @module dsh-session-freeze/client/FsmFreezeMark
  */
 
 import { useEffect, useState } from 'react'
@@ -26,11 +27,11 @@ export interface FsmFreezeMarkProps {
 /**
  * The ❄️/🔒 mark in the row's leading cell.
  * @param props - owner props from the leading seat.
- * @returns the mark span, or null (no FSM record / not frozen / unreachable).
+ * @returns the mark span, or null (no freeze state / not frozen / unreachable).
  */
 export function FsmFreezeMark({ sessionId }: FsmFreezeMarkProps) {
   const summary = useFreezeSummary(sessionId)
-  // While the summary answers, the record leg stays cold (B2 每行零拉取);
+  // While the summary answers, the view leg stays cold (B2 每行零拉取);
   // a silent summary (store unbound / row absent) keeps the view fallback.
   const answered = summary !== undefined
   const [view, setView] = useState<FsmSessionView | null | undefined>(undefined)

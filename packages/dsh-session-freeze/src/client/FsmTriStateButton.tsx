@@ -44,7 +44,7 @@
  *    永不消失」): it lives ROW_ERROR_DISMISS_MS from the moment it appears —
  *    long enough to read and screenshot — then drops itself, instead of
  *    pinning to the row until someone trips back to this button.
- * @module @linxin666/dsh-task-fsm/client/FsmTriStateButton
+ * @module dsh-session-freeze/client/FsmTriStateButton
  */
 
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
@@ -222,27 +222,26 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
 
   // 放行门 (2026-12-05 用户裁定「原地施工修」+「依赖记录 = 旧判据」——四道门
   // 修订, 取代 freeze-reclaim-design-1127 §6.7.1「四道门零改」与 tri-state-
-  // button.spec「无记录 → 不渲染」旧判据):
+  // button.spec「无记录 → 不渲染」旧判据; L8b 批3d 措辞随读面换源):
   //   ① 取数在途 (view === undefined) → 仍等首答 (防闪烁乱猜);
-  //   ② 无记录 (view === null) → **不再退场**: 档位三键骑 summary (B2), 只要
-  //      summary 有答就渲染; 仅 summary 也未答 (store 未绑/行无冻键 = 降级面)
-  //      才维持旧静默;
+  //   ② 无视图 (view === null, 无原生行) → **不再退场**: 档位三键骑 summary
+  //      (B2), 只要 summary 有答就渲染; 仅 summary 也未答 (store 未绑/行无
+  //      冻键 = 降级面) 才维持旧静默;
   //   ③ 总闸关 (freezeEnabled=false) → 三面同关 (机检③ client face) 照旧;
-  //   ④ 写锚: 无记录/无 taskRef → 退用**会话形键** (sessionId)——freeze-
-  //      control / freeze / wake 三写面均按裁定 B 双形键解析会话形, 记录形
-  //      键只在记录在场时优先 (读数语义零改)。
+  //   ④ 写锚 = **sessionId 会话形直传**（L8b 批3d: 三写面 body `taskRef` 位
+  //      传 sessionId —— 服务端裁定 B 双形解析、会话形直判, 且回读 GET
+  //      /session 只吃会话 id, 一步到位）。
   if (view === undefined) return null
   if (view === null && summary === undefined) return null
   if ((summary?.freezeEnabled ?? view?.freezeEnabled) === false) return null
 
-  const taskRef = view !== null && view.taskRef !== '' ? view.taskRef : sessionId
   const current: Control = summary?.freezeControl ?? view?.freezeControl ?? 'auto'
   // B2 换源: the summary row's `frozen` answers first (whole-row: null =
-  // answered not-frozen), the record mirror keeps the fail-open fallback.
+  // answered not-frozen), the freeze view's own `frozen` key keeps the
+  // fail-open fallback (L8b 批3d: 旧记录 session.mode 镜像随记录死).
   const frozen = summary !== undefined
     ? summary.frozen !== null
-    : view?.session?.mode === 'frozen' || view?.session?.mode === 'locked'
-  const state = view?.state
+    : view?.frozen != null
 
   const fail = (detail: string | undefined): void => {
     setError(`${t('fsm.frozen.fail')}: ${detail ?? 'unknown error'}`)
@@ -267,7 +266,7 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
    * of its own.
    */
   async function writeThawBit(actor: string): Promise<boolean> {
-    const bit = await setFreezeControl(taskRef, 'human-thaw', actor)
+    const bit = await setFreezeControl(sessionId, 'human-thaw', actor)
     if (!bit.ok) { fail(bit.error); return false }
     return true
   }
@@ -276,12 +275,12 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
    * ② 人解单写 (session-write-serialize-1209): 冻着的行 ONE wake 带档
    * (`control:'human-thaw'`) —— 服务端一记同落 frozen→null + 档位 + 审计。
    * 旧「先发 freeze-control 再 wake」两写链退役: 其半程失败正是报障原话
-   * 档位已人解、会话仍冻着 的镜像半开态。trigger = 记录自带的
-   * E6 prereq-terminal / E4 quota-free (轴封闭, unchanged)。
+   * 档位已人解、会话仍冻着 的镜像半开态。trigger L8b 批3d = `quota-free`
+   * 常量: 旧 `state==='deferred'` 推导随记录态死, 新闸只验枚举不校状态
+   * (freeze-api.ts:179/:191 读证), 该维只入服务端日志。
    */
   async function wakeNow(actor = 'row-menu'): Promise<boolean> {
-    const trigger = state === 'deferred' ? 'prereq-terminal' : 'quota-free'
-    const woke = await wakeFsmSession(taskRef, trigger, { control: 'human-thaw', actor })
+    const woke = await wakeFsmSession(sessionId, 'quota-free', { control: 'human-thaw', actor })
     if (!woke.ok) { fail(woke.error); return false }
     return true
   }
@@ -314,7 +313,7 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
       } else if (next === 'human-freeze') {
         if (frozen) {
           // Already 真冻着: only the gear is missing — ONE write, nothing to pair.
-          const bit = await setFreezeControl(taskRef, 'human-freeze')
+          const bit = await setFreezeControl(sessionId, 'human-freeze')
           if (!bit.ok) { fail(bit.error); return }
         } else {
           // ① 原子化 (freeze-halfopen-1207): ONE write — the host lands
@@ -323,11 +322,11 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
           // write. The retired client-first `freeze-control` leg is exactly
           // what left半开态 behind; the previously-empty window it opened
           // (机器可能中途自动醒) is closed by there being no gap at all.
-          const froze = await freezeFsmSession(taskRef, '人工冻结（人冻 · 行尾三态下拉）')
+          const froze = await freezeFsmSession(sessionId, '人工冻结（人冻 · 行尾三态下拉）')
           if (!froze.ok) { fail(froze.error); return }
         }
       } else {
-        const back = await setFreezeControl(taskRef, 'auto')
+        const back = await setFreezeControl(sessionId, 'auto')
         if (!back.ok) { fail(back.error); return }
       }
       setAnchor(null)

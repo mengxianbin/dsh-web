@@ -4,8 +4,9 @@
 
 DSH Web 的会话冻结链（`freeze-out-fsm-1216`）：冻结侧会话投影、双阈值内存
 地板监视器、冻结排序与回收击杀——整链从 `dsh-task-fsm` 摘出，让即将到来的
-FSM 废弃不把冻结链一起带走。仅 host 侧——无 browser 半区、不发 npm；由 fsm
-的 host 入口挂载。
+FSM 废弃不把冻结链一起带走。host + browser（会话行冻结 client 随 L8b 批3d
+落地），不发 npm；host 面由 freeze 插件入口挂载——遗留 `/api/task-fsm/*`
+半边批4 前仍留 fsm host 入口。
 
 ## 功能
 
@@ -16,8 +17,9 @@ FSM 废弃不把冻结链一起带走。仅 host 侧——无 browser 半区、�
 - 冻结排序与权限（`src/host/freeze-order.ts`、`src/host/freeze-permission.ts`）：
   谁先冻结、谁有权冻结
 - 回收击杀（`src/host/reclaim-kill.ts`）配 pid-会话映射与 tier-1 信号源
-- `POST /api/task-fsm/freeze` 与 `POST /api/task-fsm/wake` 路由——行为不变，
-  由 fsm host 入口组装挂载
+- `/api/session-freeze/*` 四端点（`POST wake`/`freeze`/`freeze-control` +
+  `GET session`）——由 freeze 插件入口的 `makeFreezeApiRoutes` 组装挂载；
+  遗留 `/api/task-fsm/{freeze,wake}` 半边行为不变，批4 前仍留 fsm host 入口
 
 ## 依赖方向
 

@@ -2,10 +2,13 @@
  * Frozen-open takeover (frozen-open-1123, design §3.5 点开形态): the
  * composer-chain replacement elected for a frozen/locked session. It is the
  * whole "打不进字" face — a dashed readonly card (role=status, no text
- * inputs) carrying the freeze notice, the freeze reason, the task-state
- * snapshot (state + queue tier + §4.2 four-piece — the state-file summary)
- * and the two wake triggers. freeze-master-switch-1128 分期2 shipped human
- * entries on this card; the 2026-11-29 行尾三态返工 (user four-point order,
+ * inputs) carrying the freeze notice, the freeze reason, the binding
+ * (`taskRef`) and the two wake triggers. L8b 批3d: the task-state snapshot
+ * line (state + queue label) and the §4.2 four-piece dl were record-only
+ * faces — their single source died with the FSM file (core-fact-8), so the
+ * card keeps only what the freeze view and the interaction itself carry.
+ * freeze-master-switch-1128 分期2 shipped human entries on this card; the
+ * 2026-11-29 行尾三态返工 (user four-point order,
  * 判据源 = session-fd4344b5 L3468 + 2026-11-29 重申) MOVED every human state
  * action to the row-end three-state control (FsmTriStateButton since
  * session-row-build-1202, 整钮下拉 since 2026-12-03: click = 档位菜单, wake =
@@ -16,7 +19,7 @@
  * outranks the ask card's selector, so the input panel and the ask panel are
  * both unreachable while this entry is elected; non-frozen sessions never
  * elect it, which is the regression-green half of the acceptance.
- * @module @linxin666/dsh-task-fsm/client/FsmFrozenComposer
+ * @module dsh-session-freeze/client/FsmFrozenComposer
  */
 
 import { peekFsmView, type FsmSessionView } from './api.ts'
@@ -55,7 +58,6 @@ export function FsmFrozenComposer({ matched }: FsmFrozenComposerProps) {
   // is on.
   const summary = useFreezeSummary(matched.sessionId)
   const view: FsmSessionView | null | undefined = peekFsmView(matched.sessionId)
-  const sub = view?.subreasons
   const taskRef = view?.taskRef ?? ''
   // 分期3 总闸 + 行尾三态 (2026-11-29): the pointer line renders only while
   // the host projects the master switch open (absent = open, see
@@ -71,23 +73,13 @@ export function FsmFrozenComposer({ matched }: FsmFrozenComposerProps) {
         <span>{t('fsm.frozen.readonly')}</span>
       </div>
       <div className={css.frozenReason}>
-        {t('fsm.freeze.reason')}: {(summary?.frozen?.reason ?? view?.session?.reason) || matched.reason || '—'}
+        {t('fsm.freeze.reason')}: {(summary?.frozen?.reason ?? view?.frozen?.reason) || matched.reason || '—'}
       </div>
-      {view !== undefined && view !== null && (
-        <>
-          <div className={css.frozenState}>
-            {t('fsm.frozen.state')}: {view.state} · {view.queue.label}
-            {view.taskRef !== '' ? ` · ${view.taskRef}` : ''}
-          </div>
-          {sub !== undefined && (
-            <dl className={css.frozenQuad}>
-              <dt>{t('fsm.what')}</dt><dd>{sub.what}</dd>
-              <dt>{t('fsm.why')}</dt><dd>{sub.why}</dd>
-              <dt>{t('fsm.who')}</dt><dd>{sub.who}</dd>
-              <dt>{t('fsm.next')}</dt><dd>{sub.next}</dd>
-            </dl>
-          )}
-        </>
+      {/* L8b 批3d: the state/queue label + four-piece dl died with the record
+          face (core-fact-8); the binding line survives — `taskRef` rides the
+          freeze view's native row. */}
+      {view !== undefined && view !== null && view.taskRef !== '' && (
+        <div className={css.frozenState}>{view.taskRef}</div>
       )}
       {stateHint && <div className={css.frozenWake}>{t('fsm.frozen.wake')}</div>}
       {stateHint && <div className={css.frozenHint}>{t('fsm.tri.hint')}</div>}

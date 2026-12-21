@@ -1,12 +1,15 @@
 /**
- * dsh-task-fsm browser half — seats five occupants:
+ * The freeze client bundle (L8b 批3d — migrated from dsh-task-fsm's browser
+ * half; the fsm host and its roster row die in 批4) — seats five occupants:
  * `sidebar.session.row.leading` (the ❄️/🔒 freeze mark, title = freeze
- * reason) and `sidebar.session.row.hover` (queue tier + §4.2 four-piece
- * sub-reasons + freeze reason line) read their freeze dimensions off the
- * session-list summary projection keys (`freezeControl` / `frozen` /
- * `freezeEnabled`, freeze-exit-fsm-1203 分期 3 · B2 每行零拉取) over the
- * record leg GET /api/task-fsm/session for the record-dim answers;
- * `conversation.composer` elects the frozen read-only takeover
+ * reason) and `sidebar.session.row.hover` (the freeze-reason line) read
+ * their freeze dimensions off the session-list summary projection keys
+ * (`freezeControl` / `frozen` / `freezeEnabled`, freeze-exit-fsm-1203 分期 3
+ * · B2 每行零拉取) over the freeze view GET /api/session-freeze/session for
+ * the fallback answers (`taskRef` binding + `frozen`); the record-only
+ * hover faces (queue tier + §4.2 four-piece sub-reasons) died with the FSM
+ * file (core-fact-8); `conversation.composer` elects the frozen read-only
+ * takeover
  * (frozen-open-1123, §3.5 点开形态 — its 5 s freshness watcher retired
  * with the same swap: the summary push drives the publish bridge, zero
  * timer, zero overlay seat); and — since
@@ -14,11 +17,11 @@
  * `sidebar.session.row.trailing` carries the ONE 常驻三态按钮
  * (FsmTriStateButton: 点字形=唤醒 / 点箭头=档位菜单), which replaced BOTH the
  * trailing lamp and the hover-strip dropdown (the action-strip injection is
- * retired; ☀/⚙/🔒 all wear a glyph, §九④ 拍板 ⚙). Absent record or
+ * retired; ☀/⚙/🔒 all wear a glyph, §九④ 拍板 ⚙). Absent row or
  * unreachable endpoint renders nothing (quiet absence). Declares no settings
  * section and binds no Session — the owner share is the row's id only
  * (ui-workspace contract: occupants must not retain the Session).
- * @module @linxin666/dsh-task-fsm/client
+ * @module dsh-session-freeze/client
  */
 
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
@@ -82,7 +85,7 @@ export function apply(ctx: ClientContext): void {
     } catch {
       return () => {}
     }
-  }, 'dsh-task-fsm: dictionaries')
+  }, 'dsh-session-freeze: dictionaries')
 
   try {
     setRuntimeTranslate(ctx.locale.bind(NS) as (key: string) => string)

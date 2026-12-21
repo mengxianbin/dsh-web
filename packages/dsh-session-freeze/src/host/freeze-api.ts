@@ -5,8 +5,8 @@
  *
  * This is the SELF-HELD twin of `freeze-routes.ts`: the legacy half keeps
  * riding fsm's deps bag (store / deriveQueue / dual-form record lookup) under
- * `/api/task-fsm/*` until the client migrates (批3d) and the package dies
- * (批4); this half owns everything it needs — loopback fence, bounded body
+ * `/api/task-fsm/*` until the package dies (批4) — the client moved onto this
+ * half in 批3d —; this half owns everything it needs — loopback fence, bounded body
  * reader and JSON writer come from this package's own sync-shared copies
  * (`./loopback.ts`, `./http.ts`), and the record side of the dual-form key
  * resolution (裁定 B) is replaced by the NATIVE session face:

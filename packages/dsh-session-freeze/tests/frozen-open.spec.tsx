@@ -6,8 +6,10 @@
  * since the 2026-11-29 行尾三态返工 (判据源 = session-fd4344b5 L3468 + 用户
  * 四点令), carries ZERO action buttons: every human state action lives in the
  * row-end three-state gear button (tri-state-button.spec.tsx), and the card
- * keeps only the info + pointer lines. It carries the freeze notice + state
- * snapshot + wake triggers, and the publish bridge drives it through the
+ * keeps only the info + pointer lines. It carries the freeze notice, the
+ * binding line and the wake triggers (L8b 批3d: the record-only state
+ * snapshot + four-piece dl died with the FSM file, core-fact-8), and the
+ * publish bridge drives it through the
  * pending-interaction channel ahead of the ask card.
  * The non-frozen half of the acceptance is selector null + retirement
  * silence: a plain session elects nothing and renders exactly as before.
@@ -46,19 +48,8 @@ function sessionView(mode: 'active' | 'frozen' | 'locked', reason = '等前置�
     found: true,
     view: {
       taskRef: 'content/tech/ai/dsh/tasks.md#demo',
-      state: mode === 'active' ? 'active' : 'deferred',
-      queue:
-        mode === 'active'
-          ? { tier: 'none', reason: 'idle', label: '不入', example: '进行中' }
-          : { tier: 'yellow', reason: 'prereq-unruled', label: '黄', example: '缺前置未裁' },
-      ...(mode === 'active' ? {} : { session: { id: 'session-1', mode, reason } }),
-      subreasons: {
-        what: '等前置：前置任务未终态/未裁定',
-        why: mode === 'active' ? '进行中' : '黄档：缺前置未裁',
-        who: '人',
-        next: '前置终态到达即解冻续跑',
-      },
-      pendingAck: false,
+      session: { id: 'session-1' },
+      ...(mode === 'active' ? {} : { frozen: { mode, reason } }),
     },
   }
 }
@@ -333,17 +324,20 @@ describe('publish bridge (summary push: session-list projection → pending inte
 })
 
 describe('FsmFrozenComposer (打不进字: the readonly snapshot card)', () => {
-  it('renders the freeze notice, reason, state snapshot and wake triggers', async () => {
+  it('renders the freeze notice, reason, binding line and wake triggers', async () => {
     await warmView('frozen')
     const match: FsmFrozenMatch = { sessionId: 'session-1', mode: 'frozen', reason: '等前置：#hibernate-wake-1122 未终态' }
     render(<FsmFrozenComposer matched={match} />)
     const card = screen.getByRole('status')
     expect(card.textContent).toContain('只读快照')
     expect(card.textContent).toContain('等前置：#hibernate-wake-1122 未终态')
-    expect(card.textContent).toContain('任务状态')
+    // L8b 批3d: the binding line survives (taskRef rides the freeze view);
+    // the record-only 任务状态/queue label + four-piece dl died with the FSM file.
+    expect(card.textContent).toContain('content/tech/ai/dsh/tasks.md#demo')
+    expect(card.textContent).not.toContain('任务状态')
     expect(card.textContent).toContain('两触发')
     for (const label of ['等什么', '为什么', '谁', '下一步']) {
-      expect(card.textContent, label).toContain(label)
+      expect(card.textContent, label).not.toContain(label)
     }
   })
 
