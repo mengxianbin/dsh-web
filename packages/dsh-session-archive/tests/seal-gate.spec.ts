@@ -53,13 +53,13 @@ const GREEN_REF = 'content/tech/ai/dsh/tasks.md#gate-green'
 const RED_REF = 'content/tech/ai/dsh/tasks.md#gate-red'
 
 const SRC_BINDINGS = 'GET /api/session.query?ids='
-const SRC_FSM = 'GET /api/task-fsm/state'
+const SRC_BOARD = 'board row (taskRef)'
 const SRC_SAVE = 'scripts/git/save-status.py (repos= cell)'
 const SRC_DEBT = 'scripts/dsh/debt-scan.py --json'
 
 const GREEN_READINGS = {
   contract: { state: 'pass', source: SRC_BINDINGS, note: 'alive-binding' },
-  e8: { state: 'pass', source: SRC_FSM, note: 'e8-done' },
+  e8: { state: 'pass', source: SRC_BOARD, note: 'e8-done' },
   pushed: { state: 'pass', source: SRC_SAVE, note: 'reached-push-lines' },
   debt: { state: 'pass', source: SRC_DEBT, note: 'no-debt-markers' },
 }
@@ -84,9 +84,9 @@ function gateSources(): ReturnType<typeof fixtureSources> {
       'session-red': { taskRef: RED_REF, workspaceId: 'ws-fixture' },
       'session-unknown': null,
     },
-    fsm: {
-      [GREEN_REF]: { state: 'done', history: [{ event: 'E8' }] },
-      [RED_REF]: { state: 'active', history: [] },
+    e8: {
+      [GREEN_REF]: 'done',
+      [RED_REF]: 'not-done',
     },
   })
 }
@@ -113,7 +113,7 @@ describe('POST /seal-check (contract C1) — four-tuple rows', () => {
         detail: '4t-red-e8',
         readings: {
           contract: { state: 'pass', source: SRC_BINDINGS, note: 'alive-binding' },
-          e8: { state: 'fail', source: SRC_FSM, note: 'task-not-done' },
+          e8: { state: 'fail', source: SRC_BOARD, note: 'task-not-done' },
           pushed: { state: 'pass', source: SRC_SAVE, note: 'reached-push-lines' },
           debt: { state: 'pass', source: SRC_DEBT, note: 'no-debt-markers' },
         },
@@ -124,7 +124,7 @@ describe('POST /seal-check (contract C1) — four-tuple rows', () => {
         detail: '4t-unreadable-contract',
         readings: {
           contract: { state: 'unreadable', source: SRC_BINDINGS, note: 'bindings-unreadable' },
-          e8: { state: 'unreadable', source: SRC_FSM, note: 'no-taskref' },
+          e8: { state: 'unreadable', source: SRC_BOARD, note: 'no-taskref' },
           pushed: { state: 'unreadable', source: SRC_SAVE, note: 'no-taskref' },
           debt: { state: 'unreadable', source: SRC_DEBT, note: 'no-root' },
         },
@@ -145,7 +145,7 @@ describe('POST /seal-check (contract C1) — four-tuple rows', () => {
       detail: 'session-not-found',
       readings: {
         contract: { state: 'unreadable', source: 'session lookup', note: 'session-not-found:session-ghost' },
-        e8: { state: 'unreadable', source: SRC_FSM, note: 'not-computed' },
+        e8: { state: 'unreadable', source: SRC_BOARD, note: 'not-computed' },
         pushed: { state: 'unreadable', source: SRC_SAVE, note: 'not-computed' },
         debt: { state: 'unreadable', source: SRC_DEBT, note: 'not-computed' },
       },

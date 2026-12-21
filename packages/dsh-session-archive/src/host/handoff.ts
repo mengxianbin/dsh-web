@@ -374,7 +374,7 @@ function worseVerdict(a: HandoffReading['verdict'], b: HandoffReading['verdict']
 /** Short machine-checkable anchor for a four-tuple `DimReading.source` (§⑦ 数据源列词表). */
 function anchorOf(source: string): string {
   if (source.includes('bindings')) return 'bindings'
-  if (source.includes('task-fsm')) return 'fsm'
+  if (source.includes('board row')) return 'board-row'
   if (source.includes('save-status')) return 'save-status'
   if (source.includes('debt-scan')) return 'debt-scan'
   if (source.includes('transcript+git-log')) return 'grep-presence'

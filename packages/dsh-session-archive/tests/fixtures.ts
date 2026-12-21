@@ -12,7 +12,7 @@ import { zstdCompressSync } from 'node:zlib'
 import { appendPluginRecord, type Session } from '@deepseek-ai/dsh-session'
 import type { LedgerDocument } from '../src/host/ledger.ts'
 import type { InventorySources } from '../src/host/inventory.ts'
-import type { AliveBinding, BindingOutcome, FsmTaskLike, VerdictSources } from '../src/host/archive-verdict.ts'
+import type { AliveBinding, BindingOutcome, VerdictSources } from '../src/host/archive-verdict.ts'
 import { saveHashesOf } from '../src/host/archive-verdict.ts'
 import type { HandoffRunner } from '../src/host/handoff.ts'
 
@@ -416,13 +416,18 @@ export const FIXTURE_SAVE_GREEN = 'SAVE_STATUS=DONE repo=C:/virtual/m-note commi
 export function fixtureSources(spec: {
   /**
    * session → binding: object = alive record, `{kind:'dead'}` = a record that
-   * exists but is not alive (contract red), `undefined` = NO record (FSM
-   * authority decides: fsm-bound or non-task), `null` = unreadable.
+   * exists but is not alive (contract red), `undefined` = NO record (the
+   * third source decides: keyed or non-task), `null` = unreadable.
    * Omitted table = alive for every session.
    */
   bindings?: Record<string, AliveBinding | { readonly kind: 'dead'; readonly taskRef?: string; readonly workspaceId?: string } | undefined | null>
-  /** taskRef → FSM record; `null` = FSM unreadable; omitted = every bound taskRef reads done+E8. */
-  fsm?: Readonly<Record<string, FsmTaskLike>> | null
+  /**
+   * taskRef → E8 board reading (L8b 批3b 换源 = 板行 [x], task-accept 落点);
+   * `null` = board unreadable; omitted = every bound taskRef reads `done`
+   * (row `[x]`), an unbound taskRef reads `missing` — the exact shape the
+   * old FSM-record default produced.
+   */
+  e8?: Readonly<Record<string, 'done' | 'not-done' | 'missing'>> | null
   /** save-status stdout line; `null` = unreadable; omitted = {@link FIXTURE_SAVE_GREEN}. */
   save?: string | null
   /**
@@ -452,16 +457,16 @@ export function fixtureSources(spec: {
   taskRefEvidence?: { readonly transcript?: string | null; readonly commits?: string | null }
   /** workspace root; `null` = unresolvable; omitted = {@link FIXTURE_ROOT}. */
   root?: string | null
-  /** Workspace owner of a session (FSM-fallback root key); omitted = `ws-fixture`. */
+  /** Workspace owner of a session (board-row root key); omitted = `ws-fixture`. */
   owner?: string | undefined | null
 } = {}): VerdictSources {
-  const defaultTasks: Record<string, FsmTaskLike> = {}
+  const defaultE8: Record<string, 'done'> = {}
   if (spec.bindings !== undefined) {
     for (const entry of Object.values(spec.bindings)) {
-      if (entry !== undefined && entry !== null && 'taskRef' in entry && typeof entry.taskRef === 'string') defaultTasks[entry.taskRef] = { state: 'done', history: [{ event: 'E8' }] }
+      if (entry !== undefined && entry !== null && 'taskRef' in entry && typeof entry.taskRef === 'string') defaultE8[entry.taskRef] = 'done'
     }
   } else {
-    defaultTasks[FIXTURE_TASK_REF] = { state: 'done', history: [{ event: 'E8' }] }
+    defaultE8[FIXTURE_TASK_REF] = 'done'
   }
   const root = spec.root === undefined ? FIXTURE_ROOT : spec.root
   const save = spec.save === undefined ? FIXTURE_SAVE_GREEN : spec.save
@@ -484,8 +489,13 @@ export function fixtureSources(spec: {
     workspaceRoot() {
       return root ?? undefined
     },
-    async fsmTasks() {
-      return spec.fsm === undefined ? defaultTasks : spec.fsm
+    async e8State(root: string | undefined, taskRef: string) {
+      // Mirror production: no root = the board cannot be read (fail-closed).
+      if (root === undefined) return null
+      if (spec.e8 === null) return null
+      const table = spec.e8 === undefined ? defaultE8 : spec.e8
+      const outcome = table[taskRef]
+      return outcome === undefined ? ({ kind: 'missing' } as const) : ({ kind: outcome } as const)
     },
     async transcriptTaskRef() {
       const found = spec.taskRefEvidence?.transcript

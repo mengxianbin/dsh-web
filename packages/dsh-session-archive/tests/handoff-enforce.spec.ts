@@ -79,9 +79,9 @@ function gateSources(): ReturnType<typeof fixtureSources> {
       'session-green': { taskRef: GREEN_REF, workspaceId: 'ws-fixture' },
       'session-red': { taskRef: RED_REF, workspaceId: 'ws-fixture' },
     },
-    fsm: {
-      [GREEN_REF]: { state: 'done', history: [{ event: 'E8' }] },
-      [RED_REF]: { state: 'active', history: [] },
+    e8: {
+      [GREEN_REF]: 'done',
+      [RED_REF]: 'not-done',
     },
   })
 }

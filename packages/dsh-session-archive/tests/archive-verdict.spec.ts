@@ -4,8 +4,8 @@
  * - fold semantics per dimension (pass / fail / unreadable, fail precedence),
  * - the machine readings behind each dimension (the board-row task commit
  *   axis feeding save-status `repos=` cell + debt-scan count/error shapes —
- *   案 B archive-lamp-head-drift-1212, never the workspace HEAD; FSM done+E8,
- *   alive binding),
+ *   案 B archive-lamp-head-drift-1212, never the workspace HEAD; board row
+ *   `[x]` (E8, L8b 批3b 换源), alive binding),
  * - fail-closed at the REST gate: ANY dimension unreadable ⇒ the id refuses
  *   with `seal-required` + the UNKNOWN grouping and NOTHING is written,
  * - two-leg consistency (seal-lamp-consistency-1114): the C1 pull route and
@@ -98,29 +98,29 @@ describe('foldFourTuple — fail precedence, then unreadable, then green', () =>
 })
 
 describe('computeFourTuple — the four machine readings', () => {
-  it('operator reads an alive binding + FSM done&E8 + reached push lines + zero debt as DONE', async () => {
+  it('operator reads an alive binding + board row [x] + reached push lines + zero debt as DONE', async () => {
     const result = await verdict(bindingsFor(SID))
     expect(result.verdict).toBe('DONE')
     expect(result.detail).toBe('4t-pass')
     expect(result.readings).toEqual({
       contract: { state: 'pass', source: 'GET /api/session.query?ids=', note: 'alive-binding' },
-      e8: { state: 'pass', source: 'GET /api/task-fsm/state', note: 'e8-done' },
+      e8: { state: 'pass', source: 'board row (taskRef)', note: 'e8-done' },
       pushed: { state: 'pass', source: 'scripts/git/save-status.py (repos= cell)', note: 'reached-push-lines' },
       debt: { state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'no-debt-markers' },
     })
   })
 
-  it('operator reads no dispatch record AND no FSM record as a non-task session — 纯查询会话不再要哨兵', async () => {
+  it('operator reads no dispatch record AND no third-source hit as a non-task session — 纯查询会话不再要哨兵', async () => {
     // 子任务A ③ / 机检 A-3: a pure query/test chat was never dispatched, so
     // it carries no contract, no task and no save chain — demanding a save
     // sentinel (old transcript judge) or a回约 (first four-tuple cut) both
-    // mis-blocked it. Both authoritative sources readable + no match =
+    // mis-blocked it. No binding record + third source readable and empty =
     // definitive non-task: vacuous pass, detail `4t-non-task`.
-    const result = await verdict(fixtureSources({ bindings: { [SID]: undefined }, fsm: {} }))
+    const result = await verdict(fixtureSources({ bindings: { [SID]: undefined } }))
     expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-non-task' }))
     expect(result.readings).toEqual({
       contract: { state: 'pass', source: 'GET /api/session.query?ids=', note: 'non-task-session' },
-      e8: { state: 'pass', source: 'GET /api/task-fsm/state', note: 'not-applicable' },
+      e8: { state: 'pass', source: 'board row (taskRef)', note: 'not-applicable' },
       pushed: { state: 'pass', source: 'scripts/git/save-status.py (repos= cell)', note: 'not-applicable' },
       debt: { state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'not-applicable' },
     })
@@ -129,35 +129,37 @@ describe('computeFourTuple — the four machine readings', () => {
   it('operator reads a present-but-dead binding record as a red contract dim (该拦的仍要拦)', async () => {
     const result = await verdict(fixtureSources({
       bindings: { [SID]: { kind: 'dead', taskRef: REF, workspaceId: 'ws-1' } },
-      fsm: { [REF]: { state: 'done', history: [{ event: 'E8' }] } },
     }))
     expect(result).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-contract' }))
     expect(result.readings.contract.note).toBe('binding-not-alive')
   })
 
-  it('operator falls back to the FSM binding authority when the quick-ledger has no record', async () => {
-    // #bindings-retire-1126: the dispatch quick-ledger is half-retired
-    // (EPERM append misses) — a session the FSM plainly binds must still be
-    // judged as bound, not mis-blocked `no-alive-binding` (11-27/28 误拦面②).
-    const fsmBound = {
-      [REF]: { state: 'active', history: [], session: { id: SID } },
-    }
-    const bound = await verdict(fixtureSources({ bindings: { [SID]: undefined }, fsm: fsmBound }))
-    expect(bound.readings.contract).toEqual({ state: 'pass', source: 'GET /api/task-fsm/state', note: 'fsm-bound' })
-    // …and the task dims still key on that record: an active task is NOT done → red e8.
-    expect(bound).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-e8' }))
-
-    const done = await verdict(fixtureSources({
+  it('operator keys a record-less session through the third source (FSM binding fallback retired, L8b 批3b)', async () => {
+    // #bindings-retire-1126 误拦面② had the FSM authority catch sessions the
+    // quick-ledger missed; with dsh-task-fsm 下线 the transcript grep is that
+    // net — a session whose transcript carries a taskRef is judged bound on
+    // the third source, not mis-blocked `no-alive-binding`.
+    const bound = await verdict(fixtureSources({
       bindings: { [SID]: undefined },
-      fsm: { [REF]: { state: 'done', history: [{ event: 'E8' }], session: { id: SID } } },
+      taskRefEvidence: { transcript: REF },
+      e8: { [REF]: 'done' },
     }))
-    expect(done).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-pass' }))
+    expect(bound.readings.contract).toEqual({ state: 'pass', source: 'transcript+git-log taskRef grep', note: 'transcript-taskref' })
+    // …and the task dims still key on that taskRef (board row [x] → green).
+    expect(bound).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-pass' }))
 
-    // Fail-closed: no record anywhere AND the authority unreadable → UNKNOWN,
-    // never a silent non-task pass.
-    const unreadable = await verdict(fixtureSources({ bindings: { [SID]: undefined }, fsm: null }))
+    const notDone = await verdict(fixtureSources({
+      bindings: { [SID]: undefined },
+      taskRefEvidence: { transcript: REF },
+      e8: { [REF]: 'not-done' },
+    }))
+    expect(notDone).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-e8' }))
+
+    // Fail-closed: no record anywhere AND a third-source leg unreadable →
+    // UNKNOWN, never a silent non-task pass.
+    const unreadable = await verdict(fixtureSources({ bindings: { [SID]: undefined }, taskRefEvidence: { transcript: null } }))
     expect(unreadable).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-contract' }))
-    expect(unreadable.readings.contract.note).toBe('fsm-unreadable')
+    expect(unreadable.readings.contract.note).toBe('third-source-unreadable')
   })
 
   it('operator reads an unreadable bindings source as UNKNOWN (查不清即拦)', async () => {
@@ -166,22 +168,19 @@ describe('computeFourTuple — the four machine readings', () => {
     expect(result.readings.contract.note).toBe('bindings-unreadable')
   })
 
-  it('operator folds FSM state and history into the E8 dim', async () => {
+  it('operator folds the board row into the E8 dim (L8b 批3b 换源)', async () => {
     const base = { bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } } }
-    const missing = await verdict(fixtureSources({ ...base, fsm: {} }))
+    const missing = await verdict(fixtureSources({ ...base, e8: {} }))
     expect(missing).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-e8' }))
     expect(missing.readings.e8.note).toBe('task-missing')
 
-    const active = await verdict(fixtureSources({ ...base, fsm: { [REF]: { state: 'active', history: [] } } }))
+    const active = await verdict(fixtureSources({ ...base, e8: { [REF]: 'not-done' } }))
     expect(active).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-e8' }))
     expect(active.readings.e8.note).toBe('task-not-done')
 
-    const noE8 = await verdict(fixtureSources({ ...base, fsm: { [REF]: { state: 'done', history: [{ event: 'E7' }] } } }))
-    expect(noE8).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-e8' }))
-    expect(noE8.readings.e8.note).toBe('no-e8-event')
-
-    const unreadable = await verdict(fixtureSources({ ...base, fsm: null }))
+    const unreadable = await verdict(fixtureSources({ ...base, e8: null }))
     expect(unreadable).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-e8' }))
+    expect(unreadable.readings.e8.note).toBe('board-unreadable')
   })
 
   it('operator reads the save-status repos= cell into the pushed dim', async () => {
@@ -231,9 +230,12 @@ describe('computeFourTuple — the four machine readings', () => {
     expect(spawnFailed.readings.debt.note).toBe('debt-scan-unreadable')
   })
 
-  it('operator reads an unresolvable workspace root as unreadable for both script legs', async () => {
+  it('operator reads an unresolvable workspace root as unreadable for the board row and both script legs', async () => {
+    // L8b 批3b: the E8 board read rides the same root as the script legs, so
+    // a dead root now folds e8 first (fold order contract → e8 → pushed → debt).
     const result = await verdict(fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } }, root: null }))
-    expect(result).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-pushed' }))
+    expect(result).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-e8' }))
+    expect(result.readings.e8.note).toBe('board-unreadable')
     expect(result.readings.pushed.note).toBe('no-root')
     expect(result.readings.debt.note).toBe('no-root')
   })
@@ -251,7 +253,7 @@ describe('computeFourTuple — the four machine readings', () => {
 describe('POST /seal-check + POST /archive — fail-closed, any dim unreadable', () => {
   const dims: Array<{ dim: 'contract' | 'e8' | 'pushed' | 'debt'; detail: string; spec: Parameters<typeof fixtureSources>[0] }> = [
     { dim: 'contract', detail: '4t-unreadable-contract', spec: { bindings: { [SID]: null } } },
-    { dim: 'e8', detail: '4t-unreadable-e8', spec: { bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } }, fsm: null } },
+    { dim: 'e8', detail: '4t-unreadable-e8', spec: { bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } }, e8: null } },
     { dim: 'pushed', detail: '4t-unreadable-pushed', spec: { bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } }, save: null } },
     { dim: 'debt', detail: '4t-unreadable-debt', spec: { bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } }, debt: null } },
   ]
@@ -298,7 +300,7 @@ describe('POST /seal-check + POST /archive — fail-closed, any dim unreadable',
     const host = createFakeHost({ feedItems: [{ sessionId: SID, updatedAt: 1 }], persistedIds: [SID] })
     const red = new ArchiveService(fakeContext(host) as never, {
       dshHome: host.home,
-      verdictSources: fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } }, fsm: { [REF]: { state: 'active', history: [] } } }),
+      verdictSources: fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } }, e8: { [REF]: 'not-done' } }),
     })
     const { server, url } = await startServer(makeArchiveRoutes(red))
     servers.push(server)
@@ -316,7 +318,7 @@ describe('POST /seal-check + POST /archive — fail-closed, any dim unreadable',
     const host = createFakeHost({ feedItems: [{ sessionId: SID, updatedAt: 1 }], persistedIds: [SID] })
     const service = new ArchiveService(fakeContext(host) as never, {
       dshHome: host.home,
-      verdictSources: fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } }, fsm: {} }),
+      verdictSources: fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } }, e8: {} }),
     })
     const { server, url } = await startServer(makeArchiveRoutes(service))
     servers.push(server)
@@ -413,7 +415,7 @@ describe('two-leg consistency — C1 pull route and turn/end Host push leg', () 
 })
 
 describe('per-request source dedup — one fetch/scan per request, never across', () => {
-  it('operator pays one FSM fetch and one debt scan for a three-id seal-check', async () => {
+  it('operator pays one board-row E8 read and one debt scan for a three-id seal-check', async () => {
     const host = createFakeHost({
       feedItems: ['a', 'b', 'c'].map((n) => ({ sessionId: `session-${n}`, updatedAt: 1 })),
       persistedIds: ['session-a', 'session-b', 'session-c'],
@@ -425,24 +427,24 @@ describe('per-request source dedup — one fetch/scan per request, never across'
         'session-c': { taskRef: REF, workspaceId: 'ws-1' },
       },
     })
-    const fsmSpy = vi.fn(() => inner.fsmTasks())
+    const e8Spy = vi.fn((root: string | undefined, taskRef: string) => inner.e8State(root, taskRef))
     const debtSpy = vi.fn(() => inner.debtScan(FIXTURE_ROOT, []))
     const bindingSpy = vi.fn((id: string) => inner.binding(id))
     const service = new ArchiveService(fakeContext(host) as never, {
       dshHome: host.home,
-      verdictSources: { ...inner, binding: bindingSpy, fsmTasks: fsmSpy, debtScan: debtSpy },
+      verdictSources: { ...inner, binding: bindingSpy, e8State: e8Spy, debtScan: debtSpy },
     })
 
     const rows = await service.sealCheck(['session-a', 'session-b', 'session-c'])
     expect(rows.map((row) => row.verdict)).toEqual(['DONE', 'DONE', 'DONE'])
-    // Bindings key per session (the taskRef differs per session by design);
-    // the shared legs dedup to one call across the whole request.
+    // Bindings key per session; the shared legs (one board row for the shared
+    // taskRef, one debt scan) dedup to one call across the whole request.
     expect(bindingSpy).toHaveBeenCalledTimes(3)
-    expect(fsmSpy).toHaveBeenCalledTimes(1)
+    expect(e8Spy).toHaveBeenCalledTimes(1)
     expect(debtSpy).toHaveBeenCalledTimes(1)
     // And the next request recomputes: no cross-request cache exists.
     await service.sealCheck(['session-a'])
-    expect(fsmSpy).toHaveBeenCalledTimes(2)
+    expect(e8Spy).toHaveBeenCalledTimes(2)
   })
 })
 
@@ -460,7 +462,7 @@ describe('machine check A-2 — 判定锚在结构化信号，不在转录哨兵
   it('operator judges a closed-out session DONE even though its transcript carries no sentinel line text', async () => {
     // Given a session whose transcript would trip the OLD text anchor
     // (SAVE_TRACE/WORK_TRACE grep → UNSEALED) but whose structured sources
-    // all read green (FSM done+E8, save-status repos= green, zero debt)
+    // all read green (board row [x], save-status repos= green, zero debt)
     const host = createFakeHost({ feedItems: [{ sessionId: SID, updatedAt: 1 }], persistedIds: [SID] })
     const transcriptDir = dirname(writeTranscript(host, SID, CLOSED_OUT_NO_SENTINEL))
     const service = transcriptService(host, bindingsFor(SID))
@@ -484,7 +486,7 @@ describe('machine check A-2 — 判定锚在结构化信号，不在转录哨兵
     writeTranscript(host, SID, CLOSED_OUT_NO_SENTINEL)
     const service = transcriptService(host, fixtureSources({
       bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } },
-      fsm: { [REF]: { state: 'active', history: [] } },
+      e8: { [REF]: 'not-done' },
     }))
     const rows = await service.sealCheck([SID])
     expect(rows[0]).toEqual(expect.objectContaining({ id: SID, verdict: 'UNSEALED', detail: '4t-red-e8' }))
@@ -492,9 +494,9 @@ describe('machine check A-2 — 判定锚在结构化信号，不在转录哨兵
   })
 
   it('operator archives a non-task session through the gate without any sentinel (机检 A-3 route leg)', async () => {
-    // Given a pure query/test session (no dispatch record, no FSM record)
+    // Given a pure query/test session (no dispatch record, no third-source hit)
     const host = createFakeHost({ feedItems: [{ sessionId: SID, updatedAt: 1 }], persistedIds: [SID] })
-    const service = transcriptService(host, fixtureSources({ bindings: { [SID]: undefined }, fsm: {} }))
+    const service = transcriptService(host, fixtureSources({ bindings: { [SID]: undefined } }))
     const { server, url } = await startServer(makeArchiveRoutes(service))
     servers.push(server)
 
@@ -510,20 +512,20 @@ describe('machine check A-2 — 判定锚在结构化信号，不在转录哨兵
   })
 })
 
-describe('third source — neither source knows ⇒ grep transcript + git commits for a taskRef (archive-gate-fakegreen-1203 裁定 C)', () => {
-  it('operator walks the four dims when the transcript carries a taskRef (双源皆无不判 nonTask)', async () => {
-    // Given a session both authoritative sources forget, whose transcript
+describe('third source — no binding record ⇒ grep transcript + git commits for a taskRef (archive-gate-fakegreen-1203 裁定 C)', () => {
+  it('operator walks the four dims when the transcript carries a taskRef (原生无记录不判 nonTask)', async () => {
+    // Given a session the native face forgets, whose transcript
     // still names its task (读数: 近 100 次归档双源皆无 = 49，转录现存 20 例
     // 20/20 含 taskRef — the population this fixture pins).
     const sources = fixtureSources({
       bindings: { [SID]: undefined },
-      fsm: {},
       taskRefEvidence: { transcript: REF },
     })
     // When the verdict is computed
     const result = await verdict(sources)
     // Then it is NOT a non-task pass: contract reads the third source and the
-    // four dims judge it normally (the FSM has no record → task-missing red).
+    // four dims judge it normally (no board row for the grepped taskRef →
+    // task-missing red).
     expect(result.detail).not.toBe('4t-non-task')
     expect(result.readings.contract).toEqual({ state: 'pass', source: 'transcript+git-log taskRef grep', note: 'transcript-taskref' })
     expect(result).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-e8' }))
@@ -536,7 +538,6 @@ describe('third source — neither source knows ⇒ grep transcript + git commit
     // Given a lost transcript but a commit message that names the task
     const result = await verdict(fixtureSources({
       bindings: { [SID]: undefined },
-      fsm: {},
       taskRefEvidence: { commits: REF },
     }))
     // Then the git leg's hit walks the same four dims
@@ -546,7 +547,7 @@ describe('third source — neither source knows ⇒ grep transcript + git commit
 
   it('operator declares non-task only when both third-source legs read clean and find nothing (三源皆无)', async () => {
     // Given both legs definitively answer `none` (fixture default)
-    const result = await verdict(fixtureSources({ bindings: { [SID]: undefined }, fsm: {}, taskRefEvidence: {} }))
+    const result = await verdict(fixtureSources({ bindings: { [SID]: undefined }, taskRefEvidence: {} }))
     // Then the A-3 vacuous pass still lands — the fix narrows, never widens
     expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-non-task' }))
     expect(result.readings.contract.note).toBe('non-task-session')
@@ -556,7 +557,6 @@ describe('third source — neither source knows ⇒ grep transcript + git commit
     // Given an unreadable transcript
     const transcriptDown = await verdict(fixtureSources({
       bindings: { [SID]: undefined },
-      fsm: {},
       taskRefEvidence: { transcript: null },
     }))
     // Then the contract dim folds to UNKNOWN, never a pass
@@ -566,14 +566,13 @@ describe('third source — neither source knows ⇒ grep transcript + git commit
     // Transcript clean, but the git leg cannot answer (not a repo / spawn failure)
     const commitsDown = await verdict(fixtureSources({
       bindings: { [SID]: undefined },
-      fsm: {},
       taskRefEvidence: { commits: null },
     }))
     expect(commitsDown).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-contract' }))
     expect(commitsDown.readings.contract.note).toBe('third-source-unreadable')
 
     // …and with no workspace root the git leg cannot even run → same fail-closed
-    const noRoot = await verdict(fixtureSources({ bindings: { [SID]: undefined }, fsm: {}, owner: null }))
+    const noRoot = await verdict(fixtureSources({ bindings: { [SID]: undefined }, owner: null }))
     expect(noRoot).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-contract' }))
     expect(noRoot.readings.contract.note).toBe('third-source-unreadable')
   })
@@ -698,7 +697,7 @@ describe('production third-source legs — real transcript files and real git re
     expect(await plain.transcriptTaskRef(SID)).toEqual({ kind: 'none' })
     // The gate composed on that clean `none` still lands the A-3 non-task pass.
     const gated = await computeFourTuple(SID, {
-      ...fixtureSources({ bindings: { [SID]: undefined }, fsm: {} }),
+      ...fixtureSources({ bindings: { [SID]: undefined } }),
       transcriptTaskRef: plain.transcriptTaskRef,
     })
     expect(gated).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-non-task' }))
@@ -719,7 +718,7 @@ describe('production third-source legs — real transcript files and real git re
     expect(await prod.transcriptTaskRef(SID)).toBeNull()
     // Through the gate: contract folds to UNKNOWN (查不清即拦).
     const result = await computeFourTuple(SID, {
-      ...fixtureSources({ bindings: { [SID]: undefined }, fsm: {} }),
+      ...fixtureSources({ bindings: { [SID]: undefined } }),
       transcriptTaskRef: prod.transcriptTaskRef,
     })
     expect(result).toEqual(expect.objectContaining({ verdict: 'UNKNOWN', detail: '4t-unreadable-contract' }))
@@ -1243,7 +1242,7 @@ describe('production binding leg — native face ?ids= mapping (bindings-retire-
     expect(await prod.binding(SID)).toEqual({ kind: 'dead', taskRef: NATIVE_REF, workspaceId: 'ws-native' })
   })
 
-  it('none: taskRef null (write side not landed) and row absent both fall to the FSM leg', async () => {
+  it('none: taskRef null (write side not landed) and row absent both fall to the third source', async () => {
     expect(await nativeProd([nativeRow({ taskRef: null })]).binding(SID)).toEqual({ kind: 'none' })
     expect(await nativeProd([]).binding(SID)).toEqual({ kind: 'none' })
   })
@@ -1274,9 +1273,9 @@ describe('production binding leg — native face ?ids= mapping (bindings-retire-
   // Verdict-level four states (方案档 §六.1 夹具): the fold around the migrated leg.
   async function verdictWith(
     prod: ReturnType<typeof createVerdictSources>,
-    fsm: NonNullable<Parameters<typeof fixtureSources>[0]>['fsm'] = { [NATIVE_REF]: { state: 'done', history: [{ event: 'E8' }] } },
+    e8: NonNullable<Parameters<typeof fixtureSources>[0]>['e8'] = { [NATIVE_REF]: 'done' },
   ) {
-    return computeFourTuple(SID, { ...fixtureSources({ fsm }), binding: prod.binding })
+    return computeFourTuple(SID, { ...fixtureSources({ e8 }), binding: prod.binding })
   }
 
   it('verdict: alive row → pass / alive-binding with the new source label', async () => {
@@ -1291,7 +1290,7 @@ describe('production binding leg — native face ?ids= mapping (bindings-retire-
     expect(result.verdict).toBe('UNSEALED')
   })
 
-  it('verdict: taskRef null → FSM leg → clean third source → 4t-non-task (待钉点1 反例防线)', async () => {
+  it('verdict: taskRef null → third source clean → 4t-non-task (待钉点1 反例防线)', async () => {
     const result = await verdictWith(nativeProd([nativeRow({ taskRef: null })]))
     expect(result).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-non-task' }))
   })

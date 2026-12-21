@@ -26,11 +26,8 @@
  *    row ∧ `taskRef` ∧ ¬archived = pass, archived = red
  *    `binding-not-alive`). Two triage分流 land here (archive-reliable-managed-
  *    1128 子任务A ③): **no binding record** (row absent, or the row's
- *    `taskRef: null` — the write side lands with the migration单), so a
- *    session with NO record falls back to the **FSM binding authority** (a
- *    record whose `session.id` matches — `m-note task-status.py tri_source`
- *    「活」改由 FSM 记录自答); and a session neither source knows is checked
- *    against the **third source** before any non-task verdict
+ *    `taskRef: null`) goes straight to the **third source** before any
+ *    non-task verdict
  *    (archive-gate-fakegreen-1203, 裁定 C): the long-lived evidence is grepped
  *    for a taskRef — the session transcript first, then the workspace's git
  *    commit messages. Either leg unreadable ⇒ contract `unreadable` (UNKNOWN
@@ -42,16 +39,25 @@
  *    sentinel it can never produce (子任务A ③, 机检 A-3). The whole point of
  *    the third source: absence of a binding record (now read from the native
  *    face `session.query`, which retired the quick-ledger
- *    #bindings-retire-1126) or the rotating FSM (#fsm-retention-1202) proves
- *    nothing — 「有任务但双源记录丢了」must not be archived away as a
- *    non-task (handoff-design-1202 §2 铁律1 投影禁独立置绿). The activity half of 回合约态（无 active turn/job）stays
+ *    #bindings-retire-1126) proves nothing — 「有任务但双源记录丢了」must not be
+ *    archived away as a non-task (handoff-design-1202 §2 铁律1 投影禁独立置绿).
+ *    The FSM binding-authority fallback (a record whose `session.id` matches)
+ *    retired with dsh-task-fsm (L8b 批3b): the transcript leg below is exactly
+ *    the net that fallback existed for — a legacy session's first message
+ *    carries its taskRef, so the grep keys it identically. The activity half of 回合约态（无 active turn/job）stays
  *    on its existing legs, which the task book lists as this dimension's
  *    sources too: the `janitor.ts:913-918` running skip (auto cycles), the
  *    C′ activity waterfall + harness `archiveOne` 活动性拒 (archive time),
  *    and the lamp's client-side running short-circuit — folding `running`
  *    into the verdict here would preempt that waterfall and dead-leg it.
- * 2. 验收E8 — `GET /api/task-fsm/state`: record `state === 'done'` ∧
- *    `history` contains the `E8` event (Q4 粒度; readings 不落账另立单).
+ * 2. 验收E8 — the task's **board row** (L8b 批3b 换源; FSM `GET
+ *    /api/task-fsm/state` retired with dsh-task-fsm): `taskRef` =
+ *    `<board.md>#<slug>` → the row located in that file reads `- [x]` =
+ *    accepted (`e8-done`), a located row in any other state =
+ *    `task-not-done`, no located row = `task-missing`. The source is the
+ *    post-L1 task-accept landing point (task-accept.mjs: E8 POST 退役、终态 =
+ *    ⑤板行 [x] + 【验收闸】随注; 「E8 记录新家 = 板行」slot-link-check.py:205)
+ *    (Q4 粒度; readings 不落账另立单).
  * 3. 产出入仓 — m-note `scripts/git/save-status.py` stdout, parsed at the
  *    machine `repos=` cell (§2.1 机器可读形态 = stdout 解析, chosen over a
  *    new `--json` flag so save-status.py itself stays untouched — rationale
@@ -140,8 +146,8 @@ export interface AliveBinding {
  * The binding source's answer for one session (archive-reliable-managed-1128
  * 子任务A ③): `alive` = a live record (contract pass), `dead` = a record
  * exists but its session is not alive (contract red `binding-not-alive`),
- * `none` = the native face has no binding record (row absent or `taskRef: null`) → the FSM authority is
- * consulted next; `null` (read failure) stays fail-closed UNKNOWN.
+ * `none` = the native face has no binding record (row absent or `taskRef: null`) → the third source
+ * (transcript/git grep) decides next; `null` (read failure) stays fail-closed UNKNOWN.
  */
 export type BindingOutcome =
   | (AliveBinding & { readonly kind: 'alive' })
@@ -160,13 +166,16 @@ export type TaskRefEvidence =
   | { readonly kind: 'found'; readonly taskRef: string }
   | { readonly kind: 'none' }
 
-/** Structural view of one FSM task record (only the fields the E8 dim and the binding fallback read). */
-export interface FsmTaskLike {
-  readonly state?: unknown
-  readonly history?: readonly { readonly event?: unknown }[]
-  /** Session node of the record (binding-authority fallback: `session.id` match). */
-  readonly session?: { readonly id?: unknown }
-}
+/**
+ * The E8 board-row reading (L8b 批3b 换源): `done` = the located row reads
+ * `- [x]` (accepted — task-accept's post-L1 landing point), `not-done` = a
+ * row was located in any other state, `missing` = the board read clean but
+ * no row is located for this taskRef. Read failure is `null` (separate).
+ */
+export type E8StateOutcome =
+  | { readonly kind: 'done' }
+  | { readonly kind: 'not-done' }
+  | { readonly kind: 'missing' }
 
 /**
  * The injectable source surface of the four-tuple. Production wires
@@ -176,9 +185,8 @@ export interface FsmTaskLike {
  * Read-failure conventions: `null` = the source could not be read
  * (unreadable → fail-closed); `{kind:'none'}` from {@link VerdictSources.binding}
  * = read fine, the native face has no binding record (a definitive answer, not a
- * read failure — the FSM authority decides next whether the session is
- * fsm-bound, and the third source (`transcriptTaskRef` / `commitTaskRef`)
- * decides whether a session neither source knows is really non-task).
+ * read failure — the third source (`transcriptTaskRef` / `commitTaskRef`)
+ * decides whether a session without a record is really non-task).
  */
 export interface VerdictSources {
   /** Dispatch binding for a session: `null` unreadable, `none` no record. */
@@ -186,15 +194,21 @@ export interface VerdictSources {
   /**
    * Workspace id that owns a session (registry `sessionIds` account) — the
    * root key the binding record itself leans on (the native face has no
-   * `workspaceId` column) and the FSM-fallback binding's fallback key.
+   * `workspaceId` column) and the board-row root key below.
    * `null` unreadable, `undefined` = no owner (both fold to `no-root`
    * unreadable below — fail-closed, never a silent pass).
    */
   workspaceOf(sessionId: string): string | undefined | null
   /** Filesystem root of a workspace (registry path) for the script legs. */
   workspaceRoot(workspaceId: string): string | undefined
-  /** FSM task records keyed by taskRef; `null` unreadable. */
-  fsmTasks(): Promise<Readonly<Record<string, FsmTaskLike>> | null>
+  /**
+   * 验收E8 source (L8b 批3b 换源 = 板行): the task's board-row reading —
+   * `done` (row `- [x]` = accepted), `not-done` (row located, other state),
+   * `missing` (board read clean, no row located for this taskRef);
+   * `null` = the board could not be read (root unresolvable / file unreadable /
+   * taskRef carries no `#` path) → unreadable → fail-closed UNKNOWN.
+   */
+  e8State(root: string | undefined, taskRef: string): Promise<E8StateOutcome | null>
   /**
    * Third source leg 1 (裁定 C): first taskRef in the session transcript.
    * `null` = the transcript could not be read (unreadable → fail-closed).
@@ -284,7 +298,7 @@ function dim(state: DimState, source: string, note: string): DimReading {
 }
 
 const SRC_SESSION_QUERY = 'GET /api/session.query?ids='
-const SRC_FSM = 'GET /api/task-fsm/state'
+const SRC_BOARD = 'board row (taskRef)'
 const SRC_SAVE = 'scripts/git/save-status.py (repos= cell)'
 const SRC_DEBT = 'scripts/dsh/debt-scan.py --json'
 const SRC_THIRD = 'transcript+git-log taskRef grep'
@@ -567,29 +581,6 @@ export function foldFourTuple(readings: FourTuple): { verdict: SealVerdict; deta
 }
 
 /**
- * The FSM record bound to one session (binding-authority fallback): any
- * record whose `session.id` matches canonically. A live (non-terminal)
- * contract wins over a terminal one, so a rebound session answers with its
- * current task instead of a stale done/cancelled record; among equals the
- * first in taskRef order decides (deterministic).
- * @param tasks - FSM records keyed by taskRef (readable by construction).
- * @param id - the session id being judged.
- * @returns the bound taskRef, or `undefined` when the FSM knows no record for it.
- */
-function sessionRecordOf(tasks: Readonly<Record<string, FsmTaskLike>>, id: string): { readonly taskRef: string } | undefined {
-  const wanted = canonicalSessionId(id)
-  let terminal: string | undefined
-  for (const [taskRef, record] of Object.entries(tasks)) {
-    const sid = record.session?.id
-    if (typeof sid !== 'string' || sid === '') continue
-    if (canonicalSessionId(sid) !== wanted) continue
-    if (record.state !== 'done' && record.state !== 'cancelled') return { taskRef }
-    terminal ??= taskRef
-  }
-  return terminal === undefined ? undefined : { taskRef: terminal }
-}
-
-/**
  * Compute the four-tuple for one session.
  * @param id - canonical session id.
  * @param sources - the injectable dimension sources.
@@ -601,15 +592,10 @@ export async function computeFourTuple(
   sources: VerdictSources,
   memo?: VerdictMemo,
 ): Promise<ArchiveVerdict> {
-  // The FSM state fetch starts together with the binding lookup
-  // (archive-stall-fix-1209 追加, the optional parallel leg): both are
-  // loopback GETs, the per-request memo still dedups this promise to one
-  // fetch per request, and the binding-authority branch and the e8 dim both
-  // reuse the exact promise below. A row that reaches neither (binding
-  // unreadable) pays one discarded fetch at most.
-  const fsmPromise = guarded(() => memoized(memo, 'fsm', () => sources.fsmTasks()))
-  // -- dim 1: 回合约态 — binding record → FSM authority → non-task 分流 ----
-  // (activity legs stay external; the two误拦分流 land here, see module doc)
+  // -- dim 1: 回合约态 — binding record → third source 分流 -----------------
+  // (activity legs stay external; the two误拦分流 land here, see module doc.
+  //  L8b 批3b: the FSM binding-authority fallback is gone — `none` walks the
+  //  third source directly, which is the net that fallback existed for.)
   let binding: BindingOutcome | null
   binding = await guarded(() => memoized(memo, `binding:${id}`, () => sources.binding(id)))
   let contract: DimReading
@@ -630,130 +616,110 @@ export async function computeFourTuple(
     contract = dim('fail', SRC_SESSION_QUERY, 'binding-not-alive')
   } else {
     // No native-face binding record (row absent or `taskRef: null`), so
-    // absence proves nothing — the FSM is the binding authority and decides next.
-    const tasks = await fsmPromise
-    const hit = tasks === null ? undefined : sessionRecordOf(tasks, id)
-    if (tasks === null) {
-      // Can't prove non-task without the authority: fail-closed UNKNOWN.
-      contract = dim('unreadable', SRC_FSM, 'fsm-unreadable')
-    } else if (hit !== undefined) {
-      taskRef = hit.taskRef
-      contract = dim('pass', SRC_FSM, 'fsm-bound')
+    // absence proves nothing — NOT yet a non-task verdict. The native face
+    // only carries bindings its write side has landed, so its absence alone
+    // proves nothing: the third source (裁定 C, archive-gate-fakegreen-1203)
+    // greps the long-lived evidence for a taskRef — the session transcript
+    // first, then the workspace's git commit messages. Either leg unreadable
+    // ⇒ fail-closed UNKNOWN (查不清即拦, 宁误拦不误放 — availability④); a hit ⇒
+    // the session IS a task, keyed on that taskRef, and falls through to the
+    // normal four dims; only both legs read clean AND empty ⇒ definitive
+    // non-task (pure query/test chat, never dispatched) — vacuous pass, never
+    // a sentinel demand it can never produce (子任务A ③, 机检 A-3).
+    // The git leg's root resolves FIRST (its try/catch face unchanged: any
+    // throw → `undefined` = the git leg cannot run), so both legs can start
+    // together.
+    let thirdRoot: string | undefined
+    try {
+      const owner = sources.workspaceOf(id)
+      thirdRoot = owner === undefined || owner === null ? undefined : sources.workspaceRoot(owner)
+    } catch {
+      thirdRoot = undefined
+    }
+    // Both legs start before either is awaited (archive-stall-fix-1209
+    // 追加): the transcript decode ∥ the `git log` full-history dump
+    // (1.876s / 2.4MB / 61k lines measured on m-note). A transcript hit
+    // never waits for git — the dropped promise is a spawned child that
+    // runs white without touching the event loop or this request; a clean
+    // transcript awaits it and every judgement after is byte-identical;
+    // either leg unreadable still folds fail-closed. Only the START moved:
+    // no `--grep` prefilter, no memo across requests (门=现算).
+    const transcriptPromise = guarded(() =>
+      memoized(memo, `taskref-transcript:${id}`, () => sources.transcriptTaskRef(id)))
+    const commitsPromise = thirdRoot === undefined
+      ? null
+      : guarded(() => memoized(memo, `taskref-commits:${thirdRoot as string}`, () => sources.commitTaskRef(thirdRoot as string)))
+    const transcript = await transcriptPromise
+    let evidence: { readonly taskRef: string; readonly note: string } | undefined
+    let unreadable = transcript === null
+    if (transcript !== null && transcript.kind === 'found') {
+      evidence = { taskRef: transcript.taskRef, note: 'transcript-taskref' }
+      // `commitsPromise` (started above) is dropped here on purpose: a hit
+      // on the first leg decides, the un-awaited git run costs nothing.
+    } else if (transcript !== null) {
+      // Transcript leg read clean with no hit: the git-commit leg decides.
+      if (commitsPromise === null) {
+        // No root = the git leg cannot run: absence is unprovable.
+        unreadable = true
+      } else {
+        const commits = await commitsPromise
+        if (commits === null) unreadable = true
+        else if (commits.kind === 'found') evidence = { taskRef: commits.taskRef, note: 'commit-taskref' }
+      }
+    }
+    if (unreadable) {
+      contract = dim('unreadable', SRC_THIRD, 'third-source-unreadable')
+    } else if (evidence !== undefined) {
+      taskRef = evidence.taskRef
+      contract = dim('pass', SRC_THIRD, evidence.note)
       try {
         workspaceId = sources.workspaceOf(id) ?? undefined
       } catch {
         workspaceId = undefined
       }
     } else {
-      // Both authoritative sources readable and neither knows this session —
-      // NOT yet a non-task verdict. The native face only carries bindings its
-      // write side has landed (and the FSM rotates, #fsm-retention-1202), so
-      // their absence proves nothing: the third source (裁定 C,
-      // archive-gate-fakegreen-1203) greps the long-lived evidence for a
-      // taskRef — the session transcript first, then the workspace's git
-      // commit messages. Either leg unreadable ⇒ fail-closed UNKNOWN (查不清
-      // 即拦, 宁误拦不误放 — availability④); a hit ⇒ the session IS a task,
-      // keyed on that taskRef, and falls through to the normal four dims;
-      // only both legs read clean AND empty ⇒ definitive non-task (pure
-      // query/test chat, never dispatched) — vacuous pass, never a sentinel
-      // demand it can never produce (子任务A ③, 机检 A-3).
-      // The git leg's root resolves FIRST (its try/catch face unchanged: any
-      // throw → `undefined` = the git leg cannot run), so both legs can start
-      // together.
-      let thirdRoot: string | undefined
-      try {
-        const owner = sources.workspaceOf(id)
-        thirdRoot = owner === undefined || owner === null ? undefined : sources.workspaceRoot(owner)
-      } catch {
-        thirdRoot = undefined
-      }
-      // Both legs start before either is awaited (archive-stall-fix-1209
-      // 追加): the transcript decode ∥ the `git log` full-history dump
-      // (1.876s / 2.4MB / 61k lines measured on m-note). A transcript hit
-      // never waits for git — the dropped promise is a spawned child that
-      // runs white without touching the event loop or this request; a clean
-      // transcript awaits it and every judgement after is byte-identical;
-      // either leg unreadable still folds fail-closed. Only the START moved:
-      // no `--grep` prefilter, no memo across requests (门=现算).
-      const transcriptPromise = guarded(() =>
-        memoized(memo, `taskref-transcript:${id}`, () => sources.transcriptTaskRef(id)))
-      const commitsPromise = thirdRoot === undefined
-        ? null
-        : guarded(() => memoized(memo, `taskref-commits:${thirdRoot as string}`, () => sources.commitTaskRef(thirdRoot as string)))
-      const transcript = await transcriptPromise
-      let evidence: { readonly taskRef: string; readonly note: string } | undefined
-      let unreadable = transcript === null
-      if (transcript !== null && transcript.kind === 'found') {
-        evidence = { taskRef: transcript.taskRef, note: 'transcript-taskref' }
-        // `commitsPromise` (started above) is dropped here on purpose: a hit
-        // on the first leg decides, the un-awaited git run costs nothing.
-      } else if (transcript !== null) {
-        // Transcript leg read clean with no hit: the git-commit leg decides.
-        if (commitsPromise === null) {
-          // No root = the git leg cannot run: absence is unprovable.
-          unreadable = true
-        } else {
-          const commits = await commitsPromise
-          if (commits === null) unreadable = true
-          else if (commits.kind === 'found') evidence = { taskRef: commits.taskRef, note: 'commit-taskref' }
-        }
-      }
-      if (unreadable) {
-        contract = dim('unreadable', SRC_THIRD, 'third-source-unreadable')
-      } else if (evidence !== undefined) {
-        taskRef = evidence.taskRef
-        contract = dim('pass', SRC_THIRD, evidence.note)
-        try {
-          workspaceId = sources.workspaceOf(id) ?? undefined
-        } catch {
-          workspaceId = undefined
-        }
-      } else {
-        nonTask = true
-        contract = dim('pass', SRC_SESSION_QUERY, 'non-task-session')
-      }
+      nonTask = true
+      contract = dim('pass', SRC_SESSION_QUERY, 'non-task-session')
     }
   }
 
   if (nonTask) {
     const readings: FourTuple = {
       contract,
-      e8: dim('pass', SRC_FSM, 'not-applicable'),
+      e8: dim('pass', SRC_BOARD, 'not-applicable'),
       pushed: dim('pass', SRC_SAVE, 'not-applicable'),
       debt: dim('pass', SRC_DEBT, 'not-applicable'),
     }
     return { id, verdict: 'DONE', detail: '4t-non-task', readings }
   }
 
-  // -- dim 2: 验收E8 — FSM done ∧ history contains E8 ----------------------
-  let e8: DimReading
-  if (taskRef === undefined) {
-    e8 = dim('unreadable', SRC_FSM, 'no-taskref')
-  } else {
-    const tasks = await fsmPromise
-    if (tasks === null) {
-      e8 = dim('unreadable', SRC_FSM, 'fsm-unreadable')
-    } else {
-      const record = tasks[taskRef]
-      if (record === undefined) {
-        e8 = dim('fail', SRC_FSM, 'task-missing')
-      } else if (record.state !== 'done') {
-        e8 = dim('fail', SRC_FSM, 'task-not-done')
-      } else if (!(record.history ?? []).some((entry) => entry.event === 'E8')) {
-        e8 = dim('fail', SRC_FSM, 'no-e8-event')
-      } else {
-        e8 = dim('pass', SRC_FSM, 'e8-done')
-      }
-    }
-  }
-
-  // -- shared root for the two m-note script legs --------------------------
+  // -- shared root for the m-note script legs + the board-row E8 read ------
   let root: string | undefined
   if (workspaceId !== undefined) {
     try {
       root = sources.workspaceRoot(workspaceId)
     } catch {
       root = undefined
+    }
+  }
+
+  // -- dim 2: 验收E8 — 板行 [x]（L8b 批3b 换源 = task-accept 落点）----------
+  // Board read clean but no row located → `task-missing` (fail, escapable by
+  // force+reason — a row that left the board never returns, so an UNKNOWN
+  // here would be a permanent lock; FSM `task-missing` was fail too).
+  let e8: DimReading
+  if (taskRef === undefined) {
+    e8 = dim('unreadable', SRC_BOARD, 'no-taskref')
+  } else {
+    const state = await guarded(() => memoized(memo, `e8:${root ?? ''}|${taskRef}`, () => sources.e8State(root, taskRef)))
+    if (state === null) {
+      e8 = dim('unreadable', SRC_BOARD, 'board-unreadable')
+    } else if (state.kind === 'done') {
+      e8 = dim('pass', SRC_BOARD, 'e8-done')
+    } else if (state.kind === 'not-done') {
+      e8 = dim('fail', SRC_BOARD, 'task-not-done')
+    } else {
+      e8 = dim('fail', SRC_BOARD, 'task-missing')
     }
   }
 
@@ -879,7 +845,7 @@ export async function computeFourTuple(
 export function unresolvedReadings(id: string): FourTuple {
   return {
     contract: dim('unreadable', 'session lookup', `session-not-found:${id}`),
-    e8: dim('unreadable', SRC_FSM, 'not-computed'),
+    e8: dim('unreadable', SRC_BOARD, 'not-computed'),
     pushed: dim('unreadable', SRC_SAVE, 'not-computed'),
     debt: dim('unreadable', SRC_DEBT, 'not-computed'),
   }
@@ -1197,10 +1163,10 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, task: (item: T
 }
 
 /**
- * The production {@link VerdictSources}: loopback fetches for the binding
- * and FSM legs, the workspace registry for the script roots, and two python
- * subprocesses for the m-note legs. Every read failure returns `null`
- * (unreadable → fail-closed fold); nothing here writes anything.
+ * The production {@link VerdictSources}: a loopback fetch for the binding
+ * leg, the board file for the E8 leg, the workspace registry for the script
+ * roots, and two python subprocesses for the m-note legs. Every read failure
+ * returns `null` (unreadable → fail-closed fold); nothing here writes anything.
  */
 export function createVerdictSources(options: VerdictSourceOptions): VerdictSources {
   return {
@@ -1232,13 +1198,13 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
         ? (extensions as Record<string, unknown>).taskRef
         : undefined) ?? row.taskRef
       // No row (查无) or no binding value (write side not landed = `taskRef: null`
-      // / `extensions` 缺键) = NO binding record → the FSM authority decides next —
+      // / `extensions` 缺键) = NO binding record → the third source decides next —
       // a taskRef-less row must not count as a record or the 4t-non-task chain
       // breaks (待钉点1).
       if (typeof taskRef !== 'string' || taskRef === '') return { kind: 'none' }
       // workspaceId is not a native-face column (回执 workspaceid-row: dsh-web
       // resolves it in-process). No owner → no record, mirroring the old
-      // row-without-workspaceId skip (both fold to the FSM fallback below).
+      // row-without-workspaceId skip (both fold to the third source below).
       let owner: string | undefined | null
       try {
         owner = options.workspaceOwner(sessionId)
@@ -1266,17 +1232,27 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       }
     },
 
-    async fsmTasks(): Promise<Readonly<Record<string, FsmTaskLike>> | null> {
-      const origin = options.origin()
-      if (origin === undefined) return null
-      const body = await fetchJson(`${origin}/api/task-fsm/state`)
-      if (typeof body !== 'object' || body === null) return null
-      const record = body as { ok?: unknown; file?: { tasks?: unknown } | null }
-      const tasks = record.ok === true && typeof record.file === 'object' && record.file !== null
-        ? record.file.tasks
-        : undefined
-      if (typeof tasks !== 'object' || tasks === null) return null
-      return tasks as Readonly<Record<string, FsmTaskLike>>
+    // -- dim 2 source: the task's board row (L8b 批3b 换源, FSM /state 死) --
+    // `taskRef` = `<board.md>#<slug>` → read that file, locate the row with
+    // the SAME reader the save-axis leg uses ({@link locateBoardRow}), then
+    // read its status cell. locateBoardRow answers null for both "no row"
+    // and "ambiguous rows" — both map to `missing` (fail): a row that left
+    // the board never returns, and an UNKNOWN here would lock the id forever
+    // (force+reason is the red's escape; FSM `task-missing` was fail too).
+    async e8State(root: string | undefined, taskRef: string): Promise<E8StateOutcome | null> {
+      if (root === undefined) return null
+      const at = taskRef.indexOf('#')
+      if (at <= 0) return null
+      let text: string
+      try {
+        text = readFileSync(join(root, taskRef.slice(0, at)), 'utf8')
+      } catch {
+        return null // board unreadable (missing file / bad root) → fail-closed
+      }
+      const row = locateBoardRow(text, taskRef)
+      if (row === null) return { kind: 'missing' }
+      const status = /^- \[(.)\]/.exec(row.block[0] ?? '')?.[1]
+      return status === 'x' ? { kind: 'done' } : { kind: 'not-done' }
     },
 
     // -- third source, leg 1: the session transcript (裁定 C) ---------------

@@ -316,25 +316,6 @@ export function attachVerdictOf(
   return undefined
 }
 
-/** ARCHIVE-HELD 押后意图上限（archive-held-race-1214）：同会话去重、只留最近 8 条。 */
-const HELD_ARCHIVE_CAP = 8
-
-/**
- * 把交归档腿的会话记成记录本体上的持久化押后意图（archive-held-race-1214）：
- * E8 落 done 但 save 未背书（no-E17-yet）时 POST 押后、E17 放行的 POST 又
- * fail-open —— 两条路上意图都只活在内存/日志里，记录被新 fire 重绑后归档侧
- * 网底（janitor `releaseDeferred`）就再也找不到它（2026-12-14 实证孤儿 =
- * session-fe64a5c0）。意图随记录落盘，网底在 done 行缺席时认账补归。
- * sticky 不主动清：台账幂等（ledger 早退 / already-archived）兜重复放行。
- * @param next - 本次转移的新记录（写盘前的可变对象）。
- * @param sessionId - 被押后的会话 id（canonical）。
- */
-function noteHeldArchive(next: TaskRecord, sessionId: string): void {
-  const existing = next.heldArchive ?? []
-  if (existing.some((entry) => entry.sessionId === sessionId)) return
-  next.heldArchive = [...existing, { sessionId, at: new Date().toISOString() }].slice(-HELD_ARCHIVE_CAP)
-}
-
 /**
  * 人面写错误中文化 (session-write-serialize-1209, 批3): wake / freeze /
  * freeze-control 的失败给 UI 一句中文 —— 存储层原始英文句（写柄占用 / 查无 /
@@ -737,25 +718,23 @@ export function makeTaskFsmRoutes(services: FsmRouteServices): WebRoute[] {
             // 归档 POST 押后到 save 背书（E17）那一笔 —— 落 done 就 POST = 四起实证
             // 的病灶（E8→E18→ArchiveLeg <10s 打断 push/merge，代码困死 worktree）。
             // history 已含 E17（先 save 后落 done 的路径）才当场放行；否则留给下面
-            // 的 E17 分支，E17 缺席由归档侧轮 end 网底补归（janitor `releaseDeferred`
-            // 的 managed 腿，同样过串行闸判据）。留痕 = ARCHIVE-HELD warn，⛔ 不静默。
-            // 押后意图随记录持久化（heldArchive，archive-held-race-1214）：记录被
-            // 新 fire 重绑（非 done）后网底仍认账，不再只赌 done 行还在。
+            // 的 E17 分支。留痕 = ARCHIVE-HELD warn，⛔ 不静默。
+            // L8b 批3b：持久化押后意图（heldArchive，archive-held-race-1214）随
+            // 归档侧网底（janitor releaseDeferred FSM 读腿）退役 —— 读者已死、
+            // 存量核销 2026-12-21 读数 = 57/57 已归档，写侧同批停笔；schema 字段
+            // 保留容忍存量（批4 随包删）。
             const own = next.session?.id
             if (typeof own === 'string' && own !== '') {
-              noteHeldArchive(next, own)
               if (historyOf(next).some((entry) => entry.event === 'E17')) ownArchiveIds = [own]
-              else console.warn(`[task-fsm] ARCHIVE-HELD taskRef=${taskRef} session=${own} reason=no-E17-yet（save 未背书，归档押后到 E17；轮 end 网底兜底）`)
+              else console.warn(`[task-fsm] ARCHIVE-HELD taskRef=${taskRef} session=${own} reason=no-E17-yet（save 未背书，归档押后到 E17 那一笔）`)
             }
           } else if (event === 'E17' && next.state === 'done' && services.leg !== undefined) {
             // ③ 放行腿: E17（收口 save）落在已 done 的记录上 → 这一笔才交归档腿。
             // E17 只对终态有效（table §终态 transfer），故本分支与上面的落 done 分支
             // 互斥；重复 E17 幂等（归档侧 `already-archived` 跳过）。
-            // POST fail-open：意图同笔记进 heldArchive（archive-held-race-1214），
-            // 发丢时轮 end 网底还有账可认。
+            // L8b 批3b: heldArchive 意图写随网底退役（见上），本腿只留即时 POST。
             const own = next.session?.id
             if (typeof own === 'string' && own !== '') {
-              noteHeldArchive(next, own)
               ownArchiveIds = [own]
             }
           }

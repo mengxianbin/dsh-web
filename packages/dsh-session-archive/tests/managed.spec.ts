@@ -204,7 +204,7 @@ describe('B-⑧ managedOnly archive gate', () => {
     // FSM active (E8 not done) → red, even though the mode store says managed.
     const service = new ArchiveService(fakeContext(host) as never, {
       dshHome: host.home,
-      verdictSources: fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } }, fsm: { [REF]: { state: 'active', history: [] } } }),
+      verdictSources: fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } }, e8: { [REF]: 'not-done' } }),
       handoffReader: greenHandoffReader,
     })
     const { server, url } = await startServer(makeArchiveRoutes(service))

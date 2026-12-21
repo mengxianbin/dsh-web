@@ -86,9 +86,9 @@ function gateSources(): ReturnType<typeof fixtureSources> {
       'session-red': { taskRef: 'content/tech/ai/dsh/tasks.md#handoff-red', workspaceId: 'ws-fixture' },
       [NON_TASK_ID]: undefined,
     },
-    fsm: {
-      [GREEN_REF]: { state: 'done', history: [{ event: 'E8' }] },
-      'content/tech/ai/dsh/tasks.md#handoff-red': { state: 'active', history: [] },
+    e8: {
+      [GREEN_REF]: 'done',
+      'content/tech/ai/dsh/tasks.md#handoff-red': 'not-done',
     },
   })
 }
@@ -378,7 +378,7 @@ describe('⑤ 归位映射（四元组 → Q1/Q2/Q4，两层 AND，反双计）'
     const ref = 'content/tech/ai/dsh/tasks.md#structure-e8'
     const sources = fixtureSources({
       bindings: { 'session-struct': { taskRef: ref, workspaceId: 'ws-fixture' } },
-      fsm: { [ref]: { state: 'active', history: [] } }, // → e8 fail
+      e8: { [ref]: 'not-done' }, // → e8 fail
     })
     const { service, id } = scenario('session-struct', sources, greenAnswer('session-struct', ref))
     const [row] = await service.sealCheck([id], { handoff: true })
@@ -403,7 +403,7 @@ describe('⑤ 归位映射（四元组 → Q1/Q2/Q4，两层 AND，反双计）'
     const andOf = [e8, pushed].includes('fail') ? 'fail' : [e8, pushed].includes('unreadable') ? 'unreadable' : 'pass'
     expect(q2.state).toBe(andOf)
     expect(q2.state).toBe('fail')
-    expect(q2.sources).toEqual(['handoff-check', 'fsm', 'save-status'])
+    expect(q2.sources).toEqual(['handoff-check', 'board-row', 'save-status'])
     // 两层 AND：Q2 红 → 读数面 RED（旧面此处 = reader 单判 GREEN，见⑥对照）
     expect(faceOf(row).verdict).toBe('RED')
   })
@@ -420,9 +420,9 @@ describe('⑤ 归位映射（四元组 → Q1/Q2/Q4，两层 AND，反双计）'
     expect(debtQ4.sources).toContain('debt-scan')
     expect(faceOf(debt).verdict).toBe('RED')
 
-    // contract unreadable（bindings 无记录 + FSM 读挂）→ 无 taskRef 锚 + 任一维非 pass
+    // contract unreadable（bindings 读挂）→ 无 taskRef 锚 + 任一维非 pass
     // → 无锚地板：读数面 UNKNOWN（⛔ 不照读 reader 的绿），4t 行仍 UNKNOWN。
-    const unreadSources = fixtureSources({ bindings: { 'session-unread': undefined }, fsm: null })
+    const unreadSources = fixtureSources({ bindings: { 'session-unread': null } })
     const unread = (await scenario('session-unread', unreadSources, greenAnswer('session-unread')).service.sealCheck(['session-unread'], { handoff: true }))[0]
     expect(unread.verdict).toBe('UNKNOWN')
     expect(unread.detail).toBe('4t-unreadable-contract')
@@ -435,7 +435,7 @@ describe('⑤ 归位映射（四元组 → Q1/Q2/Q4，两层 AND，反双计）'
     // q1/q2/q4 由四元组补（全 pass），q3/q5/q6 unreadable → 面 UNKNOWN 不绿。
     const sources = fixtureSources({
       bindings: { 'session-synth': { taskRef: GREEN_REF, workspaceId: 'ws-fixture' } },
-      fsm: { [GREEN_REF]: { state: 'done', history: [{ event: 'E8' }] } },
+      e8: { [GREEN_REF]: 'done' },
     })
     const other = 'content/tech/ai/dsh/tasks.md#other-line'
     const answer = readerAnswer({ sessionId: 'session-synth', lines: { [other]: {} } })
@@ -496,8 +496,8 @@ describe('⑥ 对照三列读数（① row.verdict ② 旧 reader 单判 ③ 新
     const clean = await compare('A 全绿', fixtureSources(alive), greenAnswer('session-cmp', CMP))
     expect([clean.row.verdict, clean.old, clean.newVerdict]).toEqual(['DONE', 'GREEN', 'GREEN'])
 
-    // 2 e8 红：①UNSEALED ②旧=GREEN（读取器看不到 FSM E8）③新=RED ← 关键背离
-    const e8 = await compare('B e8红', fixtureSources({ ...alive, fsm: { [CMP]: { state: 'active', history: [] } } }), greenAnswer('session-cmp', CMP))
+    // 2 e8 红：①UNSEALED ②旧=GREEN（读取器看不到板行 E8）③新=RED ← 关键背离
+    const e8 = await compare('B e8红', fixtureSources({ ...alive, e8: { [CMP]: 'not-done' } }), greenAnswer('session-cmp', CMP))
     expect([e8.row.verdict, e8.old, e8.newVerdict]).toEqual(['UNSEALED', 'GREEN', 'RED'])
     expect(e8.row.detail).toBe('4t-red-e8')
 
@@ -507,7 +507,7 @@ describe('⑥ 对照三列读数（① row.verdict ② 旧 reader 单判 ③ 新
     expect(debt.row.detail).toBe('4t-red-debt')
 
     // 4 contract 查不清：①UNKNOWN ②旧=GREEN ③新=UNKNOWN（无锚地板，不照读绿）
-    const unread = await compare('D contract读挂', fixtureSources({ bindings: { 'session-cmp': undefined }, fsm: null }), greenAnswer('session-cmp', CMP))
+    const unread = await compare('D contract读挂', fixtureSources({ bindings: { 'session-cmp': null } }), greenAnswer('session-cmp', CMP))
     expect([unread.row.verdict, unread.old, unread.newVerdict]).toEqual(['UNKNOWN', 'GREEN', 'UNKNOWN'])
     expect(unread.row.detail).toBe('4t-unreadable-contract')
 
@@ -521,7 +521,7 @@ describe('⑥ 对照三列读数（① row.verdict ② 旧 reader 单判 ③ 新
     expect(dead.count).toBe(4)
 
     // 7 非任务脏 ctx：①4t-non-task 空转绿 DONE ③新面照红（N=0 只走会话级，能红）
-    const nonTask = await compare('G 非任务脏', fixtureSources({ bindings: { 'session-cmp': undefined }, fsm: {} }), readerAnswer({ sessionId: 'session-cmp', session: { ctx: 'fail' } }))
+    const nonTask = await compare('G 非任务脏', fixtureSources({ bindings: { 'session-cmp': undefined } }), readerAnswer({ sessionId: 'session-cmp', session: { ctx: 'fail' } }))
     expect([nonTask.row.verdict, nonTask.old, nonTask.newVerdict]).toEqual(['DONE', 'RED', 'RED'])
     expect(nonTask.row.detail).toBe('4t-non-task')
     expect(nonTask.count).toBe(4)
