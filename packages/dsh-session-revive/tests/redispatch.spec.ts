@@ -1,11 +1,12 @@
 /**
- * fsm-e14-redispatch-1205 发射腿单元夹具（Q1=B「救不活才动账」行为面）：
- * ① decision=skip → E13→E14→派新一气呵成（顺序 + evidence + taskRef 断言）；
+ * fsm-e14-redispatch-1205 发射腿单元夹具（Q1=B「救不活才动账」行为面；
+ * L8b 批3c 新合同 = native 反查 → 归档释放 → 派发，零 FSM 写）：
+ * ① decision=skip → 反查→归档释放→派新一气呵成（顺序 + actor + taskRef 断言）；
  * ② decision=revive → 零写挂起，救活（stall-cleared activity）零成本；
  * ③ 挂起的失败分支（nudge-failed / disposed / 救援窗口耗尽）才走链；
- * ④ 闸3 relay 在飞 = 让路零写；preflight 三拒（无绑定记录 / 无 workspace 行 /
- *    无 worktree 预案）= 零写响亮报；⑤ G5 熔断 409 = redispatch-blowout 停手；
- * ⑥ shadow（enabled:false）零动作。
+ * ④ 闸3 relay 在飞 = 让路零写；preflight 两拒（无绑定行 / 无 workspace 行）
+ *    = 零写响亮报；⑤ 释放两败（seal-required 跳过 / HTTP 挂）+
+ *    already-archived 幂等放行；⑥ shadow（enabled:false）零动作。
  *
  * test-standards-allow: unit fixture over injected ports; titles state the contract
  */
@@ -27,9 +28,9 @@ const WORKSPACE = 'workspace-unit'
 const TURN_OPEN_MS = 30 * 60 * 1000
 
 interface Script {
-  tasks?: Record<string, Record<string, unknown>>
-  e13?: { status: number; json: Record<string, unknown> }
-  e14?: { status: number; json: Record<string, unknown> }
+  /** Native `session.query?ids=` row for the dead session; `null` = no row. */
+  row?: { id: string; extensions?: Record<string, unknown> } | null
+  release?: { status: number; json: Record<string, unknown> }
   dispatch?: { status: number; json: Record<string, unknown> }
 }
 
@@ -42,14 +43,9 @@ interface Harness {
   dispose: () => void
 }
 
-const defaultTasks = (): Record<string, Record<string, unknown>> => ({
-  [TASK]: {
-    state: 'active',
-    session: { id: DEAD, mode: 'active', reason: '' },
-    worktreePlan: '开 worktree .wt/unit-fixture 再动手',
-    title: '单元夹具',
-    attempts: { redisp: 0, autofix: 0 },
-  },
+const defaultRow = (): { id: string; extensions: Record<string, unknown> } => ({
+  id: DEAD,
+  extensions: { taskRef: TASK },
 })
 
 function makeHarness(
@@ -75,14 +71,16 @@ function makeHarness(
   const ports: RedispatchPorts = {
     getJson: async (path) => {
       calls.push({ method: 'GET', path })
-      return { status: 200, json: { ok: true, file: { tasks: script.tasks ?? defaultTasks() } } }
+      if (path.startsWith('/api/session.query?ids=')) {
+        const row = script.row === null ? undefined : (script.row ?? defaultRow())
+        return { status: 200, json: { ok: true, rows: row === undefined ? [] : [row] } }
+      }
+      return { status: 404, json: { ok: false, error: `unexpected path: ${path}` } }
     },
     postJson: async (path, body) => {
       calls.push({ method: 'POST', path, body })
-      if (path === '/api/task-fsm/transition') {
-        return body.event === 'E13'
-          ? (script.e13 ?? { status: 200, json: { ok: true } })
-          : (script.e14 ?? { status: 200, json: { ok: true } })
+      if (path === '/api/dsh-session-archive/archive') {
+        return script.release ?? { status: 200, json: { ok: true, results: [{ id: DEAD, status: 'ok' }] } }
       }
       if (path === '/api/session-dispatch') {
         return script.dispatch ?? { status: 200, json: { ok: true, sessionId: 'session-new-unit' } }
@@ -117,27 +115,27 @@ const harness = (script?: Script, options?: Parameters<typeof makeHarness>[1]): 
 }
 
 describe('redispatch 发射腿（fsm-e14-redispatch-1205，Q1=B）', () => {
-  it('① decision=skip → 一气 E13→E14→派新：顺序、evidence、taskRef、sessionClass 全在', async () => {
+  it('① decision=skip → 一气 反查→归档释放→派新：顺序、actor、taskRef、prompt 全在', async () => {
     const h = harness()
     await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: decision('skip'), relaying: false })
     expect(h.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
-      'GET /api/task-fsm/state',
-      'POST /api/task-fsm/transition',
-      'POST /api/task-fsm/transition',
+      'GET /api/session.query?ids=session-dead-unit',
+      'POST /api/dsh-session-archive/archive',
       'POST /api/session-dispatch',
     ])
-    const [e13, e14] = posts(h)
-    expect(e13.body).toMatchObject({ taskRef: TASK, event: 'E13', evidence: { stalled: true } })
-    expect(e14.body).toMatchObject({ taskRef: TASK, event: 'E14', evidence: { stalled: true } })
-    const dispatch = h.calls[3]!
+    const [release, dispatch] = posts(h)
+    expect(release.body).toEqual({ ids: [DEAD], actor: 'revive-host', managedOnly: true }) // 渠道名 actor、⛔ 无 force（L8b 批3c 定案 2）
     expect(dispatch.body).toMatchObject({
       workspaceId: WORKSPACE,
       taskRef: TASK,
       sessionClass: 'bot-worker',
       permission: 'danger-full-access',
     })
-    expect(String(dispatch.body?.prompt)).toContain('开 worktree .wt/unit-fixture 再动手') // 记录预案行原文入 prompt（planSeam G1 面：开 worktree 命中）
+    expect(String(dispatch.body?.title)).toBe(`机械重派·${TASK}`) // record.title 权威随 FSM 死 → taskRef 回退同构
     expect(String(dispatch.body?.prompt)).toContain(TASK)
+    expect(String(dispatch.body?.prompt)).toContain('断链判死已释放')
+    expect(String(dispatch.body?.prompt)).not.toContain('E13') // 事件名随腿死
+    expect(String(dispatch.body?.prompt)).not.toContain('开 worktree') // 预案行撤案（定案 5：板行+施工指针为活权威）
     expect(h.logs.map((line) => line.event)).toContain('redispatch-ok')
     expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-ok', sessionId: DEAD })
   })
@@ -145,7 +143,7 @@ describe('redispatch 发射腿（fsm-e14-redispatch-1205，Q1=B）', () => {
   it('② decision=revive → 零写挂起；同会话救活（activity）→ 挂起清零零成本', async () => {
     const h = harness()
     await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: decision('revive'), relaying: false })
-    expect(posts(h)).toHaveLength(0) // Q1-B：救援在飞 = 一笔 FSM 写都没有
+    expect(posts(h)).toHaveLength(0) // Q1-B：救援在飞 = 一笔写都没有
     expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-hold', detail: { reason: 'decision-revive' } })
     await h.leg.observe({
       kind: 'log',
@@ -163,7 +161,7 @@ describe('redispatch 发射腿（fsm-e14-redispatch-1205，Q1=B）', () => {
     const h = harness()
     await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: decision('revive'), relaying: false })
     await h.leg.observe({ kind: 'log', at: 2_000, event: 'nudge-failed', sessionId: DEAD, detail: { error: 'E_SEND' } })
-    expect(posts(h).map((call) => call.body?.event ?? call.path)).toEqual(['E13', 'E14', '/api/session-dispatch'])
+    expect(posts(h).map((call) => call.path)).toEqual(['/api/dsh-session-archive/archive', '/api/session-dispatch'])
     expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-ok' })
   })
 
@@ -177,8 +175,8 @@ describe('redispatch 发射腿（fsm-e14-redispatch-1205，Q1=B）', () => {
       sessionId: DEAD,
       detail: { cause: 'turn-open-stall', reason: 'disposed' },
     })
-    expect(posts(h).map((call) => call.body?.event ?? call.path)).toEqual(['E13', 'E14', '/api/session-dispatch'])
-    expect(h.calls[0]?.path).toBe('/api/task-fsm/state')
+    expect(posts(h).map((call) => call.path)).toEqual(['/api/dsh-session-archive/archive', '/api/session-dispatch'])
+    expect(h.calls[0]?.path).toBe('/api/session.query?ids=session-dead-unit')
   })
 
   it('③c 挂起 + 窗口内 ≥N 次 nudge 零事件（§3.1 软证据）→ 救不活走链', async () => {
@@ -190,7 +188,7 @@ describe('redispatch 发射腿（fsm-e14-redispatch-1205，Q1=B）', () => {
     await h.leg.observe({ kind: 'log', at: 1_500, event: 'nudge-sent', sessionId: DEAD })
     await h.leg.observe({ kind: 'log', at: 2_500, event: 'nudge-sent', sessionId: DEAD })
     await h.leg.tick(1_000 + TURN_OPEN_MS)
-    expect(posts(h).map((call) => call.body?.event ?? call.path)).toEqual(['E13', 'E14', '/api/session-dispatch'])
+    expect(posts(h).map((call) => call.path)).toEqual(['/api/dsh-session-archive/archive', '/api/session-dispatch'])
     expect(h.logs.some((line) => line.event === 'redispatch-ok')).toBe(true)
   })
 
@@ -219,10 +217,17 @@ describe('redispatch 发射腿（fsm-e14-redispatch-1205，Q1=B）', () => {
     expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-hold', detail: { reason: 'relay-in-flight' } })
   })
 
-  it('⑤a preflight：无绑定记录 → 零写跳过（第一笔 FSM 写之前）', async () => {
-    const h = harness({ tasks: {} })
+  it('⑤a preflight：native 反查无行 → 零写跳过（第一笔写之前）', async () => {
+    const h = harness({ row: null })
     await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: decision('skip'), relaying: false })
-    expect(h.calls.map((call) => call.path)).toEqual(['/api/task-fsm/state'])
+    expect(h.calls.map((call) => call.path)).toEqual(['/api/session.query?ids=session-dead-unit'])
+    expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-skip', detail: { reason: 'no-bound-record' } })
+  })
+
+  it('⑤a′ preflight：行在但无 extensions.taskRef（存量会话，定案 1）→ 零写跳过', async () => {
+    const h = harness({ row: { id: DEAD, extensions: {} } })
+    await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: decision('skip'), relaying: false })
+    expect(posts(h)).toHaveLength(0)
     expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-skip', detail: { reason: 'no-bound-record' } })
   })
 
@@ -233,29 +238,29 @@ describe('redispatch 发射腿（fsm-e14-redispatch-1205，Q1=B）', () => {
     expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-skip', detail: { reason: 'no-workspace-row' } })
   })
 
-  it('⑤c preflight：记录缺 worktree 预案（G1 必拒）→ 零写跳过', async () => {
-    const tasks = defaultTasks()
-    tasks[TASK]!.worktreePlan = ''
-    const h = harness({ tasks })
-    await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: decision('skip'), relaying: false })
-    expect(posts(h)).toHaveLength(0)
-    expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-skip', detail: { reason: 'no-worktree-plan' } })
-  })
-
-  it('⑥ G5 熔断 409 → redispatch-blowout 响亮停手（不发 E14、不派）', async () => {
+  it('⑥ 释放被归档服务跳过（seal-required，⛔ 无 force）→ redispatch-release-failed 响亮停手（不派）', async () => {
     const h = harness({
-      e13: { status: 409, json: { ok: false, kind: 'guard-refused', guard: 'G5', detail: '重派 3/3 已熔断（停手人裁）' } },
+      release: { status: 200, json: { ok: true, results: [{ id: DEAD, status: 'skipped', reason: 'seal-required', seal: 'red' }] } },
     })
     await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: decision('skip'), relaying: false })
-    expect(posts(h).map((call) => call.body?.event)).toEqual(['E13'])
-    expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-blowout', detail: { guard: 'G5' } })
+    expect(posts(h).map((call) => call.path)).toEqual(['/api/dsh-session-archive/archive'])
+    expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-release-failed', detail: { reason: 'seal-required', status: 200 } })
   })
 
-  it('⑦ E14 段失败（非熔断）→ 响亮停手，派发不发', async () => {
-    const h = harness({ e14: { status: 409, json: { ok: false, kind: 'guard-refused', guard: 'G2', detail: '同任务活会话在册' } } })
+  it('⑥b 释放回 already-archived → 照旧放行派发（归档幂等，定案 2）', async () => {
+    const h = harness({
+      release: { status: 200, json: { ok: true, results: [{ id: DEAD, status: 'skipped', reason: 'already-archived' }] } },
+    })
     await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: decision('skip'), relaying: false })
-    expect(posts(h).map((call) => call.body?.event ?? call.path)).toEqual(['E13', 'E14'])
-    expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-e14-refused', detail: { guard: 'G2' } })
+    expect(posts(h).map((call) => call.path)).toEqual(['/api/dsh-session-archive/archive', '/api/session-dispatch'])
+    expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-ok' })
+  })
+
+  it('⑦ 释放 HTTP 挂（500）→ redispatch-release-failed 响亮停手，派发不发', async () => {
+    const h = harness({ release: { status: 500, json: { ok: false, error: 'archive down' } } })
+    await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: decision('skip'), relaying: false })
+    expect(posts(h).map((call) => call.path)).toEqual(['/api/dsh-session-archive/archive'])
+    expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-release-failed', detail: { status: 500 } })
   })
 
   it('⑧ shadow（enabled:false）零动作 —— 与发 nudge 同门', async () => {
@@ -321,21 +326,8 @@ describe('「救不活」判据（redispatch-liveness-criteria-1211 §3.1/§3.2/
     })
     await h.leg.observe({ kind: 'log', at: 3_500, event: 'stop-parked', sessionId: DEAD, detail: { cause: 'goal-complete' } })
     await h.leg.tick(1_000 + TURN_OPEN_MS)
-    expect(posts(h).map((call) => call.body?.event ?? call.path)).toEqual(['E13', 'E14', '/api/session-dispatch'])
+    expect(posts(h).map((call) => call.path)).toEqual(['/api/dsh-session-archive/archive', '/api/session-dispatch'])
     expect(h.logs.some((line) => line.event === 'redispatch-release')).toBe(true)
-  })
-
-  it('①d FSM 等待 cause（quota-wait）→ tick 零发射（闸④，chain-dead 不入表）', async () => {
-    const tasks = defaultTasks()
-    tasks[TASK]!.cause = 'quota-wait'
-    const h = harness({ tasks })
-    await armSoftEvidence(h)
-    await h.leg.tick(1_000 + TURN_OPEN_MS)
-    expect(posts(h)).toHaveLength(0)
-    expect(h.logs.at(-1)).toMatchObject({
-      event: 'redispatch-hold',
-      detail: { why: 'waiting-not-dead', gate: 'fsm-cause:quota-wait' },
-    })
   })
 
   it('①e 等待结束（答卡 → clear）→ 放行出 redispatch-release 并走链', async () => {
@@ -346,7 +338,7 @@ describe('「救不活」判据（redispatch-liveness-criteria-1211 §3.1/§3.2/
     expect(posts(h)).toHaveLength(0)
     askState = 'clear'
     await h.leg.tick(1_000 + TURN_OPEN_MS)
-    expect(posts(h).map((call) => call.body?.event ?? call.path)).toEqual(['E13', 'E14', '/api/session-dispatch'])
+    expect(posts(h).map((call) => call.path)).toEqual(['/api/dsh-session-archive/archive', '/api/session-dispatch'])
     expect(h.logs.filter((line) => line.event === 'redispatch-release')).toHaveLength(1)
   })
 
@@ -358,7 +350,7 @@ describe('「救不活」判据（redispatch-liveness-criteria-1211 §3.1/§3.2/
     writeFileSync(join(dir, 'session.v1.jsonl.zstd'), Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from('x', 'utf8')]))
     await armPending(h)
     await h.leg.tick(1_000 + TURN_OPEN_MS)
-    expect(posts(h).map((call) => call.body?.event ?? call.path)).toEqual(['E13', 'E14', '/api/session-dispatch'])
+    expect(posts(h).map((call) => call.path)).toEqual(['/api/dsh-session-archive/archive', '/api/session-dispatch'])
     expect(h.logs.some((line) => line.event === 'redispatch-ok' && String(line.detail?.why ?? '').includes('transcript-undecodable'))).toBe(true)
   })
 
@@ -371,7 +363,7 @@ describe('「救不活」判据（redispatch-liveness-criteria-1211 §3.1/§3.2/
     expect(h.logs.at(-1)).toMatchObject({ event: 'redispatch-hold', detail: { why: 'no-death-evidence' } })
   })
 
-  // ── §3.3 换代/配额单列（不属救不活 → 不 E13、不派、不入 pending）──────────
+  // ── §3.3 换代/配额单列（不属救不活 → 不链、不派、不入 pending）──────────
   it('③g1 context-limit → generation-not-death 单列（零写、不入挂起窗）', async () => {
     const h = harness()
     await h.leg.onStallDeath({ sessionId: DEAD, at: 1_000, records: skipDecision('context-limit'), relaying: false })

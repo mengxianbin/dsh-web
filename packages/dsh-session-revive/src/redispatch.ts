@@ -1,31 +1,30 @@
 /**
- * fsm-e14-redispatch-1205 — the E13/E14 emission leg (机械重派触发腿):
- * a ruled `turn-open-stall` death feeds POST E13 (断链释放) → POST E14 (解阻)
- * → POST /api/session-dispatch (新会话顶上), so a dead session's task gets a
- * live worker without a human in the loop. 施工图 = m-note
+ * fsm-e14-redispatch-1205 — the redispatch emission leg (机械重派触发腿):
+ * a ruled `turn-open-stall` death releases the dead session natively
+ * (POST /api/dsh-session-archive/archive — L8b 批3c 换源，替旧 E13 断链释放 +
+ * E14 解阻两笔 FSM 写) → POST /api/session-dispatch (新会话顶上), so a dead
+ * session's task gets a live worker without a human in the loop. 施工图 = m-note
  * `content/tech/ai/dsh/fsm-e14-redispatch-1205.md` (四节对齐简报).
  *
  * Ruling boundaries baked into this module:
  * - **Q1 = B「救不活才动账」** (ask `e14-e13-timing`, 2026-12-06): the revive
  *   four-gate decision runs FIRST at the crossing; `skip` (breaker / wall /
  *   quota / context / evicted / stop — revive will not act) chains now,
- *   `revive`/`hold` registers a pending rescue with ZERO FSM writes — a
+ *   `revive`/`hold` registers a pending rescue with ZERO writes — a
  *   rescued session keeps its binding (no 账外干活 window, no redisp burn);
  *   only a failed rescue (nudge-failed / unsendable / disposed / rescue
- *   window elapsed) starts the E13 chain. redisp counts real redispatches.
- * - **Q2 = a「core 翻因」** (ask `e14-blowout-writer-5`): the blowout cause
- *   flip lives in core `applyTransition`; this leg only stops loudly when G5
- *   refuses at the cap (`redispatch-blowout`).
- * - **单写者**: every FSM write goes through POST /api/task-fsm/transition
- *   (fenced loopback) — never the state file. Zero new timers: `tick` rides
- *   the existing stall sweep tick.
+ *   window elapsed) starts the chain. redisp counts real redispatches.
+ * - **零 FSM 写** (L8b 批3c): the leg reads native `session.query` rows for
+ *   its reverse lookup and calls the archive/dispatch faces over loopback —
+ *   the FSM write face (E13/E14 transitions, G5 熔断帽) retired with
+ *   dsh-task-fsm. Zero new timers: `tick` rides the existing stall sweep tick.
  * - **闸3 防双派**: a v2 archive-relay intent in flight means the relay is
  *   this death's successor — the leg holds (`relaying` latch from
  *   {@link V2Machine.isRelaying}).
  *
- * Preflight is fail-closed BEFORE the first FSM write: no bound record /
- * terminal state / unresolvable workspace / missing worktree 预案 → loud skip
- * with zero writes (redisp only ever counts a chain that can dispatch).
+ * Preflight is fail-closed BEFORE the release step: no bound row (native
+ * reverse lookup) / unresolvable workspace → loud skip with zero writes
+ * (redisp only ever counts a chain that can dispatch).
  * @module session-revive/redispatch
  */
 import { readFileSync } from 'node:fs'
@@ -113,37 +112,22 @@ export function createLoopbackRedispatchPorts(apiBase: string): RedispatchPorts 
   return { getJson: get, postJson: post }
 }
 
-/** States a dead-bound record may chain from (E13 cells; terminal rows are na/forbid). */
-const CHAINABLE_STATES = new Set(['active', 'deferred', 'blocked'])
-
 /** Stall-cleared reasons that mean the SAME session came back (rescue succeeded). */
 const RESCUED_REASONS = new Set(['activity', 'turn-end', 'turn-restart', 'heartbeat-fresh'])
 
 /**
  * redispatch-liveness-criteria-1211 §3.3 —— 换代类 skip（**非**救不活）：
- * `context-limit` 要的是换代（另立单走「换代」事件），不是 E13 断链。
+ * `context-limit` 要的是换代（另立单走「换代」事件），不是断链重派。
  */
 const GENERATION_SKIP_REASONS = new Set(['context-limit'])
 
 /** §3.3 配额/墙/政策不救：禁止靠换新会话洗配额（chainId 不随 sessionId 洗白）。 */
 const POLICY_SKIP_REASONS = new Set(['quota-exhausted', 'wall-suspended', 'evicted'])
 
-/**
- * §3.2 等待类 FSM cause —— 命中即**永不** chain，无论救援窗多久。词表实读
- * `dsh-task-fsm/src/core/subreason.ts`（原稿「quota/wall/wave-hold」系口记）。
- * `chain-dead` 刻意不入表：它就是「等重派」本信号，入表 = 永不重派；
- * `scope-cancelled` / `human-abort` 不入表：由 {@link CHAINABLE_STATES} 终态闸拦。
- */
-const WAITING_CAUSES = new Set([
-  'quota-wait',
-  'prereq-unruled',
-  'awaiting-ack',
-  'criterion-dispute',
-  'irreversible',
-  'autofix-blowout',
-  'redisp-blowout',
-  'plan-missing',
-])
+// L8b 批3c 退役（定案 3/4）：CHAINABLE_STATES（record.state 终态闸）与
+// WAITING_CAUSES（record.cause 等待闸④）的权威 = FSM 记录，随 dsh-task-fsm 死。
+// 终态权威幸存面 = dispatch `checkWorkerBoardRow`（[x]/[-] 终态拒派 400）；
+// 等待闸幸存面 = frozen / ask-pending / goal-blocked 三个独立源（见 waitingGate）。
 
 /**
  * §3.1 软证据 N：救援窗内 ≥N 次 `nudge-sent` ∧ 零事件才认「软死」；0–1 次 =
@@ -175,23 +159,23 @@ export function workspaceIdOf(dshHome: string, sessionId: string): string | unde
 }
 
 /**
- * Build the successor prompt: task book pointer plus the record's own worktree
- * 预案 line — planSeam (G1, fail-closed) extracts the first line matching
- * PLAN_PATTERNS from this prompt, and `record.worktreePlan` is by construction
- * a line those very patterns extracted at dispatch time, so G1 passes without a
- * third copy of the regexes.
+ * Build the successor prompt: release note plus the task-book pointer.
+ * The worktree 预案行 retired with the FSM record (L8b 批3c 定案 5): G1
+ * planSeam died in 批3a, native rows carry no plan (live 实证 cwd = 工作区根),
+ * and the board row + 施工指针 — which this pointer line names — is the live
+ * authority a stale dispatch-time path could only mislead.
  */
-function buildPrompt(input: { sessionId: string; taskRef: string; plan: string }): string {
+function buildPrompt(input: { sessionId: string; taskRef: string }): string {
   return [
-    `机械重派顶上（fsm-e14-redispatch-1205 自动腿）：原会话 ${input.sessionId} 断链判死已释放（E13/E14），你顶上继续施工。`,
+    `机械重派顶上（fsm-e14-redispatch-1205 自动腿）：原会话 ${input.sessionId} 断链判死已释放，你顶上继续施工。`,
     `任务书 = ${input.taskRef}（板行权威：先读板行任务书与随注，再读 worktree 内进度）。`,
-    input.plan,
   ].join('\n')
 }
 
 /**
- * Create the emission leg. Pure orchestration over injected ports — the FSM
- * stays the single writer and dispatch keeps every one of its gates.
+ * Create the emission leg. Pure orchestration over injected ports — the leg
+ * writes nothing to the FSM (L8b 批3c: zero FSM writes by construction) and
+ * dispatch keeps every one of its gates.
  * @param ports - HTTP face (loopback in production, handler wiring in tests).
  * @param options - enable gate, rescue window, log sink, dsh home.
  * @returns the leg mounted at the stall seam.
@@ -270,84 +254,66 @@ export function createRedispatchLeg(ports: RedispatchPorts, options: RedispatchO
         holdWaiting(sessionId, gate, why)
         return
       }
-      // ① FSM 单源反查：sessionId → taskRef（快账不作绑定权威，miss = 未挂单跳过）。
-      const state = await ports.getJson('/api/task-fsm/state')
-      const file = state.json.file as { tasks?: Record<string, Record<string, unknown>> } | undefined
-      const tasks = file?.tasks ?? {}
-      const entry = Object.entries(tasks).find(([, record]) => (record?.session as { id?: unknown } | undefined)?.id === sessionId)
-      if (entry === undefined) {
-        // 无绑定记录 = 无单可顶（原语义：窗口清账放弃，不每 tick 反复报）。
+      // ① native 反查：sessionId → taskRef（session.query?ids= 行 extensions；
+      // 快账与 FSM 记录都不作绑定权威，miss = 未挂单跳过）。L8b 批3c 换源。
+      const query = await ports.getJson(`/api/session.query?ids=${encodeURIComponent(sessionId)}`)
+      const rows = Array.isArray(query.json.rows) ? (query.json.rows as Array<Record<string, unknown>>) : []
+      const row = rows.find((candidate) => candidate?.id === sessionId)
+      const extensions = row?.extensions as { taskRef?: unknown } | undefined
+      const taskRef = typeof extensions?.taskRef === 'string' && extensions.taskRef !== ''
+        ? extensions.taskRef
+        : undefined
+      if (taskRef === undefined) {
+        // 无绑定行/无 taskRef = 无单可顶（原语义：窗口清账放弃，不每 tick 反复报）。
         pending.delete(sessionId)
         emit('redispatch-skip', sessionId, { why, reason: 'no-bound-record' })
-        return
-      }
-      const [taskRef, record] = entry
-      const stateName = String(record.state ?? '')
-      if (!CHAINABLE_STATES.has(stateName)) {
-        emit('redispatch-skip', sessionId, { why, reason: 'terminal-state', state: stateName })
-        return
-      }
-      // ①'' §3.2 闸④：FSM 等待类 cause（等配额/等前置/等人裁…）→ 永不 chain。
-      const cause = String(record.cause ?? '')
-      if (WAITING_CAUSES.has(cause)) {
-        holdWaiting(sessionId, `fsm-cause:${cause}`, why)
         return
       }
       // 闸全过 → 解挂起闩 + 清窗口与软证据计数，按真死收口（原 chain 首行清账移到此）。
       releaseHold(sessionId, why)
       pending.delete(sessionId)
       nudges.delete(sessionId)
-      // ② workspace 反查 + ③ G1 预案在场 —— 都在第一笔 FSM 写之前（preflight
-      // fail-closed：派不出去的链不烧 redisp，零写响亮报）。
+      // ② workspace 反查 —— 在释放步之前（preflight fail-closed：派不出去的
+      // 链不烧 redisp，零写响亮报）。
       const workspaceId = workspaceIdOf(dshHome, sessionId)
       if (workspaceId === undefined) {
         emit('redispatch-skip', sessionId, { why, reason: 'no-workspace-row' })
         return
       }
-      const plan = record.worktreePlan
-      if (typeof plan !== 'string' || plan.trim() === '') {
-        emit('redispatch-skip', sessionId, { why, reason: 'no-worktree-plan' })
-        return
-      }
-      // ④ E13 断链释放（G5 stalled 证据 + 帽内；core 翻因在到帽那次写账生效）。
-      const e13 = await ports.postJson('/api/task-fsm/transition', {
-        taskRef,
-        event: 'E13',
-        evidence: { stalled: true },
+      // ③ native 释放（L8b 批3c 换源替 E13/E14）：归档死会话行 = 旧「E13 清
+      // session.id」的 native 对应物 —— dispatch 409 活行闸读 ¬archived ∨
+      // running，不归档则后继派发必 409（批3a 换源后 E13 写不再影响该闸）。
+      // actor = 渠道名分支 → human 级（fsm-host 先例同构，⛔ 不改裁决表）；
+      // ⛔ 不带 force（seal 红归人）。归后仍 running 的死会话由 dispatch 409
+      // 拦 = 防双跑，正确语义。
+      const release = await ports.postJson('/api/dsh-session-archive/archive', {
+        ids: [sessionId],
+        actor: 'revive-host',
+        managedOnly: true,
       })
-      if (e13.status !== 200) {
-        const blown = e13.json.guard === 'G5' && String(e13.json.detail ?? '').includes('熔断')
-        emit(blown ? 'redispatch-blowout' : 'redispatch-e13-refused', sessionId, {
+      const releaseRows = Array.isArray(release.json.results)
+        ? (release.json.results as Array<Record<string, unknown>>)
+        : []
+      const mine = releaseRows.find((candidate) => candidate?.id === sessionId)
+      const released = release.status === 200
+        && mine !== undefined
+        && (mine.status === 'ok' || mine.reason === 'already-archived')
+      if (!released) {
+        // 释放失败 = 后继必 409（或服务拒绝）→ 响亮停手，不盲派。
+        emit('redispatch-release-failed', sessionId, {
           why,
-          status: e13.status,
-          kind: String(e13.json.kind ?? ''),
-          guard: String(e13.json.guard ?? ''),
-          detail: String(e13.json.detail ?? e13.json.error ?? ''),
+          status: release.status,
+          reason: String(mine?.reason ?? mine?.status ?? 'no-result-row'),
+          detail: String(mine?.detail ?? release.json.error ?? ''),
         })
         return
       }
-      // ⑤ E14 解阻（G2 双跑 + G5 帽；到帽 = core 已翻因进红，本腿停手归人）。
-      const e14 = await ports.postJson('/api/task-fsm/transition', {
-        taskRef,
-        event: 'E14',
-        evidence: { stalled: true },
-      })
-      if (e14.status !== 200) {
-        const blown = e14.json.guard === 'G5' && String(e14.json.detail ?? '').includes('熔断')
-        emit(blown ? 'redispatch-blowout' : 'redispatch-e14-refused', sessionId, {
-          why,
-          status: e14.status,
-          kind: String(e14.json.kind ?? ''),
-          guard: String(e14.json.guard ?? ''),
-          detail: String(e14.json.detail ?? e14.json.error ?? ''),
-        })
-        return
-      }
-      // ⑥ 派新会话顶上（dispatch 全部门照走：TICKET/板行/planSeam G1/409/B案 attach）。
-      const title = `机械重派·${String(record.title ?? taskRef).slice(0, 400)}`
+      // ④ 派新会话顶上（dispatch 全部门照走：TICKET/板行闸〔含 [x]/[-] 终态拒〕/
+      // 409 活行闸 —— 终态单的权威在此，链内不再预检，定案 3）。
+      const title = `机械重派·${taskRef}`.slice(0, 400)
       const dispatch = await ports.postJson('/api/session-dispatch', {
         workspaceId,
-        prompt: buildPrompt({ sessionId, taskRef, plan }),
+        prompt: buildPrompt({ sessionId, taskRef }),
         title,
         taskRef,
         sessionClass: 'bot-worker',
@@ -361,7 +327,8 @@ export function createRedispatchLeg(ports: RedispatchPorts, options: RedispatchO
         })
         return
       }
-      // 派发段失败 = 记录停 active 空挂（B案可恢复形状）+ 响亮报，不盲重试。
+      // 派发段失败 = 响亮报、不盲重试（会话未建 = B案可恢复形状，人工或下一
+      // 死/挂周期可再链）。
       emit('redispatch-dispatch-failed', sessionId, {
         why,
         taskRef,
@@ -436,7 +403,7 @@ export function createRedispatchLeg(ports: RedispatchPorts, options: RedispatchO
       if (decision === undefined) return
       if (decision.action === 'skip') {
         const reason = String(decision.reason ?? '')
-        // §3.3 换代类单列：context-limit 要的是换代（另立单），不是 E13 断链。
+        // §3.3 换代类单列：context-limit 要的是换代（另立单），不是断链重派。
         if (GENERATION_SKIP_REASONS.has(reason)) {
           emit('redispatch-hold', input.sessionId, { why: 'generation-not-death', reason })
           return

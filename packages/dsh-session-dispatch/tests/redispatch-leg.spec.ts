@@ -1,15 +1,17 @@
 /**
- * fsm-e14-redispatch-1205 死会话机械重派端到端：REAL task-fsm 路由 × REAL
+ * fsm-e14-redispatch-1205 死会话机械重派端到端（L8b 批3c 新合同）：REAL
  * dispatch 路由 × REAL 发射腿（`dsh-session-revive/src/redispatch.ts`，跨包
- * 相对 import = release-dispatch.spec 同款施工取舍）。
+ * 相对 import = release-dispatch.spec 同款施工取舍）× native 面夹具
+ * （session.query 行 + 归档 POST —— harness 侧宿主 API，本仓不可 REAL）。
  *
- * ① 死会话全链：decision=skip → 腿发 E13（断链释放 + redisp 递增）→ E14（解阻）
- *    → 派新会话（恰 1）+ attach 认领 —— 断链判死读数到新会话顶上全自动；
- * ② 熔断归人边界（Q2=a core 翻因）：第 3 次重派那次 E13 写账把 cause 翻
- *    `redisp-blowout` 进红（queue=red），E14 被 G5 帽拒（409 拒且不写），腿
- *    `redispatch-blowout` 响亮停手、零派发；再来 E13 照拒（帽保持归人）。
+ * ① 死会话全链：decision=skip → 腿反查 native 行（extensions.taskRef）→
+ *    归档释放死会话行 → REAL dispatch 409 活行闸读到已归档 → 派新恰 1（不双跑）；
+ * ② 释放步承重实证：同一死会话行未归档时直接派发 = 409 拦（闸读活行），
+ *    腿先归档再派 = 放行 —— 旧「E13 清 record.session.id」的 native 对应物。
+ *    （原② 熔断归人边界随 G5/E13 死；原代际链随批3a 记录回写死、批3c 换源后
+ *    反查与记录回写解耦，见本档旧注留档于 git 历史。）
  *
- * test-standards-allow: route unit tests over a synthetic FSM record; titles state the contract, not user roles
+ * test-standards-allow: route unit tests over a fixture native face; titles state the contract, not user roles
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -19,9 +21,7 @@ import { Readable } from 'node:stream'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { makeDispatchRoute, type DispatchServices } from '../src/host/routes.ts'
-// Cross-package fixture（release-dispatch.spec 同款）：REAL task-fsm 路由 + REAL 发射腿。
-import { makeTaskFsmRoutes } from '../../dsh-task-fsm/src/host/routes.ts'
-import { FsmStore } from '../../dsh-task-fsm/src/host/store.ts'
+import { readNativeLiveGate } from '../src/host/native-live-gate.ts'
 import {
   createRedispatchLeg,
   type RedispatchLeg,
@@ -30,9 +30,15 @@ import {
 } from '../../dsh-session-revive/src/redispatch.ts'
 
 const WORKSPACE = 'workspace-redispatch-fixture'
-const SCOPE = 'content/tech/ai/dsh'
 const TASK_A = 'content/tech/ai/dsh/tasks.md#redispatch-e2e-fixture-a'
-const PLAN = '开 worktree .wt/redispatch-e2e-fixture 再动手（worktree 预案）'
+
+/** One native session row the fixture face serves (harness session.query 形). */
+interface NativeRow {
+  id: string
+  archived: boolean
+  running: boolean
+  extensions: Record<string, unknown>
+}
 
 interface FakeRes {
   status: number
@@ -64,25 +70,45 @@ function fakeReq(url: string, payload: unknown, host: string, method = 'POST'): 
   }) as unknown as IncomingMessage
 }
 
-describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）', () => {
+describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205，L8b 批3c）', () => {
   let dir = ''
   let server: Server | undefined
   let host = ''
-  let store: FsmStore
   let route: ReturnType<typeof makeDispatchRoute>
   let leg: RedispatchLeg
   let previousDshHome: string | undefined
   const counters = { created: 0, prompted: 0, renamed: 0 }
   const logs: RedispatchLogRecord[] = []
+  const archiveBodies: Array<Record<string, unknown>> = []
+  /** The fixture native face: dead sessions live here until the leg archives them. */
+  const nativeRows = new Map<string, NativeRow>()
 
-  const fsmRoutes: Array<ReturnType<typeof makeTaskFsmRoutes>[number]> = []
+  /** `session.query` 检索面（ids= 与 meta.taskRef= 两形；行含 archived，谓词归读方）。 */
+  const sessionQuery = (search: string): { ok: true; rows: NativeRow[] } => {
+    const params = new URLSearchParams(search)
+    const ids = params.get('ids')
+    const metaTaskRef = params.get('meta.taskRef')
+    let rows = [...nativeRows.values()]
+    if (ids !== null) {
+      const wanted = new Set(ids.split(','))
+      rows = rows.filter((row) => wanted.has(row.id))
+    } else if (metaTaskRef !== null) {
+      rows = rows.filter((row) => row.extensions.taskRef === metaTaskRef)
+    }
+    return { ok: true, rows }
+  }
 
-  const fsmCall = async (path: string, payload: unknown): Promise<{ status: number; json: Record<string, unknown> }> => {
-    const target = fsmRoutes.find((r) => r.kind === 'exact' && r.path === path)
-    if (target === undefined) throw new Error(`route missing: ${path}`)
-    const res = fakeRes()
-    await target.handler(fakeReq(path, payload, host), res as unknown as ServerResponse)
-    return { status: res.status, json: res.body === '' ? {} : (JSON.parse(res.body) as Record<string, unknown>) }
+  /** 归档面：把行翻 archived（POST /api/dsh-session-archive/archive 夹具形）。 */
+  const archiveFace = async (body: Record<string, unknown>): Promise<{ status: number; json: Record<string, unknown> }> => {
+    archiveBodies.push(body)
+    const ids = Array.isArray(body.ids) ? (body.ids as string[]) : []
+    const results = ids.map((id) => {
+      const row = nativeRows.get(id)
+      if (row === undefined) return { id, status: 'failed', reason: 'not-found' }
+      row.archived = true
+      return { id, status: 'ok' }
+    })
+    return { status: 200, json: { ok: true, results } }
   }
 
   const dispatchDirect = async (body: Record<string, unknown>): Promise<{ status: number; json: Record<string, unknown> }> => {
@@ -91,29 +117,23 @@ describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）',
     return { status: res.status, json: res.body === '' ? {} : (JSON.parse(res.body) as Record<string, unknown>) }
   }
 
-  /** 发射腿端口接线：FSM 走 REAL 路由、派发走 REAL 路由 handler（同进程零 HTTP 面）。 */
+  /** 发射腿端口接线（同进程零 HTTP 面）：反查/归档走夹具面、派发走 REAL 路由 handler。 */
   const legPorts: RedispatchPorts = {
     getJson: async (path) => {
-      if (path !== '/api/task-fsm/state') throw new Error(`unexpected GET ${path}`)
-      const target = fsmRoutes.find((r) => r.kind === 'exact' && r.path === path)
-      if (target === undefined) throw new Error(`route missing: ${path}`)
-      const res = fakeRes()
-      await target.handler(fakeReq(path, undefined, host, 'GET'), res as unknown as ServerResponse)
-      return { status: res.status, json: res.body === '' ? {} : (JSON.parse(res.body) as Record<string, unknown>) }
+      const url = new URL(path, 'http://fixture')
+      if (url.pathname !== '/api/session.query') throw new Error(`unexpected GET ${path}`)
+      return { status: 200, json: sessionQuery(url.search) }
     },
     postJson: async (path, body) => {
-      if (path === '/api/task-fsm/transition') return fsmCall(path, body)
+      if (path === '/api/dsh-session-archive/archive') return archiveFace(body)
       if (path === '/api/session-dispatch') return dispatchDirect(body)
       throw new Error(`unexpected POST ${path}`)
     },
   }
 
-  /** 派发缝形态落一条绑定记录：create → E1 带 sessionId（release-dispatch 同款）。 */
-  const seed = async (taskRef: string, sessionId: string): Promise<void> => {
-    const cr = await fsmCall('/api/task-fsm/create', { taskRef, worktreePlan: PLAN, scope: SCOPE, title: '机械重派端到端夹具' })
-    expect(cr.status).toBe(200)
-    const e1 = await fsmCall('/api/task-fsm/transition', { taskRef, event: 'E1', payload: { sessionId } })
-    expect(e1.status).toBe(200)
+  /** native 面落一行绑定（extensions.taskRef = 腿的反查活源；FSM 记录面随批3c 死）。 */
+  const seed = (sessionId: string): void => {
+    nativeRows.set(sessionId, { id: sessionId, archived: false, running: false, extensions: { taskRef: TASK_A } })
   }
 
   /** workspace.json 反查面补一行（腿的 workspaceId 活源）。 */
@@ -137,36 +157,19 @@ describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）',
       join(dir, 'storages', 'workspace.json'),
       JSON.stringify({ tables: { workspaces: { [WORKSPACE]: { sessionIds: [] } } } }),
     )
-    // 腿② hermetic credentials（release-dispatch 同款）：seam 从夹具 secret 签回环 cookie。
     previousDshHome = process.env.DSH_HOME
     process.env.DSH_HOME = dir
-    writeFileSync(
-      join(dir, '.credentials.yaml'),
-      `client-connection/browser-session:\n  secret: ${Buffer.alloc(32, 7).toString('base64url')}\n`,
-    )
-    store = new FsmStore(join(dir, 'task-fsm-state.json'))
-    fsmRoutes.push(...makeTaskFsmRoutes({ store, dshHome: dir, maxRedisp: 3, freezeEnabled: true }))
+
+    // scratch HTTP 面只服务 REAL liveGate 的 session.query 读（release-dispatch 同款）。
     const scratch = createServer((req, res) => {
-      const path = (req.url ?? '').split('?')[0]
-      // fsm-retire L8b 批3a：dispatch 闸① 换源 native session.query —— 夹具面
-      // 恒清态（腿侧 FSM 绑定读在批3c 才随腿摘；此处只服务 dispatch 的活行读）。
-      if (path === '/api/session.query') {
+      const url = new URL(req.url ?? '/', 'http://fixture')
+      if (url.pathname === '/api/session.query') {
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end('{"ok":true,"rows":[]}')
+        res.end(JSON.stringify(sessionQuery(url.search)))
         return
       }
-      const fsmRoute = fsmRoutes.find((r) => r.kind === 'exact' && r.path === path)
-      if (fsmRoute === undefined) {
-        res.writeHead(404, { 'content-type': 'application/json' })
-        res.end('{"ok":false,"error":"no route"}')
-        return
-      }
-      void Promise.resolve(fsmRoute.handler(req, res)).catch(() => {
-        if (!res.headersSent) {
-          res.writeHead(500, { 'content-type': 'application/json' })
-          res.end('{"ok":false}')
-        }
-      })
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end('{"ok":false,"error":"no route"}')
     })
     server = scratch
     await new Promise<void>((resolve) => scratch.listen(0, '127.0.0.1', resolve))
@@ -187,8 +190,9 @@ describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）',
         findAlive: async () => undefined,
         record: async () => undefined,
       },
-      // fsm-retire L8b 批3a：services.fsm 退役 —— 闸① 走 native session.query
-      // （scratch 服务恒清态），腿侧 E13/E14 仍打 REAL FSM 路由（批3c 摘）。
+      // REAL 409 活行闸 × scratch session.query（批3a 同款）——释放步的承重墙：
+      // 死行未归档 = live → 409；腿归档后 = clear → 放行（定案 2）。
+      liveGate: readNativeLiveGate,
     }
     route = makeDispatchRoute(services)
     leg = createRedispatchLeg(legPorts, {
@@ -197,10 +201,6 @@ describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）',
       dshHome: dir,
       log: (record) => logs.push(record),
     })
-
-    // G3 输入：scope 经 REAL 路由声明（直调，不进断言面）。
-    const sc = await fsmCall('/api/task-fsm/scope', { key: SCOPE, prio: 'red', intent: '机械重派端到端夹具' })
-    expect(sc.status).toBe(200)
   })
 
   afterAll(() => {
@@ -210,30 +210,43 @@ describe('死会话机械重派发射腿端到端（fsm-e14-redispatch-1205）',
     rmSync(dir, { recursive: true, force: true })
   })
 
-  it('① 死会话全链：skip 决定 → E13 释放（史停写） → E14 解阻 → 派新恰 1（不双跑）', async () => {
-    await seed(TASK_A, 'session-dead-a')
+  it('① 死会话全链：skip 决定 → native 反查 → 归档释放 → REAL dispatch 放行派新恰 1（不双跑）', async () => {
+    seed('session-dead-a')
     appendWorkspace('session-dead-a')
 
     await leg.onStallDeath({ sessionId: 'session-dead-a', at: Date.now(), records: skipDecision('session-dead-a'), relaying: false })
 
-    const record = store.load().tasks[TASK_A]
-    expect(record).toBeDefined()
-    expect(record!.state).toBe('active') // E14 解阻
-    // 批3a：dispatch 不再 E1/attach 回写 session id（记录面随 FSM 死，批3c 随腿摘）——
-    // E13 释放后 binding 空洞保持空洞，派新由 counters/logs 断言（恰 1 = 不双跑）。
-    expect(record!.session?.id).toBe('')
-    // E13/E14 非三灯 → history 停写（fsm-carrier-split-1214 S3 裁定丙；计数断言
-    // 已随 attempts 字段退场删除）。
-    const events = (record!.history ?? []).map((entry) => entry.event)
-    expect(events).not.toContain('E13')
-    expect(events).not.toContain('E14')
-    expect(counters.created).toBe(1) // 恰一新会话 = 不双跑
+    // 释放步在场且生效：腿先归档死行（actor=revive-host、⛔ 无 force）。
+    expect(archiveBodies).toHaveLength(1)
+    expect(archiveBodies[0]).toEqual({ ids: ['session-dead-a'], actor: 'revive-host', managedOnly: true })
+    expect(nativeRows.get('session-dead-a')?.archived).toBe(true)
+    // 派发恰 1 = 不双跑；prompt 携 taskRef 权威行、无 E13 事件名（定案 5/2）。
+    expect(counters.created).toBe(1)
     expect(counters.prompted).toBe(1)
     expect(logs.filter((line) => line.event === 'redispatch-ok')).toHaveLength(1)
     expect(logs.at(-1)).toMatchObject({ event: 'redispatch-ok', sessionId: 'session-dead-a' })
   })
-  // 原②「第 3 次重派照常放行（代际链）」已随批3a 删除：代际反查依赖 dispatch E1
-  // 把新会话回写进 record.session.id —— dispatch 该腿随 FSM 记录面死（批3a 摘），
-  // 中间态 gen2+ 只会 no-bound-record 跳过、合同不再成立。批3c 腿换源 native
-  // `session.query?ids=`（extensions.taskRef 直反查，与记录回写解耦）后按新合同重写。
+
+  it('② 释放步承重：行未归档时直接派发 = 409 拦（活行闸），腿归档后同调用放行', async () => {
+    seed('session-dead-b')
+    appendWorkspace('session-dead-b')
+
+    // 直派（无释放）→ REAL liveGate 读到未归档死行 = live → 409、零建会话。
+    const before = counters.created
+    const refused = await dispatchDirect({
+      workspaceId: WORKSPACE,
+      prompt: '机械重派顶上（直派对照，未释放）',
+      taskRef: TASK_A,
+      sessionClass: 'bot-worker',
+      permission: 'danger-full-access',
+    })
+    expect(refused.status).toBe(409)
+    expect(counters.created).toBe(before)
+
+    // 腿链：归档释放 → 同一路由放行。
+    await leg.onStallDeath({ sessionId: 'session-dead-b', at: Date.now(), records: skipDecision('session-dead-b'), relaying: false })
+    expect(nativeRows.get('session-dead-b')?.archived).toBe(true)
+    expect(counters.created).toBe(before + 1)
+    expect(logs.at(-1)).toMatchObject({ event: 'redispatch-ok', sessionId: 'session-dead-b' })
+  })
 })

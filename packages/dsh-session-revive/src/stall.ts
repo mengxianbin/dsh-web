@@ -13,12 +13,11 @@
  *   第二轴 — the same line session-status draws as 🔴 疑似停滞).
  *
  * Both probes are **evidence-first**: each crossing emits exactly one
- * structured `stall-detected` reading (edge-triggered; `next: 'E13'` names
- * the FSM 断链 event this death feeds — the receiving side's `stalled`
- * evidence field shipped with the FSM host deps in B1), and every recovery
- * emits `stall-cleared`. No send, no kill, no quota/breaker/wave state: the
- * probes are a new detector, not a new actor, and revive's ruled account
- * stays the single writer of its own counters.
+ * structured `stall-detected` reading (edge-triggered; the `next: 'E13'`
+ * annotation retired with the FSM write face it named — L8b 批3c), and every
+ * recovery emits `stall-cleared`. No send, no kill, no quota/breaker/wave
+ * state: the probes are a new detector, not a new actor, and revive's ruled
+ * account stays the single writer of its own counters.
  *
  * Scheduling is **deadline-armed**: one timer lives in the plugin shell
  * (`armStall`), armed for the earliest of the heartbeat read and the open
@@ -44,8 +43,6 @@ export type StallCause = 'owner-heartbeat-stall' | 'turn-open-stall'
  */
 export type StallDetail = {
   cause: StallCause
-  /** FSM event this death feeds (E13 断链 → G5 stalled evidence, §7.4). */
-  next?: 'E13'
   /** Why a `stall-cleared` line fired. */
   reason?: 'turn-end' | 'activity' | 'turn-restart' | 'disposed' | 'heartbeat-fresh' | 'no-heartbeat-source'
   /** owner-heartbeat-stall measurements. */
@@ -373,7 +370,6 @@ export class StallTracker {
                 at,
                 {
                   cause: 'owner-heartbeat-stall',
-                  next: 'E13',
                   staleMs,
                   graceMs: this.options.heartbeatGraceMs,
                   heartbeatAt: source.at,
@@ -401,7 +397,6 @@ export class StallTracker {
         records.push(
           detected(at, {
             cause: 'turn-open-stall',
-            next: 'E13',
             silentMs,
             thresholdMs: this.options.turnOpenStallMs,
             turnStartAt: open.startedAt,

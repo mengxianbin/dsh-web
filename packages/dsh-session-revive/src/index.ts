@@ -15,8 +15,8 @@
  * evidence line. Every detection and decision is one structured JSON log
  * line. Two stall probes join the same line shape (pure-worker-migration-1123
  * §三 缺项①②, design §7.4): owner-heartbeat staleness and turnOpen silence
- * emit `stall-detected`/`stall-cleared` readings feeding FSM E13 — evidence
- * only, no send, no kill. `mode: 'shadow'` (the default) suppresses only the send — the full
+ * emit `stall-detected`/`stall-cleared` readings feeding the redispatch
+ * death ruling — evidence only, no send, no kill. `mode: 'shadow'` (the default) suppresses only the send — the full
  * decision account still runs so the ruled parameters can be tuned against a
  * real night of logs; `mode: 'live'` queues the nudge through the host session
  * controller. Host-only package: no `dsh.client` face.
@@ -279,8 +279,9 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
     // The two watchdog death causes absorbed into revive before the boss
     // retires: owner-heartbeat staleness (15 min grace, dual-name checkpoint
     // read) and turnOpen silence (30 min, turnOpen 第二轴). Evidence-first —
-    // each crossing logs one `stall-detected` reading (next: E13, the FSM
-    // 断链 event this death feeds), each recovery one `stall-cleared`; no
+    // each crossing logs one `stall-detected` reading (the redispatch leg
+    // consumes it as death evidence; the `next: 'E13'` annotation died with
+    // the FSM write face, L8b 批3c), each recovery one `stall-cleared`; no
     // send, no kill, no quota/breaker/wave state. One deadline-armed timer
     // below is the only scheduling this adds.
     const stall = new StallTracker(
@@ -332,7 +333,8 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
           applyRecords(policyRecords)
           armWake()
           // fsm-e14-redispatch-1205 发射腿（施工图 Q1=B）：四闸决定**先**跑完，
-          // 腿只接力 —— skip = 救不活立刻 E13→E14→派新；revive/hold = 零写挂起
+          // 腿只接力 —— skip = 救不活立刻 native 释放+派新（L8b 批3c 替
+          // E13→E14 两笔 FSM 写）；revive/hold = 零写挂起
           // 等结果；relay 意图在飞（闸3）= 让路防双派。
           void redispatch
             ?.onStallDeath({
@@ -495,12 +497,13 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
     })
     const v2Writer = new ReviveV2StateWriter()
     const chainPorts = createLoopbackChainPorts({ apiBase: `http://127.0.0.1:${ctx.webServer.port}` })
-    // fsm-e14-redispatch-1205 发射腿挂载：同 loopback base（单写者 = transition
-    // POST），live 才动作（与发 nudge 同门），救援窗口 = turnOpenMs 既有配置。
+    // fsm-e14-redispatch-1205 发射腿挂载：同 loopback base（L8b 批3c：native
+    // session.query 反查 + 归档/派发两笔 POST，零 FSM 写），live 才动作
+    // （与发 nudge 同门），救援窗口 = turnOpenMs 既有配置。
     // redispatch-killswitch-1211 停损：腿再加一道独立开关且**默认关**——它的
     // 「救不活」判据曾是裸计时器（rescue-window-elapsed），会把「卡 ask 等人」
     // 判死并换新会话（2026-12-11 三代连换实证）。关掉只撤这一条腿：stall 探针、
-    // nudge 账、E13/E14 转移面全部不动。
+    // nudge 账全部不动。
     // redispatch-liveness-1211 判据落码：§3.2 等待否决闸（同源 reader 注入下方
     // askPending/frozenSet）+ §3.1 真死白名单（tick 必须有证据）+ §3.3 换代/配额
     // 单列。**开关默认仍关**；恢复 = 改配置 + 重启（判据变更已获回执 criteria-build）。
