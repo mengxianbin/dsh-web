@@ -1,4 +1,5 @@
-/* dsh-task-fsm browser-half styles: leading freeze mark + hover lines. */
+/* freeze browser-half styles (migrated from dsh-task-fsm in L8b 批3d):
+ * leading freeze mark + hover lines. */
 
 .mark {
   display: inline-flex;

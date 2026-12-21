@@ -1,8 +1,9 @@
 /**
  * `host/freeze-side.ts` fixture (freeze-exit-fsm-1203 分期 3): the REAL face
  * over fake Host services (freeze-side-fixture) — registration, the three
- * wire views, the whole-value fold, fail-open reads, live/cold writes,
- * boot backfill and the one-shot legacy ledger migration.
+ * wire views, the whole-value fold, fail-open reads, live/cold writes and
+ * boot backfill (the one-shot legacy ledger migration retired with the FSM
+ * package, L8b 批4).
  *
  * Contract under test (module header's load-bearing lines):
  *  ① registration mounts exactly three keys; `freezeControl`'s wire view is
@@ -21,23 +22,14 @@
  *  ⑥ backfill seeds the index from checkpoints WITHOUT clobbering a write,
  *     and WRITES THE CHECKPOINT BACK for a cold Session missing the three
  *     freeze keys (absent keys never cue the controller's cold repair —
- *     class-projection lesson) with ZERO log mutation;
- *  ⑦ migration: gear map + record residue + record-mirror frozen rows land
- *     session-side; session-side first (已存在条目胜); only a fully-ok run
- *     hands `commitStrip` a plan (半败不半清); malformed ledger fails loud
- *     BEFORE any write; a dead session skips as success; re-run writes
- *     nothing. The mirror import never resurrects a freeze the log already
- *     carried (refreeze guard, refreeze-migrate-1219), and every consumed
- *     mirror row rides `strip.mirrorRefs` for the Wave 2 归形 clear.
+ *     class-projection lesson) with ZERO log mutation.
  *
- * test-standards-allow: dsh-task-fsm machine-behavior fixture — no user role
+ * test-standards-allow: dsh-session-freeze machine-behavior fixture — no user role
  * exists for a host service contract (bdd-title would be fiction).
  */
 import { describe, expect, it } from 'vitest'
 import type { SessionEvent, SessionHeader, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import {
-  LEGACY_GEAR_KEY,
-  applyLegacyStrip,
   createFreezeSide,
   defaultFreezeControl,
   freezeControlProjection,
@@ -49,13 +41,12 @@ import {
   type FreezeRecordPayload,
   type FrozenProjectionDefinition,
 } from '../src/host/freeze-side.ts'
-import type { FsmFile, TaskRecord, TaskRecordWithHistory } from '../../dsh-task-fsm/src/core/schema.ts'
 import {
   attentionRecordEvent,
   freezeRecordEvent,
   makeFakeHost,
   seedStored,
-} from '../../dsh-task-fsm/tests/freeze-side-fixture.ts'
+} from './freeze-side-fixture.ts'
 
 const SID = 'session-11111111-2222-3333-4444-555555555555'
 const SID_B = 'session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
@@ -68,17 +59,6 @@ function initOf<S>(init: (header: SessionHeader, inheritedEventCount: SessionLog
 
 function payload(partial: Partial<FreezeRecordPayload>): FreezeRecordPayload {
   return { freezeControl: null, controlAudit: [], frozen: null, ...partial }
-}
-
-function task(taskRef: string, extra: Partial<TaskRecordWithHistory>): TaskRecordWithHistory {
-  return {
-    version: 1,
-    taskRef,
-    scope: 'content/tech/ai/dsh',
-    state: 'active',
-    history: [],
-    ...extra,
-  }
 }
 
 describe('freeze-side 投影三键 (registration + wire, Q1 单源分档)', () => {
@@ -280,7 +260,7 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
     expect(stored?.events).toHaveLength(1)
     expect(host.coldWrites).toHaveLength(1)
 
-    // A session nobody stored answers loud (routes 500, migration skips).
+    // A session nobody stored answers loud (routes 500).
     const miss = await side.setControl(SID_B, 'auto', 'web-ui')
     expect(miss).toEqual({ ok: false, reason: 'session-not-found' })
     side.dispose()
@@ -328,7 +308,7 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
   it('backfill writes the checkpoint back for a cold Session missing the three keys (zero log mutation)', async () => {
     const host = makeFakeHost()
     // No checkpoint, no log events: the blank shape a pre-existing Session
-    // ships when this feature never wrote it (its list row carried no gear).
+    // ships when this feature never wrote it (its list row carried no freeze keys).
     seedStored(host, SID, [])
     // Covered checkpoint: three keys in place → zero-I/O fast-path skip.
     seedStored(host, SID_B, [], { freezeControl: 'auto', frozen: null, freezeEnabled: true, sessionClass: 'bot-boss' })
@@ -355,247 +335,6 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
     // Second boot: the checkpoint now covers the keys → the pass writes nothing.
     await side.backfill()
     expect(host.coldWrites).toHaveLength(1)
-    side.dispose()
-  })
-})
-
-/** The retired-ledger fixture file: gear map + record residue + mirror rows. */
-function legacyFile(): FsmFile {
-  const residue = task('content/tech/ai/dsh/tasks.md#residue', {
-    session: { id: SID_B, mode: 'active', reason: '' },
-    freezeControl: 'human-freeze',
-  })
-  // The retired audit array rides as record residue (its schema declaration
-  // left with the retirement): assigned structurally, migrated+stripped by
-  // the boot pass (validation happens there, fail-loud).
-  ;(residue as { controlAudit?: unknown }).controlAudit = [
-    { who: 'web-ui', when: '2026-12-01T00:00:00.000Z', from: 'auto', to: 'human-freeze' },
-  ]
-  const file: FsmFile = {
-    version: 1,
-    scopes: {},
-    tasks: {
-      'content/tech/ai/dsh/tasks.md#residue': residue,
-      'content/tech/ai/dsh/tasks.md#mirror': task('content/tech/ai/dsh/tasks.md#mirror', {
-        session: { id: SID, mode: 'frozen', reason: '机冻排队' },
-      }),
-      'content/tech/ai/dsh/tasks.md#unbound': task('content/tech/ai/dsh/tasks.md#unbound', {
-        session: { id: '', mode: 'active', reason: '' },
-        freezeControl: 'human-thaw',
-      }),
-    },
-  }
-  // The retired top-level gear map rides as an unknown key (parse passes it
-  // through); tests seed it through the assembled constant (grep contract).
-  ;(file as unknown as Record<string, unknown>)[LEGACY_GEAR_KEY] = {
-    [SID]: { freezeControl: 'human-thaw', controlAudit: [{ who: 'boot', when: '2026-11-30T00:00:00.000Z', from: 'auto', to: 'human-thaw' }] },
-  }
-  return file
-}
-
-/** Capture the strip plan or fail the test (no `!` assertions). */
-function planOrThrow(plan: Parameters<typeof applyLegacyStrip>[1] | undefined): NonNullable<typeof plan> {
-  if (plan === undefined) throw new Error('commitStrip never fired')
-  return plan
-}
-
-/** 只带记录镜像的最小账（隔离守卫面，不带 gear/残值）。 */
-function mirrorOnlyFile(): FsmFile {
-  return {
-    version: 1,
-    scopes: {},
-    tasks: {
-      'content/tech/ai/dsh/tasks.md#mirror': task('content/tech/ai/dsh/tasks.md#mirror', {
-        session: { id: SID, mode: 'frozen', reason: '机冻排队' },
-      }),
-    },
-  }
-}
-
-describe('freeze-side 启动迁移 (migrateLegacyLedger, 半败不半清)', () => {
-  it('migrates gear map + record residue + record-mirror frozen rows, then strips the file side only when every write landed', async () => {
-    const host = makeFakeHost()
-    seedStored(host, SID)
-    seedStored(host, SID_B)
-    const side = createFreezeSide(host.ctx)
-    await side.mount()
-    const file = legacyFile()
-    let strip: Parameters<typeof applyLegacyStrip>[1] | undefined
-    const report = await side.migrateLegacyLedger(file, (plan) => { strip = plan })
-
-    expect(report.ok).toBe(true)
-    expect(report.migratedControls).toBe(2) // gear map (SID) + record residue (SID_B)
-    expect(report.migratedFrozen).toBe(1) // record-mirror row (SID)
-    expect(report.deadSkipped).toBe(0)
-    const plan = planOrThrow(strip)
-    expect(plan.gearKeys).toEqual([LEGACY_GEAR_KEY])
-    expect(plan.recordRefs).toContain('content/tech/ai/dsh/tasks.md#residue')
-    expect(plan.mirrorRefs).toContain('content/tech/ai/dsh/tasks.md#mirror') // Wave 2 镜像随消费入 strip 计划
-
-    // Session-side values landed (control + audit + frozen whole values).
-    expect(side.controlOf(SID)).toBe('human-thaw')
-    expect(side.auditOf(SID)[0]).toMatchObject({ who: 'boot', to: 'human-thaw' })
-    expect(side.controlOf(SID_B)).toBe('human-freeze')
-    expect(side.frozenOf(SID)).toEqual({ mode: 'frozen', reason: '机冻排队' })
-
-    // The strip is pure: apply it and the file side is gone, unbound residue stays.
-    applyLegacyStrip(file, plan)
-    expect((file as unknown as Record<string, unknown>)[LEGACY_GEAR_KEY]).toBeUndefined()
-    expect(file.tasks['content/tech/ai/dsh/tasks.md#residue']?.freezeControl).toBeUndefined()
-    expect((file.tasks['content/tech/ai/dsh/tasks.md#residue'] as { controlAudit?: unknown }).controlAudit).toBeUndefined()
-    expect(file.tasks['content/tech/ai/dsh/tasks.md#unbound']?.freezeControl).toBe('human-thaw') // 不可迁残值保留供回滚
-    // Wave 2 镜像撤除（refreeze-migrate-1219）：消费过的镜像归形、绑定 id 逐字不动。
-    const mirrorSession = file.tasks['content/tech/ai/dsh/tasks.md#mirror']?.session
-    expect(mirrorSession?.mode).toBe('active')
-    expect(mirrorSession?.reason).toBe('')
-    expect(mirrorSession?.id).toBe(SID)
-    side.dispose()
-  })
-
-  it('a re-run against a migrated ledger writes nothing (idempotent, no second strip)', async () => {
-    const host = makeFakeHost()
-    seedStored(host, SID)
-    seedStored(host, SID_B)
-    const side = createFreezeSide(host.ctx)
-    await side.mount()
-    const file = legacyFile()
-    await side.migrateLegacyLedger(file, (plan) => { applyLegacyStrip(file, plan) })
-    const eventsAfterFirst = host.stored.get(SID)?.events.length ?? 0
-    // 首 run 的 strip 已把镜像归形 → 第二轮无残值可导可清。
-    expect(file.tasks['content/tech/ai/dsh/tasks.md#mirror']?.session?.mode).toBe('active')
-
-    let strippedTwice = 0
-    const second = await side.migrateLegacyLedger(file, () => { strippedTwice += 1 })
-    expect(second.ok).toBe(true)
-    expect(second.migratedControls).toBe(0)
-    expect(second.migratedFrozen).toBe(0)
-    expect(strippedTwice).toBe(0) // nothing left to clear → commitStrip never fires
-    expect(host.stored.get(SID)?.events.length).toBe(eventsAfterFirst)
-    side.dispose()
-  })
-
-  it('复冻守卫（冷路径）：日志已有冻结史 + 会话侧已解 → 镜像零导入，残值随 strip 归形', async () => {
-    const host = makeFakeHost()
-    // 转录史 = 曾被冻（frozen≠null 整值记录）→ 后被自动醒（frozen→null、档位不动：
-    // control 仍 null —— 此形态下唯一能拦住复冻的就是日志史守卫本身）。
-    seedStored(host, SID, [
-      freezeRecordEvent(payload({ frozen: { mode: 'frozen', reason: '机冻排队' } }), 0),
-      freezeRecordEvent(payload({ frozen: null }), 1),
-    ])
-    const side = createFreezeSide(host.ctx)
-    await side.mount()
-    const file = mirrorOnlyFile()
-    let strip: Parameters<typeof applyLegacyStrip>[1] | undefined
-    const report = await side.migrateLegacyLedger(file, (plan) => { strip = plan })
-
-    expect(report.ok).toBe(true)
-    expect(report.migratedFrozen).toBe(0) // 重启不复冻（报障本体的反例读数）
-    expect(side.frozenOf(SID)).toBeNull()
-    // 镜像残值照样入 strip 计划 → 归形后下轮重跑真零写。
-    const plan = planOrThrow(strip)
-    expect(plan.mirrorRefs).toEqual(['content/tech/ai/dsh/tasks.md#mirror'])
-    applyLegacyStrip(file, plan)
-    const session = file.tasks['content/tech/ai/dsh/tasks.md#mirror']?.session
-    expect(session?.mode).toBe('active')
-    expect(session?.reason).toBe('')
-    expect(session?.id).toBe(SID) // 绑定 id 逐字不动
-    side.dispose()
-  })
-
-  it('复冻守卫（live 路径）：本 boot 已人解（index 见 human-thaw）→ 镜像零导入', async () => {
-    const host = makeFakeHost()
-    seedStored(host, SID)
-    const session = {
-      id: SID,
-      appended: [] as { type: string; data: unknown }[],
-      append(type: string, data: unknown, opts?: { readonly ignorable: true }) {
-        if (opts?.ignorable !== true) return undefined
-        session.appended.push({ type, data })
-        return { ignorable: true as const }
-      },
-    }
-    host.live.set(SID, session)
-    const side = createFreezeSide(host.ctx)
-    await side.mount()
-    // 人解 = wake 一记同落 frozen→null + control=human-thaw（报障会话的现场形态）。
-    expect(await side.freeze(SID, '机冻排队')).toEqual({ ok: true, changed: true })
-    expect(await side.wake(SID)).toEqual({ ok: true, changed: true })
-
-    const file = mirrorOnlyFile()
-    let strip: Parameters<typeof applyLegacyStrip>[1] | undefined
-    const report = await side.migrateLegacyLedger(file, (plan) => { strip = plan })
-    expect(report.ok).toBe(true)
-    expect(report.migratedFrozen).toBe(0) // live 路径读不到日志史，靠 human-thaw 证据守卫
-    expect(side.frozenOf(SID)).toBeNull()
-    expect(planOrThrow(strip).mirrorRefs).toEqual(['content/tech/ai/dsh/tasks.md#mirror'])
-    side.dispose()
-  })
-
-  it('对照：无冻结史的首迁照常导入（frozen migrates too, Q2 裁定不回退）', async () => {
-    const host = makeFakeHost()
-    seedStored(host, SID) // 空日志 = 从未在会话侧表过态
-    const side = createFreezeSide(host.ctx)
-    await side.mount()
-    const file = mirrorOnlyFile()
-    let strip: Parameters<typeof applyLegacyStrip>[1] | undefined
-    const report = await side.migrateLegacyLedger(file, (plan) => { strip = plan })
-    expect(report.ok).toBe(true)
-    expect(report.migratedFrozen).toBe(1)
-    expect(side.frozenOf(SID)).toEqual({ mode: 'frozen', reason: '机冻排队' })
-    applyLegacyStrip(file, planOrThrow(strip))
-    expect(file.tasks['content/tech/ai/dsh/tasks.md#mirror']?.session?.mode).toBe('active')
-    side.dispose()
-  })
-
-  it('half a migration keeps the file side: one failing session → ok:false, failures loud, zero strip', async () => {
-    const host = makeFakeHost()
-    seedStored(host, SID)
-    seedStored(host, SID_B)
-    host.failingStat.add(SID_B) // the second session's surface refuses
-    const side = createFreezeSide(host.ctx)
-    await side.mount()
-    const file = legacyFile()
-    let stripped = 0
-    const report = await side.migrateLegacyLedger(file, () => { stripped += 1 })
-    expect(report.ok).toBe(false)
-    expect(report.failures.join(' ')).toContain(SID_B)
-    expect(stripped).toBe(0)
-    // The landed half stays (session-side), the file half stays untouched.
-    expect(side.controlOf(SID)).toBe('human-thaw')
-    expect((file as unknown as Record<string, unknown>)[LEGACY_GEAR_KEY]).toBeDefined()
-    expect(file.tasks['content/tech/ai/dsh/tasks.md#residue']?.freezeControl).toBe('human-freeze')
-    side.dispose()
-  })
-
-  it('malformed legacy data fails loud BEFORE any write (fail-closed, file kept)', async () => {
-    const host = makeFakeHost()
-    seedStored(host, SID)
-    const side = createFreezeSide(host.ctx)
-    await side.mount()
-    const file = legacyFile()
-    ;(file as unknown as Record<string, Record<string, unknown>>)[LEGACY_GEAR_KEY] = { [SID]: { freezeControl: 'lock' } }
-    let stripped = 0
-    const report = await side.migrateLegacyLedger(file, () => { stripped += 1 })
-    expect(report.ok).toBe(false)
-    expect(report.failures.join(' ')).toContain('malformed')
-    expect(stripped).toBe(0)
-    expect(host.stored.get(SID)?.events ?? []).toHaveLength(0) // zero writes
-    expect(side.controlOf(SID)).toBe('human-thaw') // reads still fail open
-    side.dispose()
-  })
-
-  it('a dead session (janitor-gone) skips as success so the migration can ever complete', async () => {
-    const host = makeFakeHost()
-    seedStored(host, SID)
-    // SID_B is NOT stored: nothing to own.
-    const side = createFreezeSide(host.ctx)
-    await side.mount()
-    const file = legacyFile()
-    let strip: Parameters<typeof applyLegacyStrip>[1] | undefined
-    const report = await side.migrateLegacyLedger(file, (plan) => { strip = plan })
-    expect(report.ok).toBe(true)
-    expect(report.deadSkipped).toBe(1)
-    expect(planOrThrow(strip).recordRefs).toContain('content/tech/ai/dsh/tasks.md#residue')
     side.dispose()
   })
 })

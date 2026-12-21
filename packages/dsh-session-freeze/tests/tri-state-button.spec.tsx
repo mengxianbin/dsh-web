@@ -51,7 +51,7 @@ import { FsmFreezeMark } from '../src/client/FsmFreezeMark.tsx'
 import { resetFsmLookup } from '../src/client/api.ts'
 import { resetSummaryStore } from '../src/client/freezeSummary.ts'
 import { makeFreezeApiRoutes, type FreezeNativeRow, type FreezeNativeSource } from 'dsh-session-freeze'
-import { makeFakeFreezeSide, type FakeFreezeSide } from '../../dsh-task-fsm/tests/freeze-side-fixture.ts'
+import { makeFakeFreezeSide, type FakeFreezeSide } from './freeze-side-fixture.ts'
 import { installSummary } from './summary-fixture.ts'
 
 const fetchMock = vi.fn()

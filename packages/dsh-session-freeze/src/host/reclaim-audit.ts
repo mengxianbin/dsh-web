@@ -14,7 +14,7 @@
  * (appendFileSync wrapped; the kill/stop decisions are already made by the
  * time this runs — losing a line costs 复盘, never availability). The loss is
  * reported loud on the host console instead of vanishing (freeze-tier1-nofire-1217 R2).
- * @module dsh-task-fsm/host/reclaim-audit
+ * @module dsh-session-freeze/host/reclaim-audit
  */
 import { appendFileSync } from 'node:fs'
 import { join } from 'node:path'

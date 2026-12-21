@@ -1,5 +1,7 @@
 /**
- * Shared freeze-side fixtures (freeze-exit-fsm-1203 分期 3). NOT a spec —
+ * Shared freeze-side fixtures (freeze-exit-fsm-1203 分期 3; moved out of the
+ * retired task-fsm package's tests in 批4 = fsm-retire-closeout-1219, one
+ * copy, seven freeze-side specs reference it here). NOT a spec —
  * vitest only includes `.spec.ts(x)` files under `tests/`, so this module is
  * pure fixture surface shared by the route specs (fake face) and
  * `freeze-side.spec.ts` (fake Host services).
@@ -13,7 +15,7 @@
  *    serve fake `sessions` / `sessionPersistence` / `sessionProjectionCache`
  *    faces, so `createFreezeSide` runs its real write paths.
  *
- * test-standards-allow: dsh-task-fsm machine-behavior fixture — no user role
+ * test-standards-allow: dsh-session-freeze machine-behavior fixture — no user role
  * exists for a loopback route contract (bdd-title would be fiction).
  */
 import type { Context } from '@deepseek-ai/cordis'
@@ -21,12 +23,11 @@ import type { SessionEvent, SessionHeader, SessionLogOffset } from '@deepseek-ai
 import {
   defaultFreezeControl,
   type FreezeAuditEntry,
+  type FreezeControl,
   type FreezeSide,
   type FreezeWriteResult,
   type FrozenState,
-  type LegacyMigrationReport,
-} from '../../dsh-session-freeze/src/host/freeze-side.ts'
-import type { FreezeControl } from '../src/core/schema.ts'
+} from '../src/host/freeze-side.ts'
 
 /** The three dims a fake face tracks per session id. */
 export interface FakeFreezeState {
@@ -77,9 +78,6 @@ export function makeFakeFreezeSide(): FakeFreezeSide {
     async mount() { /* fixture context serves no cordis surface */ },
     async whenWriteSurface() { return true /* permissive face: this fixture always serves a write surface */ },
     async backfill() { /* fixtures seed `state` directly */ },
-    async migrateLegacyLedger(): Promise<LegacyMigrationReport> {
-      return { ok: true, migratedControls: 0, migratedFrozen: 0, deadSkipped: 0, strip: { gearKeys: [], recordRefs: [], mirrorRefs: [] }, failures: [] }
-    },
     async setControl(key, control, actor): Promise<FreezeWriteResult> {
       setControlCalls.push({ key, control, actor })
       if (holder.failNext !== undefined) {
@@ -218,8 +216,9 @@ function headerFor(id: string): SessionHeader {
  *   (抢跑复盘 2026-12-04 05:43:13): `'ready'` (default) serves
  *   `sessionPersistence` + `sessionProjectionCache` immediately; a number =
  *   attach after that many ms (slow service-mount shape); `'never'` keeps
- *   them absent (the deadline path — the migration's loud incomplete report
- *   must stay byte-identical).
+ *   them absent (the deadline path — `whenWriteSurface`'s bounded wait and
+ *   the loud fail-open report stay the consumers; the legacy-ledger
+ *   migration's report retired with 批4).
  */
 export interface FakeHostOptions {
   bare?: boolean

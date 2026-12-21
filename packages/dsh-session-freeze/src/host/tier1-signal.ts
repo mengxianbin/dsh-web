@@ -25,7 +25,7 @@
  * Seat: `DSH_HEAVY_IO_TIER1` env override, else beside the gate history at
  * `%LOCALAPPDATA%/dsh-heavy-io-gate/tier1-hold` — the gate's own directory,
  * so the harness reader needs no new path config either.
- * @module dsh-task-fsm/host/tier1-signal
+ * @module dsh-session-freeze/host/tier1-signal
  */
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'

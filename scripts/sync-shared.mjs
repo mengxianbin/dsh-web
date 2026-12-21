@@ -19,8 +19,9 @@
  * --check validates two things: every manifest target matches its source, and
  * no file outside the manifest carries the generated header. The second check
  * exists because a copy the manifest never names drifts in silence: that is
- * exactly how packages/dsh-task-fsm/src/host/http.ts went stale until
- * session-charset-guard-1127's typecheck exploded in an unrelated package.
+ * exactly how the (now retired with 批4) packages/dsh-task-fsm/src/host/http.ts
+ * went stale until session-charset-guard-1127's typecheck exploded in an
+ * unrelated package.
  * SYNC_SHARED_ROOT points both checks at a fixture tree; the tests use it to
  * exercise the exit code hermetically.
  */
@@ -137,9 +138,6 @@ const MANIFEST = [
       'packages/dsh-auto-route/src/dsh-home.ts',
       'packages/dsh-session-revive/src/dsh-home.ts',
       'packages/dsh-remote-bridge/src/host/dsh-home.ts',
-      // task-fsm's copy was never listed, so nothing ever fanned out to it
-      // (orphan found by the sync-shared-orphan-probe-1128 sweep).
-      'packages/dsh-task-fsm/src/dsh-home.ts',
       // L8b (fsm-retire-closeout-1219): the freeze plugin mounts its own host
       // entry, so it carries its own resolveDshHome copy (批4 摘 task-fsm 后
       // freeze 成为本条的最后在册目标之一).
@@ -192,9 +190,6 @@ const MANIFEST = [
       'packages/dsh-sysmon/src/mount-once.ts',
       'packages/dsh-auto-route/src/mount-once.ts',
       'packages/dsh-session-revive/src/mount-once.ts',
-      // Never listed until the sync-shared-orphan-probe-1128 sweep: task-fsm's
-      // generated copy sat outside the fan-out.
-      'packages/dsh-task-fsm/src/mount-once.ts',
       'packages/dsh-mimo-relogin/src/mount-once.ts',
       'packages/dsh-update/src/mount-once.ts',
       // L8b (fsm-retire-closeout-1219): the freeze plugin's own entry guards
@@ -275,9 +270,6 @@ const MANIFEST = [
       'packages/dsh-session-revive/src/host/loopback.ts',
       'packages/dsh-mimo-relogin/src/host/loopback.ts',
       'packages/dsh-sysmon/src/host/loopback.ts',
-      // task-fsm's copy was never listed on either line (same gap as its
-      // dsh-home.ts / mount-once.ts rows above).
-      'packages/dsh-task-fsm/src/host/loopback.ts',
       'packages/dsh-update/src/loopback.ts',
       'packages/dsh-browser-view/src/host/loopback.ts',
       // L8b (fsm-retire-closeout-1219): the freeze plugin's own routes fence
@@ -298,10 +290,6 @@ const MANIFEST = [
       'packages/dsh-remote-web-ui/src/http.ts',
       'packages/dsh-task-board/src/http.ts',
       'packages/dsh-task-board-github/src/host/http.ts',
-      // task-fsm keeps a generated copy too (its routes readBoundedJson); it was
-      // missing from this list, so its copy silently went stale until a typecheck
-      // caught the drift (session-charset-guard-1127).
-      'packages/dsh-task-fsm/src/host/http.ts',
       'packages/dsh-usage/src/host/http.ts',
       'packages/dsh-session-archive/src/host/http.ts',
       'packages/dsh-session-dispatch/src/host/http.ts',

@@ -14,6 +14,9 @@
     "engines": {
       "dsh": ">=0.2.1-rc.3"
     },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "inject": [
         "@deepseek-ai/dsh-client-connection",

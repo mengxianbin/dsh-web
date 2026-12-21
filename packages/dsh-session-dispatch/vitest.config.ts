@@ -5,13 +5,11 @@ export default defineConfig({
   plugins: [tsconfigPaths({
     projects: [
       './tsconfig.vitest.json',
-      // fsm-retire L8b 批3a: redispatch-leg.spec pulls dsh-task-fsm SOURCES in
-      // (REAL routes × leg e2e). Those files resolve their siblings BY NAME
-      // through their own tsconfig paths (freeze-out-fsm-1216 Phase B — no
-      // package dep), so the sibling projects must be visible here as
-      // importers — same mirror FSM's own vitest config carries for freeze.
-      // Dropped with the FSM imports in 批3c.
-      '../dsh-task-fsm/tsconfig.vitest.json',
+      // fsm-retire L8b 批3a: redispatch-leg.spec once pulled dsh-task-fsm
+      // SOURCES in (REAL routes × leg e2e); those imports dropped in 批3c and
+      // the sibling project row went with them in 批4. The freeze sibling
+      // stays: dispatch tests resolve freeze BY NAME through its own
+      // tsconfig paths (no package dep).
       '../dsh-session-freeze/tsconfig.vitest.json',
     ],
   })],

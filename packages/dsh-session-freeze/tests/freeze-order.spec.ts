@@ -1,12 +1,11 @@
 /**
- * freeze-order specs (Phase-3 细化批 step 4, §6.6 验收③ 的纯函数面):
- * the §6.6.3 freeze order (持闸者 → 运行中足迹降序 → 空闲足迹降序, D14 认稿
- * 回执 id=`d14-order`), the exemption-before-sort invariant, the wake order
- * riding the same key (D3 每拍取头), the #4 whitelist + 释放MB÷重跑损失 kill
- * data face (D14 杀序, step 6 consumes), and the file-backed context reader
+ * freeze-order specs (纯函数面; 冻结序 freezeOrder / 冻资格 isFreezeEligible
+ * 随机冻腿退役 = L8b 批4 ask-l8b-1 甲, 头注已改): the wake order riding the
+ * §6.6.3 key (D3 每拍取头), the #4 whitelist + 释放MB÷重跑损失 kill data face
+ * (D14 杀序, step 6 consumes), and the file-backed context reader
  * (history 持闸者 / metrics 足迹 / ledger grace+spawn — every read fails open).
  *
- * test-standards-allow: dsh-task-fsm machine-behavior fixture — a sort key
+ * test-standards-allow: dsh-session-freeze machine-behavior fixture — a sort key
  * and file parsers have no user role (bdd-title would be the fiction); bodies
  * are seed-arrange-assert (corpus style), same header convention as the
  * watcher spec.
@@ -15,11 +14,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import type { TaskRecord, TaskRecordWithHistory } from '../../dsh-task-fsm/src/core/schema.ts'
-import type { AttentionTable } from '../src/host/freeze-permission.ts'
 import {
   EMPTY_ORDER_CONTEXT, buildOrderContext, classifyKillCmd,
-  freezeOrder, isFreezeEligible, killOrder, wakeOrder,
+  killOrder, wakeOrder,
 } from '../src/host/freeze-order.ts'
 import type { FreezeOrderContext, FreezeRow, KillCandidate } from '../src/host/freeze-order.ts'
 import type { PidSessionTable } from '../src/host/pid-session-map.ts'
@@ -28,36 +25,15 @@ const NOW = Date.parse('2026-12-02T12:00:00.000Z')
 
 let dir: string
 
-function record(taskRef: string, sessionId: string, extra: Partial<TaskRecordWithHistory> = {}): TaskRecordWithHistory {
-  return {
-    version: 1,
-    taskRef,
-    scope: 'content/tech/ai/dsh',
-    state: 'active',
-    history: [],
-    session: { id: sessionId, mode: 'active', reason: '' },
-    ...extra,
-  }
+/** Post-FSM row shape: the binding anchor plus the session it binds (R7). */
+function row(taskRef: string, sessionId: string): FreezeRow {
+  return { taskRef, sessionId }
 }
-
-function row(taskRef: string, sessionId: string, extra: Partial<TaskRecord> = {}): FreezeRow {
-  return { taskRef, record: record(taskRef, sessionId, extra) }
-}
-
-/** Every seeded session is bot-worker inside a declared scope (permission constant). */
-const ATTENTION: AttentionTable = {
-  'session-a': 'bot-worker',
-  'session-b': 'bot-worker',
-  'session-c': 'bot-worker',
-  'session-d': 'bot-worker',
-  'session-human': 'human',
-}
-const SCOPES = new Set(['content/tech/ai/dsh'])
 
 function ctx(over: Partial<FreezeOrderContext> = {}): FreezeOrderContext {
   // 基底（2026-12-16 甲案 m-note #freeze-running-only-1216）：四个 bot 会话默认
-  // 运行中 = 各豁免专例的前置（出局原因才专属 human/thaw/grace/lifecycle）；
-  // 需要「停轮」语义的用例显式传 running 覆盖（负例见停轮豁免专例）。
+  // 运行中；醒序用例显式传 running/footprint/holderSessionId 覆盖出目标序
+  // （冻结序/冻资格的豁免专例随 freezeOrder 退役 = L8b 批4）。
   return {
     holderSessionId: null,
     footprint: new Map(),
@@ -75,104 +51,12 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-describe('冻结序 freezeOrder（§6.6.3 D14：持闸者 → 运行中 → 空闲，组内足迹降序）', () => {
-  it('豁免恒前置于排序：human / human-thaw / grace 先被滤掉（生命周期状态不再挡 — freeze-gate-retire-1209）', () => {
-    const rows: FreezeRow[] = [
-      row('t-human', 'session-human'),
-      row('t-thaw', 'session-a'),
-      row('t-grace', 'session-b'),
-      row('t-backlog', 'session-c', { state: 'backlog' }),
-      row('t-ok', 'session-d'),
-    ]
-    const order = freezeOrder(rows, ATTENTION, SCOPES, ctx({
-      grace: new Set(['session-b']),
-      footprint: new Map([['session-human', 9999], ['session-b', 9999]]),
-      // 三态档位单源 = 会话侧读口（记录侧残值兜底已随 Wave 2 下岗 = 偏离④）。
-      sessionControl: (sid) => (sid === 'session-a' ? 'human-thaw' : undefined),
-    }))
-    // t-backlog 只是任务记在 backlog，会话活着就照常入列（格判退役）；豁免三行仍进不了排序。
-    expect(order).toEqual(['t-backlog', 't-ok'])
-  })
-
-  it('持闸者排头 → 运行中按足迹降序；停轮（空闲）行不入列（2026-12-16 甲案改判）；taskRef 定序兜底', () => {
-    const rows: FreezeRow[] = [
-      row('t-idle-1', 'session-c'), // 停轮 3000 —— 甲案豁免，不再入候选
-      row('t-run-1', 'session-b'), // 运行中 500
-      row('t-run-2', 'session-a'), // 运行中 1500
-      row('t-holder', 'session-d'), // 持闸者 50（最小足迹仍最优先；持闸者自身须运行中）
-    ]
-    const order = freezeOrder(rows, ATTENTION, SCOPES, ctx({
-      holderSessionId: 'session-d',
-      footprint: new Map([['session-c', 3000], ['session-b', 500], ['session-a', 1500], ['session-d', 50]]),
-      running: new Set(['session-a', 'session-b', 'session-d']), // session-c 停轮
-    }))
-    expect(order).toEqual(['t-holder', 't-run-2', 't-run-1'])
-    expect(order).not.toContain('t-idle-1') // 停轮行豁免（甲案）
-  })
-
-  it('同键行按 taskRef 字典序（D10：出生/资历不进排序键，序可复算）', () => {
-    const rows: FreezeRow[] = [
-      // attempts 字段已随 S3 退场（r-attempts 零消费）——字典序判据不变（D10）
-      row('t-zzz', 'session-b'),
-      row('t-aaa', 'session-a'),
-    ]
-    expect(freezeOrder(rows, ATTENTION, SCOPES, ctx())).toEqual(['t-aaa', 't-zzz'])
-  })
-
-  it('isFreezeEligible 单独可查：权限表失败方向 = 不入列', () => {
-    expect(isFreezeEligible(record('t-x', 'session-unknown'), ATTENTION, SCOPES, ctx())).toBe(false) // 未分类 → human
-    expect(isFreezeEligible(record('t-x', 'session-a'), ATTENTION, SCOPES, ctx())).toBe(true)
-    expect(isFreezeEligible(record('t-x', 'session-a'), ATTENTION, SCOPES, ctx({ sessionControl: () => 'human-freeze' }))).toBe(true) // human-freeze 只挡唤醒，不挡冻结（读口单源）
-    // 残值兜底已下岗（裁决：偏离④）：record.freezeControl 不再参与豁免判定。
-    expect(isFreezeEligible(record('t-x', 'session-a', { freezeControl: 'human-thaw' }), ATTENTION, SCOPES, ctx())).toBe(true)
-    // 格判退役 (freeze-gate-retire-1209): 记录生命周期不再挡自动冻资格；无会话仍出局。
-    expect(isFreezeEligible(record('t-x', 'session-a', { state: 'done' }), ATTENTION, SCOPES, ctx())).toBe(true)
-    expect(isFreezeEligible(record('t-x', 'session-a', { state: 'backlog' }), ATTENTION, SCOPES, ctx())).toBe(true)
-    expect(isFreezeEligible(record('t-x', 'session-a', { state: 'done', session: undefined }), ATTENTION, SCOPES, ctx())).toBe(false)
-    // 读源改道（冻结态单源 = 会话侧 `sessionFrozen` 注入，镜像不作判据）：
-    expect(isFreezeEligible(record('t-x', 'session-a'), ATTENTION, SCOPES, ctx({ sessionFrozen: () => ({ mode: 'frozen', reason: 'r' }) }))).toBe(false) // 会话侧已冻 → 跳过
-    expect(isFreezeEligible(record('t-x', 'session-a'), ATTENTION, SCOPES, ctx({ sessionFrozen: () => ({ mode: 'locked', reason: 'r' }) }))).toBe(false) // locked 同跳
-    // 镜像喊冻、会话侧已解 → 照常入列（反向脱钩不挡冻）
-    expect(isFreezeEligible(record('t-x', 'session-a', { session: { id: 'session-a', mode: 'frozen', reason: 'stale' } }), ATTENTION, SCOPES, ctx({ sessionFrozen: () => null }))).toBe(true)
-    // 注入缺席 = 不跳（fail-open 到可冻，与 sessionControl 缺席同款）
-    expect(isFreezeEligible(record('t-x', 'session-a', { session: { id: 'session-a', mode: 'frozen', reason: 'stale' } }), ATTENTION, SCOPES, ctx())).toBe(true)
-  })
-
-  it('停轮行全豁免（红/黄/绿/灰/💤 各一）——候选谓词 = ∈ ctx.running（2026-12-16 甲案 m-note #freeze-running-only-1216）', () => {
-    const stopped = ['session-red', 'session-yellow', 'session-green', 'session-gray', 'session-zzz']
-    // 停轮五行 + 运行中 session-a 全部 bot-worker、scope 内、未冻、无 grace ——
-    // 出局原因只可能是「停轮」这一个门（漏分会把 session-a 误判 human 而假绿）。
-    const attention: AttentionTable = {
-      ...Object.fromEntries(stopped.map((id) => [id, 'bot-worker'])),
-      'session-a': 'bot-worker',
-    }
-    const rows: FreezeRow[] = [
-      row('t-red', 'session-red'), // 🔴 上轮失败待处理
-      row('t-yellow', 'session-yellow'), // 🟡 ask 待答
-      row('t-green', 'session-green'), // 🟢 完成待收讫
-      row('t-gray', 'session-gray'), // 灰 空闲
-      row('t-zzz', 'session-zzz'), // 💤 待唤醒
-      row('t-run', 'session-a'), // 运行中
-    ]
-    const order = freezeOrder(rows, attention, SCOPES, ctx({
-      footprint: new Map([...stopped.map((id): [string, number] => [id, 9999]), ['session-a', 100]]),
-      running: new Set(['session-a']),
-    }))
-    expect(order).toEqual(['t-run']) // 足迹最大的五行全是停轮行——照样一个不入
-    for (const id of stopped) {
-      expect(isFreezeEligible(record('t-x', id), attention, SCOPES, ctx({ running: new Set(['session-a']) }))).toBe(false)
-    }
-    // 豁免随状态动态：同一行一旦运行中即可入列（待处理被消费后回到可冻池）
-    expect(isFreezeEligible(record('t-x', 'session-red'), attention, SCOPES, ctx({ running: new Set(['session-red']) }))).toBe(true)
-  })
-})
-
 describe('醒序 wakeOrder（D3 每拍取头：同一 §6.6.3 键）', () => {
   it('持闸者先醒、组内足迹降序（E4 目标筛选归调用方，这里只定序）', () => {
     const targets: FreezeRow[] = [
-      { taskRef: 't-idle', record: { ...record('t-idle', 'session-c'), session: { id: 'session-c', mode: 'frozen', reason: '' }, cause: 'quota-wait' } },
-      { taskRef: 't-holder', record: { ...record('t-holder', 'session-d'), session: { id: 'session-d', mode: 'frozen', reason: '' }, cause: 'quota-wait' } },
-      { taskRef: 't-run', record: { ...record('t-run', 'session-a'), session: { id: 'session-a', mode: 'frozen', reason: '' }, cause: 'quota-wait' } },
+      row('t-idle', 'session-c'),
+      row('t-holder', 'session-d'),
+      row('t-run', 'session-a'),
     ]
     const order = wakeOrder(targets, ctx({
       holderSessionId: 'session-d',

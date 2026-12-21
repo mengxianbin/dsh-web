@@ -3,18 +3,21 @@
  * (fsm-retire-closeout-1219 L8b 批1; 挂载切换点 = 批4, 在此之前本入口只
  * 落码 + 测试, roster 零改动 = 双挂零风险).
  *
- * What moves here from `dsh-task-fsm/src/index.ts` (批4 同窗切换):
+ * What moved here from `dsh-task-fsm/src/index.ts` (批4 同窗切换):
  *   · `createFreezeSide` + `mount()` + the write-surface gate + `backfill`
  *     boot IIFE — MINUS the legacy-ledger migration (`migrateLegacyLedger`
  *     + `applyLegacyStrip`): that one-shot ran its course under
  *     refreeze-migrate-1219 Wave 2 (file side stripped; closeout grep =
- *     0 hits), and its腿 dies with the FSM file by 卡②乙 ruling;
+ *     0 hits), and its腿 died with the FSM file by 卡②乙 ruling;
  *   · route registration — the four `/api/session-freeze/*` endpoints
- *     (freeze-api.ts), replacing the fsm-mounted `/api/task-fsm/{wake,freeze,
- *     freeze-control,session}` half once clients migrate (批3d);
- *   · (批4) the §6.4 dual-threshold MemFloorWatcher with its native
- *     candidate source — deferred behind ASK-L8b-1 (scope 门裁定) and the
- *     roster switch so production never runs two watchers.
+ *     (freeze-api.ts); the fsm-mounted `/api/task-fsm/{wake,freeze,
+ *     freeze-control,session}` half died with the package (client migrated
+ *     批3d);
+ *   · (批4, ASK-L8b-1 甲) the §6.4 dual-threshold MemFloorWatcher — kill leg
+ *     + wake leg only (the auto-freeze leg retired), wake candidates from
+ *     the native session face (`GET /api/session.query` list mode); loaders
+ *     and seams moved verbatim from the fsm host entry. Production never ran
+ *     two watchers: this mounts only after the roster switch kills fsm's.
  *
  * Config rides zod (Standard Schema — cordis `resolveConfig` validates
  * through `Config['~standard']`, fiber.ts:50-53, and zod v4 implements it).
@@ -27,10 +30,48 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { z } from 'zod'
 import { mountOnce } from '../mount-once.ts'
+import { resolveDshHome } from '../dsh-home.ts'
 import { createFreezeSide } from './freeze-side.ts'
 import { FREEZE_API_PREFIX, makeFreezeApiRoutes } from './freeze-api.ts'
 import { createNativeSource } from './native-source.ts'
-import { DEFAULT_TIME_AXIS_MS, DEFAULT_WATCH_PERIOD_MS } from './mem-floor-watcher.ts'
+import {
+  DEFAULT_TIME_AXIS_MS, DEFAULT_WATCH_PERIOD_MS, MemFloorWatcher,
+} from './mem-floor-watcher.ts'
+import { buildPidSessionTable, fetchShellEntries } from './pid-session-map.ts'
+import { reclaimKillTick } from './reclaim-kill.ts'
+import type { FreezeRow } from './freeze-order.ts'
+
+/**
+ * Structural view of the host session controller's list face — the §6.6.3
+ * 「回合运行中」 source (same envelope dsh-session-revive's sweep consumes;
+ * declared structurally so this leaf plugin takes no dependency on the
+ * session package). Moved from the fsm host entry with the watcher (批4).
+ */
+interface SessionListLike {
+  list(request: { includeArchived: boolean; includeSubagents: boolean; trimHeavyProjections: boolean }): Promise<{
+    readonly items: readonly { readonly sessionId?: unknown; readonly running?: unknown }[]
+  }>
+}
+
+/**
+ * 「回合运行中」读面降级告警（C 腿, freeze-tier1-nofire-1217）: `loadRunning`
+ * answering the empty set is a *degradation*, and a permanently silent one is
+ * how 档1 红拍 ended up with `stop-red-skip=no-running` and zero footprint.
+ * State-change dedupe only — the watcher ticks every 10s, so a constant state
+ * must not flood the host log; an empty message clears the state (recovery
+ * re-arms the next distinct warning). Moved from the fsm host entry (批4).
+ * @param message - degradation reason, or `''` to mark the face healthy again.
+ */
+let runningFaceState = ''
+function warnRunningFace(message: string): void {
+  if (message === '') {
+    runningFaceState = ''
+    return
+  }
+  if (runningFaceState === message) return
+  runningFaceState = message
+  console.warn(`[session-freeze] loadRunning 读面降级（fail-open，返回空集）：${message}`)
+}
 
 export const name = 'dsh-session-freeze'
 export const inject = ['webServer']
@@ -87,7 +128,100 @@ export const apply = mountOnce('dsh-session-freeze', (ctx: Context, config?: z.i
     const routes = makeFreezeApiRoutes({ freezeSide, freezeEnabled, native })
     const disposers = routes.map((route) => ctx.webServer.register({ ...route, auth: 'anonymous' }))
     console.info(`[session-freeze] mounted ${routes.length} routes under ${FREEZE_API_PREFIX} (freezeEnabled=${String(freezeEnabled)})`)
+    // §6.4 双阈值扳机 (freeze-reclaim-phase2-1127 + Phase-3 细化批 §6.6):
+    // bounded watcher; period clamped ≥10s inside the class (D1 拍频), reads
+    // are os.freemem-class (zero subprocess) and every anomaly fails open.
+    // 进场 800M → 档2 kill（自动冻腿退役 = ask-l8b-1 甲）/ 中带死区 /
+    // 唤醒 1600M 放行每拍 1（D3）, each line held ≥30s (memFloorTimeAxisMs).
+    // The three loaders refresh the §6.6.3 data face + the wake candidate set
+    // before a tick (async; the tick itself only reads the caches — a failed
+    // refresh keeps the stale one).
+    const watcher = freezeEnabled ? new MemFloorWatcher({
+      dshHome: resolveDshHome(),
+      // 分期 3 写/读面单源（freeze-exit-fsm-1203）: 醒腿写会话侧 +
+      // 三态读口 controlOf 都走同一个 face（⛔ watcher 内不自立缺省）。
+      freezeSide,
+      periodMs: parsed.memFloorPeriodMs,
+      timeAxisMs: parsed.memFloorTimeAxisMs,
+      // D15 表: the shells introspection route (loopback origin read per
+      // attempt — it may bind late), the direct pid→session source.
+      loadPidTable: async () => {
+        const origin = ctx.webServer.getOrigin?.()
+        if (origin === undefined || origin === '') return buildPidSessionTable([], [])
+        const shells = await fetchShellEntries(`${origin}/api/win-bash/shells`)
+        return buildPidSessionTable(shells, [])
+      },
+      // 回合运行中: sessionController.list running rows (soft read — an
+      // unmounted controller answers the empty set, ordering degrades only).
+      // 缺席/抛错必须响亮（C 腿）: 恒空读面正是红拍 skip=no-running 的生产命中面。
+      loadRunning: async () => {
+        const controller = (ctx as unknown as { sessionController?: SessionListLike }).sessionController
+        if (controller === undefined) {
+          warnRunningFace('sessionController 未注入（inject 只声明 webServer → list 面缺席）')
+          return new Set<string>()
+        }
+        try {
+          const listed = await controller.list({ includeArchived: false, includeSubagents: true, trimHeavyProjections: true })
+          const running = new Set<string>()
+          for (const row of listed.items) {
+            if (row.running === true && typeof row.sessionId === 'string' && row.sessionId !== '') running.add(row.sessionId)
+          }
+          warnRunningFace('')
+          return running
+        } catch (error) {
+          warnRunningFace(`sessionController.list 抛错：${error instanceof Error ? error.message : String(error)}`)
+          return new Set<string>()
+        }
+      },
+      // 醒腿候选 (批4 换源): list mode of `GET /api/session.query` (the
+      // loopback fence is the route's own) — rows carrying `extensions.taskRef`
+      // are the task-bound seats the wake pass ranks. The route pre-excludes
+      // archived ids at enumeration (running-archived stays visible =
+      // online), so this sees exactly the online corpus. fail-open: a throw
+      // keeps the previous cache inside the watcher.
+      loadNativeRows: async (): Promise<readonly FreezeRow[]> => {
+        const origin = ctx.webServer.getOrigin?.()
+        if (origin === undefined || origin === '') return []
+        const response = await fetch(`${origin}/api/session.query`)
+        if (!response.ok) throw new Error(`session.query HTTP ${String(response.status)}`)
+        const body = await response.json() as { ok?: unknown; rows?: unknown }
+        if (body.ok !== true || !Array.isArray(body.rows)) throw new Error('session.query 畸形响应（ok≠true 或 rows 非数组）')
+        const rows: FreezeRow[] = []
+        for (const raw of body.rows) {
+          const row = raw as { id?: unknown; extensions?: Record<string, unknown> }
+          const taskRef = row.extensions?.taskRef
+          if (typeof row.id === 'string' && row.id !== '' && typeof taskRef === 'string' && taskRef !== '') {
+            rows.push({ taskRef, sessionId: row.id })
+          }
+        }
+        return rows
+      },
+      // 档1 红（§5.2, 裁定 red-trigger「越 800M 当拍即红」）: loopback POST
+      // session-stop（actor=mem-reclaim — 路由侧 console 审计 + watcher 侧
+      // §5.4 留痕双通道）。每拍 best-effort、失败下拍重试（fail-open）。
+      // origin 未绑 = 缝做不了事 → **抛**给 watcher 记 `error=cancel-seam`
+      // （freeze-tier1-nofire-1217）：静默 return 会让账上写成「已停」的假成功。
+      cancelRunning: (sessionIds) => {
+        const origin = ctx.webServer.getOrigin?.()
+        if (origin === undefined || origin === '') {
+          throw new Error('webServer.getOrigin 未绑定（loopback POST 无法发出）')
+        }
+        for (const sessionId of sessionIds) {
+          void fetch(`${origin}/api/session-stop`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId, actor: 'mem-reclaim' }),
+          }).catch(() => undefined)
+        }
+      },
+      // 档2 kill（§6.6.6, D7 K=3 / D12 每杀回读 / #4 白名单 / #15 自账池）:
+      // 生产接线位——测试/降级面 killTick 缺省 = no-op（真执行器会读真机
+      // history 池，绝不做类内默认值）。
+      killTick: reclaimKillTick,
+    }) : null
+    watcher?.start()
     return () => {
+      watcher?.stop()
       freezeSide.dispose()
       for (const dispose of disposers) {
         try {

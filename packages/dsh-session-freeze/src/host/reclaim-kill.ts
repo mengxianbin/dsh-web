@@ -108,7 +108,7 @@
  * relocation table read are the only spawns in the reclaim face, so the
  * watcher source itself stays zero-child-process (its spec greps for that,
  * scoped to the watcher file).
- * @module dsh-task-fsm/host/reclaim-kill
+ * @module dsh-session-freeze/host/reclaim-kill
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'

@@ -33,7 +33,7 @@
  * enumeration would need a process walk, which the watcher's zero-subprocess
  * rule forbids. Unattributed work ranks as footprint 0 (freeze later), the
  * safe direction.
- * @module dsh-task-fsm/host/pid-session-map
+ * @module dsh-session-freeze/host/pid-session-map
  */
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'

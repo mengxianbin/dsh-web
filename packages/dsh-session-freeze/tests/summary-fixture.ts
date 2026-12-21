@@ -7,7 +7,7 @@
  * projection push; `reset` in the spec's beforeEach restores the unbound
  * (view-fallback) state.
  *
- * test-standards-allow: dsh-task-fsm machine-behavior fixture — no user
+ * test-standards-allow: dsh-session-freeze machine-behavior fixture — no user
  * role exists for a projection store contract (bdd-title would be fiction).
  */
 import { bindSummaryStore, type SessionListFace } from '../src/client/freezeSummary.ts'

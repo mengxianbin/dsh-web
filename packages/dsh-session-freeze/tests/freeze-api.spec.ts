@@ -23,7 +23,7 @@
  *     [frozen], freezeEnabled} with the record-only fields GONE, batch =
  *     one native call + trim/dedupe + the native 64 cap.
  *
- * test-standards-allow: dsh-task-fsm machine-behavior fixture — no user role
+ * test-standards-allow: dsh-session-freeze machine-behavior fixture — no user role
  * exists for a loopback route contract (bdd-title would be fiction).
  */
 import { describe, expect, it } from 'vitest'
@@ -37,7 +37,7 @@ import {
   type FreezeNativeRow,
   type FreezeNativeSource,
 } from '../src/host/freeze-api.ts'
-import { makeFakeFreezeSide, type FakeFreezeSide } from '../../dsh-task-fsm/tests/freeze-side-fixture.ts'
+import { makeFakeFreezeSide, type FakeFreezeSide } from './freeze-side-fixture.ts'
 
 const SID = 'session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
 const SID_B = 'session-bbbbbbbb-cccc-dddd-eeee-ffffffffffff'

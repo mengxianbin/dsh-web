@@ -3,10 +3,10 @@
  * (fsm-retire-closeout-1219 L8b 批1; 落点裁定 = tcard2-freeze-home 乙「迁
  * dsh-session-freeze 且改路径名」, 新前缀缺省 `/api/session-freeze/*`).
  *
- * This is the SELF-HELD twin of `freeze-routes.ts`: the legacy half keeps
- * riding fsm's deps bag (store / deriveQueue / dual-form record lookup) under
- * `/api/task-fsm/*` until the package dies (批4) — the client moved onto this
- * half in 批3d —; this half owns everything it needs — loopback fence, bounded body
+ * This half is fully SELF-HELD: the legacy twin (`freeze-routes.ts`, riding
+ * fsm's deps bag under `/api/task-fsm/*`) died with 批4 — the client moved
+ * onto this half in 批3d —; this half owns everything it needs — loopback
+ * fence, bounded body
  * reader and JSON writer come from this package's own sync-shared copies
  * (`./loopback.ts`, `./http.ts`), and the record side of the dual-form key
  * resolution (裁定 B) is replaced by the NATIVE session face:
