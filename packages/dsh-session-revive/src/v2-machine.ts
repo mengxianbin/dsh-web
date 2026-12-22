@@ -728,7 +728,21 @@ export class ReviveV2Machine {
       if (pending === undefined) continue
       if (state.stopped !== null || state.relaying || state.attempt !== undefined) continue
       const route = state.route ?? this.currentRoute
-      if (route === undefined) continue
+      if (route === undefined) {
+        // quota-strand-restart-1222 (c): this skip used to be a silent
+        // `continue` — the 2026-12-21 strand parked five routeless pendings
+        // at 1Hz with zero evidence. Once the deadline is actually due it
+        // now leaves the same defer line the sibling gates leave and pushes
+        // the re-check one cycle (the frozen/ask-pending cadence), so a
+        // never-changing decision cannot spin and an early pass never pulls
+        // the staggered plannedAt forward: the pending stays parked until
+        // the boot fold or the sweep's seedRoute fills the route, then
+        // releases normally.
+        if (at < Math.max(pending.plannedAt, state.cooldownUntil)) continue
+        state.pending = { ...pending, plannedAt: at + FSM_RECHECK_MS }
+        records.push({ kind: 'v2-gate', at, sessionId, verdict: 'defer', why: 'route-unknown' })
+        continue
+      }
       const cached = this.routes.get(routeKey(route.provider))
       if (cached === undefined || !cached.ok) continue
       const fireAt = Math.max(pending.plannedAt, state.cooldownUntil)
