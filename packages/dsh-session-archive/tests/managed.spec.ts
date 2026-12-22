@@ -1,8 +1,9 @@
 // @vitest-environment node
 /**
- * 归档托管档 (archive-reliable-managed-1128 子任务B):
- * - B-⑥ session type → 默认档 (human → 非托管, bot-* → 托管), type decides
- *   the DEFAULT only — an explicit override always wins;
+ * 归档托管档 (archive-reliable-managed-1128 子任务B; **冻结档位推导层切除 =
+ * row-perm-triaxis-1221, 2026-12-21**):
+ * - B-⑥ session type → 类型缺省 (human/未记录 → 非托管, bot-* → 托管), 类型只
+ *   决定缺省 —— 显式 override 恒胜;
  * - B-⑦ bidirectional human override through `POST /managed`, persisted in
  *   `managed.json` and restart-safe (an override that did not survive a new
  *   service instance is a rejection);
@@ -12,11 +13,21 @@
  *   的仍要拦), and a plain manual archive still works for a non-managed id
  *   (非托管 = 等人工, not 禁人工);
  * - B-⑩ recovery channel unchanged: the archived session restores through
- *   the same `POST /unarchive` path.
+ *   the same `POST /unarchive` path;
+ * - **推导层已切除 (row-perm-triaxis-1221)**: 旧「归档档位由冻结档位推导」
+ *   (session-row-build-1202 §九②, `readFreezeControls` + checkpoint 收编 +
+ *   2/4 参签名) 整段退役 —— 冻结权限与归档权限拆成两条独立轴 (8 组合独立
+ *   表达), 归档轴缺省 = 类型二分直切不回填. 本文件断言唯一权威 = src 实读:
+ *   managed-store.ts `defaultManagedMode(sessionClass)` 1 参、
+ *   `resolveManaged(doc, id, sessionClass)` 3 参; janitor `managedState` /
+ *   `setManaged` 走 `resolveManaged(managedDoc, id, identity.get(id))`,
+ *   `sessionType` = identity 表回退 `?? 'human'`. 验收判据③ = 类缺省全类
+ *   矩阵机检. 判据源 = 会话 row-perm-triaxis-1221 用户裁定原话「human 默认
+ *   双非, worker 默认 双托」「boss 改双托」「直切不回填」, date 实读 2026-12-21.
  * @module tests/managed.spec
  */
 
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { afterAll, describe, expect, it } from 'vitest'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { AddressInfo } from 'node:net'
@@ -24,7 +35,7 @@ import { join } from 'node:path'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService } from '../src/host/janitor.ts'
-import { defaultManagedMode, deserializeManaged, managedPath, readFreezeControls, readManaged, resolveManaged, writeManaged } from '../src/host/managed-store.ts'
+import { defaultManagedMode, deserializeManaged, managedPath, readManaged, resolveManaged, writeManaged } from '../src/host/managed-store.ts'
 import { deserializeLedger } from '../src/host/ledger.ts'
 import { createFakeHost, fakeContext, fixtureSources, greenHandoffReader } from './fixtures.ts'
 
@@ -57,6 +68,8 @@ async function post(url: string, path: string, body: unknown): Promise<{ status:
 }
 
 const SID = 'session-managed-1'
+/** Second id for the 切轴 integration leg (human class — the opposite flip). */
+const HID = 'session-managed-human-1'
 const REF = 'content/tech/ai/dsh/tasks.md#managed-task'
 
 /** A green four-tuple service over a fake home (so the managed gate is the only refusal left). */
@@ -241,104 +254,66 @@ describe('B-⑩ recovery channel + ledger vocabulary', () => {
   })
 })
 
-describe('归档档位由冻结档位推导 (session-row-build-1202 §九② 拍板)', () => {
-  it('defaultManagedMode: 人解/人冻 → 非托管, 托管 → 托管; 无 FSM 记录回退类型默认; 读不到 fail-closed', () => {
-    // 冻结档位在场 → 由它推导 (归档档位被冻结档位收编, §二#8).
-    expect(defaultManagedMode('bot-worker', 'human-thaw')).toBe('non-managed')
-    expect(defaultManagedMode('bot-worker', 'human-freeze')).toBe('non-managed')
-    expect(defaultManagedMode('human', 'auto')).toBe('managed')
-    expect(defaultManagedMode(undefined, 'auto')).toBe('managed')
-    // 会话无 FSM 记录 → 回退原 sessionClass 默认 (fail-safe, 旧行为逐字不变).
-    expect(defaultManagedMode('bot-worker')).toBe('managed')
+// 冻结档位推导层已切除 (row-perm-triaxis-1221, 2026-12-21): 旧 describe
+// 「归档档位由冻结档位推导 (session-row-build-1202 §九② 拍板)」整段改写 ——
+// 三轴拆分后冻结权限与归档权限是两条独立轴, 归档轴不再被冻结轴收编.
+describe('冻结档位推导层已切除 (row-perm-triaxis-1221, 2026-12-21)', () => {
+  it('验收判据③ 类缺省机检: defaultManagedMode 全类矩阵 — 类型二分, 冻结档位无处可传', () => {
+    // 全类矩阵 (IdentityClass 域 = human | bot-boss | bot-worker + undefined):
+    // human/未记录 → 非托管 (双非), 任何 bot-* → 托管 (双托, boss 改双托).
     expect(defaultManagedMode('human')).toBe('non-managed')
     expect(defaultManagedMode(undefined)).toBe('non-managed')
-    // FSM state 读不到 (null) → fail-closed 保守: 自动化宁可不归档.
-    expect(defaultManagedMode('bot-worker', null)).toBe('non-managed')
-    expect(defaultManagedMode('human', null)).toBe('non-managed')
+    expect(defaultManagedMode('bot-boss')).toBe('managed')
+    expect(defaultManagedMode('bot-worker')).toBe('managed')
+    // 旧推导签名的冻结档位参数已删 (TS 编译即闸, 此处运行时 arity 复核):
+    // defaultManagedMode 1 参 / resolveManaged 3 参, 冻结档位值 (auto/human-*)
+    // 在归档轴推导面无处可落.
+    expect(defaultManagedMode.length).toBe(1)
+    expect(resolveManaged.length).toBe(3)
   })
 
-  it('resolveManaged: override 仍最优先, 推导只改默认面', () => {
+  it('resolveManaged (3 参): override 恒胜, 缺省纯看类型 — 旧「gear 收编」语义退役', () => {
+    // override 最优先, 且与类型缺省方向无关 (human + override managed → 托管).
     const withOverride = { version: 1 as const, entries: { [SID]: 'managed' as const } }
-    expect(resolveManaged(withOverride, SID, 'human', new Map([[SID, 'human-freeze']])))
-      .toEqual({ mode: 'managed', source: 'override' })
+    expect(resolveManaged(withOverride, SID, 'human')).toEqual({ mode: 'managed', source: 'override' })
+    // 缺省纯看类型: 旧断言 (class human + gear auto → 托管 / bot-worker +
+    // gear human-thaw → 非托管) 随推导层退役, 现只由类型决定.
     const empty = { version: 1 as const, entries: {} }
-    expect(resolveManaged(empty, SID, 'human', new Map([[SID, 'auto']]))).toEqual({ mode: 'managed', source: 'default' })
-    expect(resolveManaged(empty, SID, 'bot-worker', new Map([[SID, 'human-thaw']]))).toEqual({ mode: 'non-managed', source: 'default' })
-    expect(resolveManaged(empty, SID, 'bot-worker', null)).toEqual({ mode: 'non-managed', source: 'default' })
-    // 模式库不可读仍最保守 (B-⑧ 契约不动).
-    expect(resolveManaged(null, SID, 'bot-worker', new Map([[SID, 'auto']]))).toEqual({ mode: 'non-managed', source: 'default' })
+    expect(resolveManaged(empty, SID, 'human')).toEqual({ mode: 'non-managed', source: 'default' })
+    expect(resolveManaged(empty, SID, undefined)).toEqual({ mode: 'non-managed', source: 'default' })
+    expect(resolveManaged(empty, SID, 'bot-worker')).toEqual({ mode: 'managed', source: 'default' })
+    expect(resolveManaged(empty, SID, 'bot-boss')).toEqual({ mode: 'managed', source: 'default' })
+    // 反向 override 也可表达: 归档轴任一值 × 任一类型 (轴独立 = 8 组合可表达
+    // 的归档半边, 直切不回填).
+    const down = { version: 1 as const, entries: { [SID]: 'non-managed' as const } }
+    expect(resolveManaged(down, SID, 'bot-worker')).toEqual({ mode: 'non-managed', source: 'override' })
+    // 模式库不可读 → fail-closed 非托管 (B-⑧ 契约不动).
+    expect(resolveManaged(null, SID, 'bot-worker')).toEqual({ mode: 'non-managed', source: 'default' })
   })
 
-  it('readFreezeControls: 无投影目录 → 空表, 按 checkpoint 档位入表, 目录不可读 → null (fail-closed)', async () => {
-    const host = greenHost()
-    // 冻结投影检查点缺席 = 插件没挂 / 会话都没设过档 → 空表 (回退类型默认, 不是激进值).
-    expect(await readFreezeControls(host.home)).toEqual(new Map())
-
-    const dir = join(host.home, 'storages', 'session_projcache', 'sessions')
-    mkdirSync(dir, { recursive: true })
-    // 检查点 = `rows.freezeControl.val`（单源 = 会话侧投影键, freeze-exit-fsm-1203 分期 3）。
-    const checkpoint = (control: unknown): string => JSON.stringify({
-      record: { rows: { freezeControl: { val: { control, audit: [], class: 'bot-boss' } } } },
-    })
-    writeFileSync(join(dir, `${SID}.json`), checkpoint('human-freeze')) // 光身 id 文件名 → session- 前缀化
-    writeFileSync(join(dir, 'session-auto-1.json'), checkpoint('auto'))
-    writeFileSync(join(dir, 'session-thaw-1.json'), checkpoint('human-thaw'))
-    writeFileSync(join(dir, 'session-class-only-1.json'), JSON.stringify({ record: { rows: { sessionClass: { val: 'human' } } } }))
-    const map = await readFreezeControls(host.home)
-    expect(map?.get(SID)).toBe('human-freeze')
-    expect(map?.get('session-auto-1')).toBe('auto')
-    expect(map?.get('session-thaw-1')).toBe('human-thaw')
-    expect(map?.has('session-class-only-1')).toBe(false) // 无档位行 → 不入表（缺省归 session-class 腿）
-    expect(map?.size).toBe(3)
-
-    // 目录读不到（占位文件 → readdir 非 ENOENT）→ fail-closed null（读不到 = 保守）。
-    rmSync(dir, { recursive: true, force: true })
-    writeFileSync(dir, 'not a directory', 'utf8')
-    expect(await readFreezeControls(host.home)).toBeNull()
-  })
-
-  it('readFreezeControls: 未设档位/单文件坏 → 不入表, 走 session-class 腿（与 §6.2 分档逐字等价）', async () => {
-    const host = greenHost()
-    const dir = join(host.home, 'storages', 'session_projcache', 'sessions')
-    mkdirSync(dir, { recursive: true })
-    // 四种「没有已存档位」的形态：存 null（从未设过）/ 无档位行 / 单文件坏 / 会话缺席。
-    writeFileSync(join(dir, 'session-null.json'), JSON.stringify({
-      record: { rows: { freezeControl: { val: { control: null, audit: [], class: 'human' } } } },
-    }))
-    writeFileSync(join(dir, 'session-nogear.json'), JSON.stringify({ record: { rows: { seal: { val: 'x' } } } }))
-    writeFileSync(join(dir, 'session-broken.json'), '{not json')
-    const map = await readFreezeControls(host.home)
-    expect(map).toEqual(new Map())
-    // 这些会话在 resolveManaged 里走既有 session-class 腿；因 IdentityClass 与分档
-    // 同为三值域，该腿结果与 §6.2 分档（human·未知 → human-thaw、bot* → auto）一致。
-    const doc = { version: 1 as const, entries: {} }
-    expect(resolveManaged(doc, 'session-null', 'human', map)).toEqual({ mode: 'non-managed', source: 'default' })
-    expect(resolveManaged(doc, 'session-null', 'bot-boss', map)).toEqual({ mode: 'managed', source: 'default' })
-    expect(resolveManaged(doc, 'session-nogear', undefined, map)).toEqual({ mode: 'non-managed', source: 'default' })
-    expect(resolveManaged(doc, 'session-broken', 'bot-worker', map)).toEqual({ mode: 'managed', source: 'default' })
-    // 等价性背书：缺省腿与分档腿分别走，结果逐字相同（三值域映射）。
-    expect(defaultManagedMode('human', undefined)).toBe(defaultManagedMode('human', 'human-thaw'))
-    expect(defaultManagedMode('bot-boss', undefined)).toBe(defaultManagedMode('bot-boss', 'auto'))
-    expect(defaultManagedMode(undefined, undefined)).toBe(defaultManagedMode(undefined, 'human-thaw'))
-    // 镜像整体读不到 → null → fail-closed 非托管（语义逐字不变）。
-    expect(resolveManaged(doc, 'session-null', 'bot-boss', null)).toEqual({ mode: 'non-managed', source: 'default' })
-  })
-
-  it('POST /managed derives from the freeze control on disk (integration: bot + 人解 → 非托管)', async () => {
-    const host = greenHost({ attention: { [SID]: { class: 'bot-worker' } } })
-    // 类型默认本会是 managed (bot-worker); 会话侧已存档位 human-thaw ⇒ 收编为非托管.
+  it('POST /managed 不读冻结投影检查点 (推导层已切除: bot+人解 → 仍托管, human+托管 → 仍非托管)', async () => {
+    const host = greenHost({ attention: { [SID]: { class: 'bot-worker' }, [HID]: { class: 'human' } } })
+    // 两份冻结投影检查点落盘 —— 旧语义会把它们收编进归档缺省 (human-thaw →
+    // 非托管 / auto → 托管); 切轴后 managedState 根本不读它们, 归档轴只看
+    // 类型缺省 (直切不回填).
     const dir = join(host.home, 'storages', 'session_projcache', 'sessions')
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, `${SID}.json`), JSON.stringify({
       record: { rows: { freezeControl: { val: { control: 'human-thaw', audit: [], class: 'bot-worker' } } } },
     }))
+    writeFileSync(join(dir, `${HID}.json`), JSON.stringify({
+      record: { rows: { freezeControl: { val: { control: 'auto', audit: [], class: 'human' } } } },
+    }))
     const service = greenService(host)
     const { server, url } = await startServer(makeArchiveRoutes(service))
     servers.push(server)
-    // 类型默认本会是 managed (bot-worker); 冻结档位 human-thaw 收编为非托管.
-    const queried = await post(url, '/api/dsh-session-archive/managed', { ids: [SID] })
+    const queried = await post(url, '/api/dsh-session-archive/managed', { ids: [SID, HID] })
+    expect(queried.status).toBe(200)
+    // bot-worker + 检查点 human-thaw → 托管 (旧: 非托管); human + 检查点
+    // auto → 非托管 (旧: 托管) —— 两向翻转即切除面的 wire 级实证.
     expect(queried.body.results).toEqual([
-      { id: SID, mode: 'non-managed', source: 'default', sessionType: 'bot-worker' },
+      { id: SID, mode: 'managed', source: 'default', sessionType: 'bot-worker' },
+      { id: HID, mode: 'non-managed', source: 'default', sessionType: 'human' },
     ])
     await service.stop()
   })

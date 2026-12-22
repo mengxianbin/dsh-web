@@ -82,8 +82,8 @@ export interface Config {
   enabled?: boolean
   /**
    * Freeze master switch (freeze-master-switch-1128 分期3): one key gates the
-   * three faces 同开同关 — human-freeze entry, human-thaw (wake) entry and
-   * the §6.4 dual-threshold watcher. Default on.
+   * three faces 同开同关 — the freeze-permission write face, the wake entry
+   * and the §6.4 dual-threshold watcher. Default on.
    */
   sessionFreezeEnabled?: boolean
   /** Watcher period ms — clamped to ≥10s regardless of config (判据③ + D1 拍频 10s). */

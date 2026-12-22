@@ -5,13 +5,18 @@
  * boot backfill (the one-shot legacy ledger migration retired with the FSM
  * package, L8b 批4).
  *
- * Contract under test (module header's load-bearing lines):
+ * Contract under test (module header's load-bearing lines; 二值口径判据源 =
+ * row-perm-triaxis-1221, date 实读 2026-12-21):
  *  ① registration mounts exactly three keys; `freezeControl`'s wire view is
  *     ALWAYS concrete (Q1 裁定: null never ships, `defaultFreezeControl` is
- *     the single 分档 source used by wire AND `controlOf`);
+ *     the single 分档 source used by wire AND `controlOf`) and BINARY —
+ *     `auto` 托管 / `human` 非托管; the retired `human-thaw`/`human-freeze`
+ *     spellings PARSE and normalize to `human` (直切不回填: the value
+ *     changes, the record survives);
  *  ② whole-value fold: one own record replaces both dims, the mirrored
  *     attention record replaces the class dim, malformed data never enters a
- *     state (skip, never throw);
+ *     state (skip, never throw), legacy gear/audit spellings fold to the
+ *     binary vocabulary;
  *  ③ fail-open reads: the NULL face answers 缺省分档 / 无冻 / 空审计 and
  *     writes loud — except `setFrozen(id, null)` which is a no-op success;
  *  ④ live writes go through the cross-copy `append` (ignorable stamp
@@ -73,13 +78,13 @@ describe('freeze-side 投影三键 (registration + wire, Q1 单源分档)', () =
   it('freezeControl wire view is always concrete — null state resolves through the ONE 分档 function', () => {
     const def = freezeControlProjection() as FreezeControlProjectionDefinition
     expect(def.wire.view(initOf(def.init))).toBe(defaultFreezeControl(undefined))
-    expect(def.wire.view({ control: null, audit: [], class: null })).toBe('human-thaw')
-    expect(def.wire.view({ control: null, audit: [], class: 'human' })).toBe('human-thaw')
+    expect(def.wire.view({ control: null, audit: [], class: null })).toBe('human')
+    expect(def.wire.view({ control: null, audit: [], class: 'human' })).toBe('human')
     expect(def.wire.view({ control: null, audit: [], class: 'bot-boss' })).toBe('auto')
     expect(def.wire.view({ control: null, audit: [], class: 'bot-worker' })).toBe('auto')
-    // A stored value always wins over the default (存值 > 分档).
-    expect(def.wire.view({ control: 'human-freeze', audit: [], class: 'bot-worker' })).toBe('human-freeze')
-    expect(def.wire.view({ control: 'human-thaw', audit: [], class: null })).toBe('human-thaw')
+    // A stored value always wins over the default (存值 > 分档) — binary gear.
+    expect(def.wire.view({ control: 'human', audit: [], class: 'bot-worker' })).toBe('human')
+    expect(def.wire.view({ control: 'auto', audit: [], class: null })).toBe('auto')
   })
 
   it('frozen wire view is identity; freezeEnabled carries the host constant', () => {
@@ -96,7 +101,7 @@ describe('freeze-side 投影三键 (registration + wire, Q1 单源分档)', () =
     const side = createFreezeSide(host.ctx)
     await side.mount() // resolves despite the missing surface
     expect(host.registered).toHaveLength(0)
-    expect(side.controlOf(SID)).toBe('human-thaw')
+    expect(side.controlOf(SID)).toBe('human')
     expect(side.frozenOf(SID)).toBeNull()
     side.dispose()
   })
@@ -107,21 +112,47 @@ describe('freeze-side 整值 fold (whole-value, skip-never-throw)', () => {
     const def = freezeControlProjection() as FreezeControlProjectionDefinition
     const withClass = def.apply(initOf(def.init), attentionRecordEvent('bot-worker') as SessionEvent)
     expect(withClass.class).toBe('bot-worker')
-    const entry: FreezeAuditEntry = { who: 'web-ui', when: '2026-12-04T00:00:00.000Z', from: 'auto', to: 'human-thaw' }
-    const next = def.apply(withClass, freezeRecordEvent(payload({ freezeControl: 'human-thaw', controlAudit: [entry] })) as SessionEvent)
-    expect(next.control).toBe('human-thaw')
+    const entry: FreezeAuditEntry = { who: 'web-ui', when: '2026-12-04T00:00:00.000Z', from: 'auto', to: 'human' }
+    const next = def.apply(withClass, freezeRecordEvent(payload({ freezeControl: 'human', controlAudit: [entry] })) as SessionEvent)
+    expect(next.control).toBe('human')
     expect(next.audit).toEqual([entry])
     expect(next.class).toBe('bot-worker') // class never travels on our own records
     // Wire stays concrete through the fold (single-source 分档 at the view).
-    expect(def.wire.view(next)).toBe('human-thaw')
+    expect(def.wire.view(next)).toBe('human')
   })
 
   it('the mirrored attention record replaces only the class dim', () => {
     const def = freezeControlProjection() as FreezeControlProjectionDefinition
-    const controlled = def.apply(initOf(def.init), freezeRecordEvent(payload({ freezeControl: 'human-freeze' })) as SessionEvent)
+    const controlled = def.apply(initOf(def.init), freezeRecordEvent(payload({ freezeControl: 'human' })) as SessionEvent)
     const reclassed = def.apply(controlled, attentionRecordEvent('bot-boss') as SessionEvent)
     expect(reclassed.class).toBe('bot-boss')
-    expect(reclassed.control).toBe('human-freeze')
+    expect(reclassed.control).toBe('human')
+  })
+
+  it('legacy gear/audit spellings parse and normalize to `human` (直切不回填, row-perm-triaxis-1221)', () => {
+    const def = freezeControlProjection() as FreezeControlProjectionDefinition
+    // A pre-cut record: gear `human-thaw` + an audit line spelled the old way.
+    // Raw payload (not `payload()`): the retired spellings are outside the
+    // binary `FreezeRecordPayload` type on purpose — they only exist on the
+    // wire of history.
+    const legacy = def.apply(initOf(def.init), freezeRecordEvent({
+      freezeControl: 'human-thaw',
+      controlAudit: [{ who: 'op', when: '2026-11-30T00:00:00.000Z', from: 'human-freeze', to: 'human-thaw' }],
+      frozen: null,
+    }) as SessionEvent)
+    // 读入归一: the fold answers the BINARY gear — the retired behavior
+    // (`view` echoing `human-thaw`) is exactly what this cut removes.
+    expect(legacy.control).toBe('human')
+    expect(legacy.audit).toEqual([{ who: 'op', when: '2026-11-30T00:00:00.000Z', from: 'human', to: 'human' }])
+    expect(def.wire.view(legacy)).toBe('human')
+    // The other retired spelling folds the same way.
+    const other = def.apply(initOf(def.init), freezeRecordEvent({
+      freezeControl: 'human-freeze',
+      controlAudit: [],
+      frozen: null,
+    }) as SessionEvent)
+    expect(other.control).toBe('human')
+    expect(def.wire.view(other)).toBe('human')
   })
 
   it('malformed payloads are skipped with a same-reference state (never a throw)', () => {
@@ -149,11 +180,11 @@ describe('freeze-side 读面 fail-open + NULL 面写响亮', () => {
   it('the NULL face answers defaults on every read and refuses writes loud (setFrozen(null) = no-op success)', async () => {
     const side = createFreezeSide(undefined)
     await side.mount()
-    expect(side.controlOf(SID)).toBe('human-thaw')
+    expect(side.controlOf(SID)).toBe('human')
     expect(side.frozenOf(SID)).toBeNull()
     expect(side.frozenIds().size).toBe(0)
     expect(side.auditOf(SID)).toEqual([])
-    expect(await side.setControl(SID, 'human-thaw', 'web-ui')).toEqual({ ok: false, reason: expect.stringContaining('no session write surface') })
+    expect(await side.setControl(SID, 'human', 'web-ui')).toEqual({ ok: false, reason: expect.stringContaining('no session write surface') })
     expect(await side.freeze(SID, 'r')).toEqual({ ok: false, reason: expect.stringContaining('no session write surface') })
     expect(await side.setFrozen(SID, { mode: 'frozen', reason: 'r' })).toEqual({ ok: false, reason: expect.stringContaining('no session write surface') })
     // Nothing to clear = nothing to write: an idempotent success without a surface.
@@ -177,39 +208,44 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
     const side = createFreezeSide(host.ctx, { freezeEnabled: true })
     await side.mount()
 
-    const first = await side.setControl(SID, 'human-thaw', 'web-ui')
+    // Gear starts `auto` (托管) so the 人冻 write below proves BOTH dims land
+    // in ONE record: the frozen dim + the gear move `auto → human` + audit.
+    const first = await side.setControl(SID, 'auto', 'web-ui')
     expect(first).toEqual({ ok: true, changed: true })
     expect(session.appended).toHaveLength(1)
     expect(session.appended[0]?.type).toBe('plugin:dsh-task-fsm/freeze')
     const written = session.appended[0]?.data as FreezeRecordPayload
-    expect(written.freezeControl).toBe('human-thaw')
+    expect(written.freezeControl).toBe('auto')
     expect(written.frozen).toBeNull()
     expect(written.controlAudit).toHaveLength(1)
-    expect(written.controlAudit[0]).toMatchObject({ who: 'web-ui', from: 'auto', to: 'human-thaw' })
-    expect(side.controlOf(SID)).toBe('human-thaw')
+    // `from` = the retired ledger's entry default when nothing was stored yet.
+    expect(written.controlAudit[0]).toMatchObject({ who: 'web-ui', from: 'auto', to: 'auto' })
+    expect(side.controlOf(SID)).toBe('auto')
 
     // Idempotent same-value re-SET: zero append, zero audit growth.
-    const again = await side.setControl(SID, 'human-thaw', 'web-ui')
+    const again = await side.setControl(SID, 'auto', 'web-ui')
     expect(again).toEqual({ ok: true, changed: false })
     expect(session.appended).toHaveLength(1)
     expect(side.auditOf(SID)).toHaveLength(1)
 
-    // 人冻 = ONE record carrying both dims (动作即置态 §6.4).
-    const froze = await side.freeze(SID, '人工冻结', 'human-freeze')
+    // 人冻 = ONE record carrying both dims (动作即置态 §6.4): frozen lands
+    // together with the gear move `auto → human` and its audit line.
+    const froze = await side.freeze(SID, '人工冻结', 'human')
     expect(froze).toEqual({ ok: true, changed: true })
     expect(session.appended).toHaveLength(2)
     const both = session.appended[1]?.data as FreezeRecordPayload
     // Phase A (freeze-out-fsm-1216): 冻结态盖来源 actor（by; 本调用缺省 = web-ui）。
     expect(both.frozen).toEqual({ mode: 'frozen', reason: '人工冻结', by: 'web-ui' })
-    expect(both.freezeControl).toBe('human-freeze')
+    expect(both.freezeControl).toBe('human')
     expect(both.controlAudit).toHaveLength(2)
+    expect(both.controlAudit[1]).toMatchObject({ who: 'web-ui', from: 'auto', to: 'human' })
 
-    // 解冻 = whole-value clear of the frozen dim only.
+    // 解冻 = whole-value clear of the frozen dim only (gear rides along).
     const thawed = await side.setFrozen(SID, null)
     expect(thawed).toEqual({ ok: true, changed: true })
     const cleared = session.appended[2]?.data as FreezeRecordPayload
     expect(cleared.frozen).toBeNull()
-    expect(cleared.freezeControl).toBe('human-freeze')
+    expect(cleared.freezeControl).toBe('human')
     expect(side.frozenOf(SID)).toBeNull()
     side.dispose()
   })
@@ -229,7 +265,7 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
     const side = createFreezeSide(host.ctx)
     await side.mount()
     for (let i = 0; i < 105; i += 1) {
-      const control = i % 2 === 0 ? 'human-thaw' : 'auto'
+      const control = i % 2 === 0 ? 'human' : 'auto'
       // oxlint-disable-next-line eslint/no-await-in-loop -- 串行逐次改档即夹具本意：审计序列顺序必须逐个落地（并发改会打乱 who 序）
       await side.setControl(SID, control, `probe-${i}`)
     }
@@ -246,16 +282,16 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
     const side = createFreezeSide(host.ctx)
     await side.mount()
 
-    const first = await side.setControl(SID, 'human-thaw', 'web-ui')
+    const first = await side.setControl(SID, 'human', 'web-ui')
     expect(first).toEqual({ ok: true, changed: true })
     const stored = host.stored.get(SID)
     expect(stored?.events).toHaveLength(1)
     expect(host.coldWrites).toHaveLength(1)
     expect(host.coldWrites[0]?.events).toHaveLength(1)
-    expect(side.controlOf(SID)).toBe('human-thaw')
+    expect(side.controlOf(SID)).toBe('human')
 
     // Idempotent re-SET: zero append AND zero checkpoint churn (early exit).
-    const again = await side.setControl(SID, 'human-thaw', 'web-ui')
+    const again = await side.setControl(SID, 'human', 'web-ui')
     expect(again).toEqual({ ok: true, changed: false })
     expect(stored?.events).toHaveLength(1)
     expect(host.coldWrites).toHaveLength(1)
@@ -287,21 +323,24 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
 
   it('backfill seeds the index from checkpoints and never clobbers a newer write', async () => {
     const host = makeFakeHost()
+    // Legacy checkpoint spelling (`human-thaw`): the read folds it to `human`
+    // (直切不回填 — the value changes, the record survives).
     seedStored(host, SID, [], { freezeControl: 'human-thaw', frozen: { mode: 'frozen', reason: 'boot' }, sessionClass: 'bot-worker' })
     seedStored(host, SID_B, [], { sessionClass: 'bot-boss' })
     const side = createFreezeSide(host.ctx)
     await side.mount()
     await side.backfill()
-    expect(side.controlOf(SID)).toBe('human-thaw')
+    expect(side.controlOf(SID)).toBe('human')
     expect(side.frozenOf(SID)).toEqual({ mode: 'frozen', reason: 'boot' })
     // No freezeControl row → the class dim alone resolves the default (auto for bot).
     expect(side.controlOf(SID_B)).toBe('auto')
     expect(side.frozenIds().has(SID)).toBe(true)
 
-    // A live write this boot is newer than any checkpoint: backfill must not overwrite it.
-    await side.setControl(SID, 'human-freeze', 'probe')
+    // A live write this boot is newer than any checkpoint: backfill must not
+    // overwrite it (the write moves the gear OFF the checkpoint's `human`).
+    await side.setControl(SID, 'auto', 'probe')
     await side.backfill()
-    expect(side.controlOf(SID)).toBe('human-freeze')
+    expect(side.controlOf(SID)).toBe('auto')
     side.dispose()
   })
 
@@ -330,7 +369,7 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
     // ⛔ No fabricated history: the write-back refolds the log, never appends.
     expect(host.stored.get(SID)?.events).toHaveLength(0)
     // Hydration stays fail-open: an empty refold cut answers 分档 default / 无冻.
-    expect(side.controlOf(SID)).toBe('human-thaw')
+    expect(side.controlOf(SID)).toBe('human')
     expect(side.frozenOf(SID)).toBeNull()
     // Second boot: the checkpoint now covers the keys → the pass writes nothing.
     await side.backfill()
@@ -339,13 +378,13 @@ describe('freeze-side 写面 (live cross-copy append + cold path)', () => {
   })
 })
 
-describe('defaultFreezeControl (单源分档, §6.7.4)', () => {
-  it('bot classes → auto, human/unknown → human-thaw (宁保守不误冻)', () => {
+describe('defaultFreezeControl (单源分档, §6.7.4; 二值 row-perm-triaxis-1221)', () => {
+  it('bot classes → auto, human/unknown → human (宁保守不误冻)', () => {
     expect(defaultFreezeControl('bot-boss')).toBe('auto')
     expect(defaultFreezeControl('bot-worker')).toBe('auto')
-    expect(defaultFreezeControl('human')).toBe('human-thaw')
-    expect(defaultFreezeControl(null)).toBe('human-thaw')
-    expect(defaultFreezeControl(undefined)).toBe('human-thaw')
-    expect(defaultFreezeControl('something-else')).toBe('human-thaw')
+    expect(defaultFreezeControl('human')).toBe('human')
+    expect(defaultFreezeControl(null)).toBe('human')
+    expect(defaultFreezeControl(undefined)).toBe('human')
+    expect(defaultFreezeControl('something-else')).toBe('human')
   })
 })

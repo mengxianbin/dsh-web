@@ -5,7 +5,7 @@
  * card takes no text input (no input/textarea/select/contenteditable) and,
  * since the 2026-11-29 行尾三态返工 (判据源 = session-fd4344b5 L3468 + 用户
  * 四点令), carries ZERO action buttons: every human state action lives in the
- * row-end three-state gear button (tri-state-button.spec.tsx), and the card
+ * row-end permission button (FsmTriStateButton, tri-state-button.spec.tsx), and the card
  * keeps only the info + pointer lines. It carries the freeze notice, the
  * binding line and the wake triggers (L8b 批3d: the record-only state
  * snapshot + four-piece dl died with the FSM file, core-fact-8), and the
@@ -253,7 +253,7 @@ describe('publish bridge (react path: view fetch → pending interaction)', () =
 // view path above kept as the fail-open fallback for a deployment without
 // the summary store.
 describe('publish bridge (summary push: session-list projection → pending interaction)', () => {
-  const FROZEN_ROW = { freezeControl: 'human-freeze', frozen: { mode: 'frozen', reason: '等前置：#hibernate-wake-1122 未终态' }, freezeEnabled: true }
+  const FROZEN_ROW = { freezeControl: 'human', frozen: { mode: 'frozen', reason: '等前置：#hibernate-wake-1122 未终态' }, freezeEnabled: true }
 
   it('publishes from a summary row without any fetch, releases when the row clears, re-keys a re-freeze', () => {
     const ui = makeUiSession()
@@ -348,13 +348,14 @@ describe('FsmFrozenComposer (打不进字: the readonly snapshot card)', () => {
     // Read-only half: no typing surface anywhere on the card.
     expect(container.querySelector('input, textarea, select, [contenteditable="true"]')).toBeNull()
     // 返工 (判据源 = session-fd4344b5 L3468 行尾下拉 + 2026-11-29 四点令):
-    // every human state action moved to the row-end three-state dropdown —
+    // every human state action lives row-end (permission button + row menu,
+    // row-perm-triaxis-1221 二值化) —
     // the card carries ZERO buttons (one question, one control surface).
     expect(container.querySelectorAll('button')).toHaveLength(0)
     expect(screen.queryByRole('button', { name: /解冻/ })).toBeNull()
     expect(screen.queryByRole('button', { name: /人冻/ })).toBeNull()
-    // Pointer line to the row-end control (动作即置态 lives there).
-    expect(screen.getByText(/三态下拉/)).toBeDefined()
+    // Pointer line to the row-end permission button.
+    expect(screen.getByText(/权限钮/)).toBeDefined()
   })
 
   it('shows the locked variant mark for a locked session', async () => {
@@ -391,7 +392,7 @@ describe('freeze master switch on the card (分期3: 总闸)', () => {
     // No buttons ever (返工), and the gated info + pointer lines stay out too.
     expect(screen.queryByRole('button')).toBeNull()
     expect(screen.queryByText('唤醒：前置终态到达 / 配额空（两触发自动解冻）')).toBeNull()
-    expect(screen.queryByText(/三态下拉/)).toBeNull()
+    expect(screen.queryByText(/权限钮/)).toBeNull()
     // The readonly card is not gated — the snapshot still renders.
     expect(screen.getByRole('status').textContent).toContain('会话已冻结')
   })
@@ -403,7 +404,7 @@ describe('freeze master switch on the card (分期3: 总闸)', () => {
     render(<FsmFrozenComposer matched={match} />)
     expect(screen.queryByRole('button')).toBeNull() // 返工: actions live row-end
     expect(screen.getByText('唤醒：前置终态到达 / 配额空（两触发自动解冻）')).toBeDefined()
-    expect(screen.getByText(/三态下拉/)).toBeDefined()
+    expect(screen.getByText(/权限钮/)).toBeDefined()
   })
 
   // freeze-exit-fsm-1203 分期 3 · §6.7.3 ⑩c: the same two answers read off
@@ -415,12 +416,12 @@ describe('freeze master switch on the card (分期3: 总闸)', () => {
     fetchMock.mockResolvedValue(jsonOk({ ...base, view: { ...base.view, freezeEnabled: true } }))
     await lookupFsmView('session-1')
     installSummary({
-      'session-1': { freezeControl: 'human-freeze', frozen: { mode: 'frozen', reason: '内存让路：FreeMB 500 < 进场线 800M' }, freezeEnabled: false },
+      'session-1': { freezeControl: 'human', frozen: { mode: 'frozen', reason: '内存让路：FreeMB 500 < 进场线 800M' }, freezeEnabled: false },
     })
     render(<FsmFrozenComposer matched={match} />)
     // 关态 from the summary: 0 指引 on the card, even though the view said open.
     expect(screen.queryByText('唤醒：前置终态到达 / 配额空（两触发自动解冻）')).toBeNull()
-    expect(screen.queryByText(/三态下拉/)).toBeNull()
+    expect(screen.queryByText(/权限钮/)).toBeNull()
     // The reason line reads the summary row's frozen reason, not the view mirror.
     expect(screen.getByText(/内存让路：FreeMB 500 < 进场线 800M/)).toBeDefined()
     // The readonly card itself is not gated — the snapshot still renders.
@@ -462,7 +463,7 @@ describe('FsmFrozenWatcher 退役 (5s 轮询同批退役)', () => {
     const ui = makeUiSession()
     applyWith(ui)
     const store = installSummary({
-      'session-1': { freezeControl: 'human-freeze', frozen: { mode: 'frozen', reason: '内存让路' }, freezeEnabled: true },
+      'session-1': { freezeControl: 'human', frozen: { mode: 'frozen', reason: '内存让路' }, freezeEnabled: true },
     })
     expect(ui.state.live.size).toBe(1)
     // Two former cadence windows: no interval exists to fire, no request lands.

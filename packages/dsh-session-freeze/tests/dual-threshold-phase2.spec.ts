@@ -1,12 +1,12 @@
 /**
- * §6.4 双阈值滞回 + 三态门控 夹具 (freeze-reclaim-phase2-1127 分期3, 验收②):
+ * §6.4 双阈值滞回 + 二值门控 夹具 (freeze-reclaim-phase2-1127 分期3, 验收②):
  * the three line readings (进场线 800M / 中带 800–1600M / 唤醒线 1600M) each
  * drive the watcher's zone, the 30s time axis gates every action (anti-
  * jitter), the dead band proves 进场与唤醒不来回抖 (a dead-band reading never
- * wakes a frozen session — only a sustained ≥1600M does), and the §6.4 三态
- * gate that still steers the wake leg (human-freeze locked against auto-wake
+ * wakes a frozen session — only a sustained ≥1600M does), and the §6.4 二值
+ * gate that still steers the wake leg (human locked against auto-wake
  * / an UNSET gear = 按会话类分档 — `defaultFreezeControl` 单源: bot 类 → auto,
- * human 类 → human-thaw) is asserted on the real sustained pass. Wave 2
+ * human 类 → human) is asserted on the real sustained pass. Wave 2
  * (freeze-exit-fsm-1203 分期 3): the gate reads `freezeSide.controlOf` and the
  * wake leg WRITES the session side — zero E emission. 醒腿候选 = native 会话行
  * （批4 换源）: 播种经 `loadNativeRows` 注入、`await refreshAndTick()` 进缓存。
@@ -43,7 +43,7 @@ const TIME_AXIS = DEFAULT_TIME_AXIS_MS
 let dir: string
 let free: number
 let now: number
-/** Wave 2 读源夹具: 三态读口 = freezeSide.controlOf（写面同源，freeze-exit-fsm-1203 分期 3）. */
+/** Wave 2 读源夹具: 二值读口 = freezeSide.controlOf（写面同源，freeze-exit-fsm-1203 分期 3）. */
 let freezeSide: FakeFreezeSide
 /** seed() 的类账（session → 类）——§6.2 分档缺省的类维输入. */
 let classOf: Map<string, FreezeSessionClass>
@@ -63,8 +63,8 @@ interface SeedRow {
 /**
  * 播种醒腿候选（批4 换源）: rows land in the `loadNativeRows` loader；带
  * `frozen`/`control` 的会话同步种进会话侧（判据读 `frozenOf`/`controlOf`
- * 单源）。类维缺省 = bot-worker（分档唯一变量是阈值/三态门本身），
- * `classOverrides` 存在给 §6.2 分档缺省用例（human → human-thaw）。
+ * 单源）。类维缺省 = bot-worker（分档唯一变量是阈值/二值门本身），
+ * `classOverrides` 存在给 §6.2 分档缺省用例（human → human）。
  */
 function seed(rows: readonly SeedRow[], classOverrides: Partial<Record<string, FreezeSessionClass>> = {}): void {
   nativeRows = rows.map((row) => ({ taskRef: row.taskRef, sessionId: row.sessionId }))
@@ -116,7 +116,7 @@ beforeEach(() => {
   freezeSide = makeFakeFreezeSide()
   classOf = new Map()
   nativeRows = []
-  // 三态读源夹具 = 生产同构：已存档位胜，未设值按 §6.2 分档（类 = seed 的类账）。
+  // 二值读源夹具 = 生产同构：已存档位胜，未设值按 §6.2 分档（类 = seed 的类账）。
   freezeSide.controlOf = (id) => freezeSide.state.get(id)?.control ?? defaultFreezeControl(classOf.get(id))
 })
 
@@ -266,12 +266,12 @@ describe('滞回不来回抖（验收②：死区 + 时间轴双防）', () => {
   })
 })
 
-describe('三态 freezeControl 门控（§6.4 裁定 #16，watcher 面 · Wave 2 读源 = 会话侧档位）', () => {
-  it('human-freeze 只有人能解 — a sustained above-wake pass never auto-wakes it', async () => {
+describe('二值 freezeControl 门控（§6.4 裁定 #16，watcher 面 · Wave 2 读源 = 会话侧档位）', () => {
+  it('human（非托管）只有人能解 — a sustained above-wake pass never auto-wakes it', async () => {
     seed([{
       taskRef: 't-locked', sessionId: 's-locked',
       frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' },
-      control: 'human-freeze',
+      control: 'human',
     }])
     free = ABOVE_WAKE
 

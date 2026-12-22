@@ -1,59 +1,45 @@
 /**
- * Row-end persistent three-state gear button (session-row-redesign-1202 §四/§七;
- * §九④ 拍板 = ⚙ 字形). The ONE occupant of the resting
- * `sidebar.session.row.trailing` seat: the 2026-11-29 split (glance lamp in the
- * trailing strip + clickable dropdown in the hover action strip) collapses into
- * a single 常驻 button — 3 freeze displays → 2 (行首 ❄/🔒 现态角标 + 行尾档位
- * 按钮), no empty slot, no conditional seat.
+ * Row-end 权限双灯按钮 (row-perm-triaxis-1221 §二.4 form A 壳灯 — 判据源 =
+ * 用户 2026-12-21「采纳 壳灯 A 案」): the ONE occupant of the resting
+ * `sidebar.session.row.trailing` seat carries TWO independent axes on one
+ * shell — 左灯 = 冻结权限 (托管 `auto` 青 / 非托管 `human` 玫红), 右灯 =
+ * 归档权限 (托管 `managed` 青 / 非托管 `non-managed` 玫红). Light COLOR is
+ * the state (青 #0891b2 = 托管 / 玫红 #db2777 = 非托管); identity = position
+ * (左冻右归) + this tooltip + the menu's words — zero letters on the face, so
+ * tier chips (A/B/C/D) can never collide with it again (2026-12-21 字母撞车
+ * 返工的根治面). An unanswered axis wears the neutral shell color — never an
+ * invented default (fail-silent reads; see managedMode).
  *
- * 交互 (2026-12-03 用户返工第二轮: **去掉倒三角 + 整钮更窄** → 双热区语义收成
- * **整钮 = 下拉菜单**, §七 分体热区就此退役 — 设计偏离已随注 #session-row-rework2-1203):
- *   · **点按钮 = 打开/关闭档位菜单** — the portaled 三态 menu (动作即置态
- *     unchanged). The caret ▾ and its data-tri-caret hot-zone are gone; the
- *     click stops propagation so the row root's onOpen never fires under it
- *     (层次即交互: 档位钮点击不顺带打开会话).
- *   · **唤醒 (wake, 解冻永可用 §6.2)** — 菜单「人解」项 = ONE `POST /wake` 带
- *     `control:'human-thaw'`（session-write-serialize-1209 单写: 服务端一记同落
- *     frozen→null + 档位 + 审计; trigger = 记录自带 E6 `prereq-terminal` /
- *     E4 `quota-free`）或行首 ❄/🔒 角标的一键解冻. The old
- *     glyph-half wake is retired with the split hot zones.
+ * Control = the portaled gear menu with TWO checkable toggle items (EN UI
+ * language, 2026-12-21 design定稿):
+ *   · **Managed freeze**  → pure permission write `setFreezeControl`
+ *     auto/human (权限面板写面, Q1 裁定: 面板权限写纯 — never touches
+ *     frozen; 冻结/解冻 actions moved to the row 「…」 menu, harness side).
+ *   · **Managed archive** → `POST api/dsh-session-archive/managed`
+ *     `{ids, mode}` override write; the answered row lands in the same
+ *     cache the light reads (no follow-up refresh needed).
+ * The menu STAYS OPEN after a toggle (提案偏离 from the old 动作即置态
+ * close-on-pick — kept deliberately: two toggles invite consecutive flips,
+ * and the check marks + light colors answer the result in place; 0.5s
+ * stay-open acceptance pending). Failures stay loud inside the open menu
+ * (② 失败可见) and pin a self-dismissing body-portal bubble after it closes
+ * (③ 到点自消, ROW_ERROR_DISMISS_MS — 可截图取证).
  *
- * Glyphs per §九④ 拍板: ☀ 人解 / ⚙ 托管 / 🔒 人冻 — 托管 now WEARS ⚙ (this
- * seat overturns the 2026-11-27 「托管不放图标」 quiet-absence rule); the
- * leading ❄/🔒 mark still answers 「此刻谁真冻着」 (two icons, two questions).
- * Quiet absence stays: summary row unanswered (store unbound / no freeze
- * keys), master switch off, blank row. **无记录不再缺席** (2026-12-05 用户
- * 裁定「原地施工修」+「依赖记录 = 旧判据」): the record leg 404s exactly as
- * B2 keeps it, but the summary row carries the three freeze keys for EVERY
- * session, so the button renders from it and writes with the session-form
- * key. The menu portals to document.body so leaving the row never kills an
- * open menu.
- *
- * 人冻半开态修复 (freeze-halfopen-1207):
- *  · **① 原子化** — 人冻 on a not-yet-frozen row is ONE `POST /freeze` (the
- *    host lands `frozen` + `freezeControl` in a single freeze-side write), so
- *    a 409 格判 / 403 总闸 / 404 查无 answers before anything is written:
- *    档位与冻结态要么同落、要么同不落, never the half-open 「档位写了、没冻」
- *    the old client-first `freeze-control` leg produced. The human-thaw chain
- *    folded the same way (session-write-serialize-1209): ONE wake carrying
- *    `control:'human-thaw'` — the bit-first order retired with it.
- *  · **② 失败可见** — a refusal stays loud INSIDE the open menu and, once the
- *    menu closes, as a body-portal bubble pinned to this button: the failure
- *    no longer dies with the dropdown (可截图取证). The pinned bubble carries
- *    its OWN window (③ 到点自消, 2026-12-16 用户报障「【action failed】提示,
- *    永不消失」): it lives ROW_ERROR_DISMISS_MS from the moment it appears —
- *    long enough to read and screenshot — then drops itself, instead of
- *    pinning to the row until someone trips back to this button.
+ * Quiet absence kept: view in-flight (first answer), no row + no summary
+ * answer, master switch off (`freezeEnabled=false` hides the whole seat —
+ * the archive axis rides the same seat and goes dark with it). The menu
+ * portals to document.body so leaving the row never kills an open menu.
  * @module dsh-session-freeze/client/FsmTriStateButton
  */
 
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  freezeFsmSession, lookupFsmView, refreshFsmView, setFreezeControl, subscribeFsmViews, wakeFsmSession,
+  lookupFsmView, refreshFsmView, setFreezeControl, subscribeFsmViews,
   type FsmSessionView,
 } from './api.ts'
 import { useFreezeSummary } from './freezeSummary.ts'
+import { setManagedMode, useManagedMode, type ManagedMode } from './managedMode.ts'
 import { t } from './locales.ts'
 import css from './fsm.module.css'
 
@@ -63,59 +49,16 @@ export interface FsmTriStateButtonProps {
   readonly sessionId: string
 }
 
-/** One of the §6.4 control states (absent view field = `auto`). */
-type Control = NonNullable<FsmSessionView['freezeControl']>
+/** Axis 1: the freeze permission, two values (legacy human-* normalized upstream). */
+type FreezePerm = NonNullable<FsmSessionView['freezeControl']>
 
-/** Menu order: the states a human picks between, per the preview mockup. */
-const STATES: readonly Control[] = ['human-thaw', 'human-freeze', 'auto']
-
-function nameOf(control: Control): string {
-  if (control === 'human-thaw') return t('fsm.tri.humanThaw')
-  if (control === 'human-freeze') return t('fsm.tri.humanFreeze')
-  return t('fsm.tri.auto')
-}
-
-function descOf(control: Control): string {
-  if (control === 'human-thaw') return t('fsm.tri.humanThawDesc')
-  if (control === 'human-freeze') return t('fsm.tri.humanFreezeDesc')
-  return t('fsm.tri.autoDesc')
-}
-
-/** 人冻 SVG 细线锁 (方案C V6, 2026-12-04 拍板): stroke 2.6 对齐文字形笔画粗细,
- * 单色走 currentColor — 锁无可靠文字形 (V1 VS15 / V2 字体前置本机均回退彩色
- * emoji, V3 灰度丢色相), 故手绘矢量, 零字体回退风险. */
-function LockGlyph(): ReactNode {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="12"
-      height="12"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.6"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect x="4.5" y="10.5" width="15" height="10" rx="2" />
-      <path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7" />
-    </svg>
-  )
-}
-
-function iconOf(control: Control): ReactNode {
-  // 方案C 三态单色字形 (2026-12-04 拍板 C + V6, 承接 tri-sun-dim-1203 的 A 亮度):
-  // 人解/托管用去 VS16 的文字形 (避彩色 emoji 回退), 人冻锁 = SVG 细线 (V6).
-  // 同色同滤由 .triStateIcon 统一施加 (fsm.module.css), 盒宽固定槽与字形步进解耦.
-  if (control === 'human-thaw') return '☀'
-  if (control === 'human-freeze') return <LockGlyph />
-  return '⚙'
-}
+/** Which toggle is mid-write — both menu items and the button lock together. */
+type PendingAxis = 'freeze' | 'archive'
 
 /** Menu width used for viewport clamping (matches .triMenu min-width). */
 const MENU_W = 300
-/** Menu height guess for the flip-up clamp (three items + hint padding). */
-const MENU_H = 230
+/** Menu height guess for the flip-up clamp (two toggle items + padding/error). */
+const MENU_H = 170
 /** Persistent-failure bubble width used for viewport clamping (matches .triRowError max-width). */
 const ERR_W = 300
 /** Persistent-failure bubble height guess for the flip-up clamp (two text lines + padding). */
@@ -126,15 +69,22 @@ const ERR_H = 44
  *  Exported as the single source for the acceptance test's clock. */
 export const ROW_ERROR_DISMISS_MS = 8000
 
+/** The on/off word for one axis — `undefined` answers "unknown", never "off". */
+function onOffWord(on: boolean | undefined): string {
+  if (on === undefined) return t('fsm.tri.unknown')
+  return on ? t('fsm.tri.on') : t('fsm.tri.off')
+}
+
 /**
- * The row-end 常驻三态按钮 (整钮下拉: click = menu, glyph = state face).
+ * The row-end 常驻权限双灯按钮 (整钮下拉: click = gear menu, two lights = the
+ * two permission axes).
  * @param props - owner props from the trailing seat.
  * @returns the dropdown button (+ portaled menu), or null (quiet absence).
  */
 export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   const [view, setView] = useState<FsmSessionView | null | undefined>(undefined)
   const [anchor, setAnchor] = useState<DOMRect | null>(null)
-  const [pending, setPending] = useState<Control | null>(null)
+  const [pending, setPending] = useState<PendingAxis | null>(null)
   const [error, setError] = useState<string | null>(null)
   /** Where the failure happened — pins the ② 行上持久位 once the menu is gone. */
   const [errorRect, setErrorRect] = useState<DOMRect | null>(null)
@@ -147,6 +97,10 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   // `undefined` (store unbound / row not answered) falls back to the view
   // read below — fail-open, ⛔ no client-invented defaults.
   const summary = useFreezeSummary(sessionId)
+  // 轴2 归档权限 (row-perm-triaxis-1221): a hook of its own, called
+  // unconditionally BEFORE the quiet-absence gates (hooks order) — an
+  // unanswered axis renders the neutral light, it never hides the seat.
+  const archivePerm = useManagedMode(sessionId)
 
   useEffect(() => {
     let live = true
@@ -228,6 +182,7 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   //      (B2), 只要 summary 有答就渲染; 仅 summary 也未答 (store 未绑/行无
   //      冻键 = 降级面) 才维持旧静默;
   //   ③ 总闸关 (freezeEnabled=false) → 三面同关 (机检③ client face) 照旧;
+  //      归档灯同座同灭 (同座一灯位, 总闸 = seat-level kill switch);
   //   ④ 写锚 = **sessionId 会话形直传**（L8b 批3d: 三写面 body `taskRef` 位
   //      传 sessionId —— 服务端裁定 B 双形解析、会话形直判, 且回读 GET
   //      /session 只吃会话 id, 一步到位）。
@@ -235,13 +190,7 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   if (view === null && summary === undefined) return null
   if ((summary?.freezeEnabled ?? view?.freezeEnabled) === false) return null
 
-  const current: Control = summary?.freezeControl ?? view?.freezeControl ?? 'auto'
-  // B2 换源: the summary row's `frozen` answers first (whole-row: null =
-  // answered not-frozen), the freeze view's own `frozen` key keeps the
-  // fail-open fallback (L8b 批3d: 旧记录 session.mode 镜像随记录死).
-  const frozen = summary !== undefined
-    ? summary.frozen !== null
-    : view?.frozen != null
+  const freezePerm: FreezePerm = summary?.freezeControl ?? view?.freezeControl ?? 'auto'
 
   const fail = (detail: string | undefined): void => {
     setError(`${t('fsm.frozen.fail')}: ${detail ?? 'unknown error'}`)
@@ -259,78 +208,42 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   }
 
   /**
-   * ① human-thaw bit —— **只服务没冻着的行**（档位面单写, 无解冻可配对）。
-   * 冻着的行走 {@link wakeNow} 单写（session-write-serialize-1209）。
-   * `actor` = 分期④ 审计留痕 的调用面 — this button's only write face is the
-   * dropdown menu (整钮下拉, 2026-12-03); the row-head badge wake is a face
-   * of its own.
+   * 轴1 toggle — a PURE permission write (Q1 裁定: 面板权限写纯): flips
+   * `freezeControl` auto ↔ human and never touches `frozen` — 冻结/解冻 are
+   * actions, and they moved to the row 「…」 menu (harness side). The menu
+   * stays open on success (提案偏离, 2026-12-21): consecutive flips are the
+   * point of a two-toggle menu.
    */
-  async function writeThawBit(actor: string): Promise<boolean> {
-    const bit = await setFreezeControl(sessionId, 'human-thaw', actor)
-    if (!bit.ok) { fail(bit.error); return false }
-    return true
+  async function toggleFreeze(): Promise<void> {
+    if (pending !== null) return
+    const next: FreezePerm = freezePerm === 'auto' ? 'human' : 'auto'
+    setPending('freeze')
+    dropError()
+    try {
+      const bit = await setFreezeControl(sessionId, next, 'row-menu')
+      if (!bit.ok) { fail(bit.error); return }
+      // The view refresh answers the left light immediately; the summary
+      // keys ride their own catalog push (B2) — same freshness contract as
+      // the retired 动作即置态 path.
+      await refreshFsmView(sessionId)
+    } finally {
+      setPending(null)
+    }
   }
 
   /**
-   * ② 人解单写 (session-write-serialize-1209): 冻着的行 ONE wake 带档
-   * (`control:'human-thaw'`) —— 服务端一记同落 frozen→null + 档位 + 审计。
-   * 旧「先发 freeze-control 再 wake」两写链退役: 其半程失败正是报障原话
-   * 档位已人解、会话仍冻着 的镜像半开态。trigger L8b 批3d = `quota-free`
-   * 常量: 旧 `state==='deferred'` 推导随记录态死, 新闸只验枚举不校状态
-   * (freeze-api.ts:179/:191 读证), 该维只入服务端日志。
+   * 轴2 toggle — a PURE permission write: flips the archive override
+   * managed ↔ non-managed. The answered row lands in the managedMode cache
+   * the right light reads, so no refresh follows. Menu stays open (同上).
    */
-  async function wakeNow(actor = 'row-menu'): Promise<boolean> {
-    const woke = await wakeFsmSession(sessionId, 'quota-free', { control: 'human-thaw', actor })
-    if (!woke.ok) { fail(woke.error); return false }
-    return true
-  }
-
-  /** 动作即置态 — a menu pick IS the state switch (调用顺序与语义零改). */
-  async function select(next: Control): Promise<void> {
+  async function toggleArchive(): Promise<void> {
     if (pending !== null) return
-    // A pick is a no-op ONLY when its outcome is already in effect. The
-    // 半开态 (档位 human-freeze 已落、但没真冻着) must stay retryable from this
-    // menu — otherwise the exact state this fix repairs can never be repaired
-    // here (silent no-op = 报障原话「似乎并没有冻结」的另一半).
-    const inEffect = next === 'auto' ? true : next === 'human-freeze' ? frozen : !frozen
-    if (next === current && inEffect) {
-      setAnchor(null)
-      return
-    }
-    setPending(next)
+    const next: ManagedMode = archivePerm === 'managed' ? 'non-managed' : 'managed'
+    setPending('archive')
     dropError()
     try {
-      if (next === 'human-thaw') {
-        // 人解单写 (session-write-serialize-1209): 冻着 → ONE wake 带档
-        // （服务端一记同落 frozen→null + control='human-thaw' + 审计）——
-        // 退役的 bit-first 先行腿正是让 wake 半程失败留下 档位已人解、
-        // 会话仍冻着 半开态的那条缝。没冻着 → 只写位（档位面, 无解冻可配对）。
-        if (frozen) {
-          if (!await wakeNow()) return
-        } else {
-          if (!await writeThawBit('row-menu')) return
-        }
-      } else if (next === 'human-freeze') {
-        if (frozen) {
-          // Already 真冻着: only the gear is missing — ONE write, nothing to pair.
-          const bit = await setFreezeControl(sessionId, 'human-freeze')
-          if (!bit.ok) { fail(bit.error); return }
-        } else {
-          // ① 原子化 (freeze-halfopen-1207): ONE write — the host lands
-          // `frozen` + `freezeControl` (+ audit) inside freezeSide.freeze, and
-          // every refusal (409 格判 / 403 总闸 / 404 查无) answers BEFORE that
-          // write. The retired client-first `freeze-control` leg is exactly
-          // what left半开态 behind; the previously-empty window it opened
-          // (机器可能中途自动醒) is closed by there being no gap at all.
-          const froze = await freezeFsmSession(sessionId, '人工冻结（人冻 · 行尾三态下拉）')
-          if (!froze.ok) { fail(froze.error); return }
-        }
-      } else {
-        const back = await setFreezeControl(sessionId, 'auto')
-        if (!back.ok) { fail(back.error); return }
-      }
-      setAnchor(null)
-      await refreshFsmView(sessionId)
+      const wrote = await setManagedMode(sessionId, next)
+      if (!wrote.ok) { fail(wrote.error) }
     } finally {
       setPending(null)
     }
@@ -344,13 +257,19 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
     setAnchor(rect ?? null)
   }
 
-  const label = `${t('fsm.tri.label')}: ${nameOf(current)}`
-  const wakeHint = frozen ? ` · ${t('fsm.tri.wake')}` : ''
+  // 词义层 (tooltip + aria): every axis spelled out with its state word —
+  // the face itself carries zero letters (A 案定稿).
+  const freezeOn = freezePerm === 'auto'
+  const archiveOn = archivePerm === undefined ? undefined : archivePerm === 'managed'
+  const freezeLine = `${t('fsm.tri.freeze')}: ${onOffWord(freezeOn)} — ${t('fsm.tri.freezeDesc')}`
+  const archiveLine = `${t('fsm.tri.archive')}: ${onOffWord(archiveOn)} — ${t('fsm.tri.archiveDesc')}`
+  const label = `${t('fsm.tri.label')} — ${freezeLine} · ${archiveLine}`
   const openCls = open ? ` ${css.triBtnOpen}` : ''
 
-  // ONE narrow icon-slot box, ONE hot zone (用户 2026-12-03 第二轮返工
-  // 「更窄 + 去掉倒三角」): click anywhere on the box toggles the 档位菜单 —
-  // the split glyph/caret halves retire with the caret.
+  // ONE narrow shell box, ONE hot zone (2026-12-03 去倒三角整钮下拉 kept;
+  // 2026-12-21 A 案: the glyph slot becomes the two-light shell): click
+  // anywhere on the box toggles the gear menu — pressing 档位钮 opens the
+  // menu, never the session row.
   const button = (
     <button
       ref={glyphRef}
@@ -359,7 +278,7 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
       aria-label={label}
       aria-haspopup="menu"
       aria-expanded={open}
-      title={`${label} — ${descOf(current)}${wakeHint}`}
+      title={`${t('fsm.tri.label')}\n${freezeLine}\n${archiveLine}`}
       disabled={pending !== null}
       onClick={(event) => {
         // 层次即交互: the row root's onOpen must not fire under the control —
@@ -370,9 +289,12 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
       }}
       onKeyDown={(event: ReactKeyboardEvent) => { if (event.key === 'ArrowDown' && !open) openMenu() }}
     >
-      {/* 三态皆图标 (用户 2026-11-30 直令 + §九④ 拍板 ⚙): 人解/人冻/托管 all
-          wear their glyph on this seat — 托管不放图标 口径就此退役. */}
-      <span className={css.triStateIcon} aria-hidden="true">{iconOf(current)}</span>
+      {/* A 案壳灯 (2026-12-21 采纳): left = 冻结权限, right = 归档权限;
+          color = state (青托管 / 玫红非托管), unanswered = neutral shell. */}
+      <span className={css.triLights} aria-hidden="true">
+        <span className={css.triLight} data-perm={freezePerm} />
+        <span className={css.triLight} data-perm={archivePerm} />
+      </span>
     </button>
   )
 
@@ -384,36 +306,57 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
     const below = anchor.bottom + 4
     const top = below + MENU_H > window.innerHeight ? Math.max(8, anchor.top - MENU_H - 4) : below
 
+    const items: ReadonlyArray<{
+      readonly key: PendingAxis
+      readonly name: string
+      readonly desc: string
+      readonly checked: boolean
+      readonly toggle: () => Promise<void>
+    }> = [
+      {
+        key: 'freeze',
+        name: t('fsm.tri.freeze'),
+        desc: t('fsm.tri.freezeDesc'),
+        checked: freezePerm === 'auto',
+        toggle: toggleFreeze,
+      },
+      {
+        key: 'archive',
+        name: t('fsm.tri.archive'),
+        desc: t('fsm.tri.archiveDesc'),
+        checked: archivePerm === 'managed',
+        toggle: toggleArchive,
+      },
+    ]
+
     menu = createPortal(
       <div
         ref={menuRef}
         className={css.triMenu}
         role="menu"
-        aria-label={t('fsm.tri.label')}
+        aria-label={t('fsm.tri.menuLabel')}
         style={{ left, top }}
         onKeyDown={(event: ReactKeyboardEvent) => { if (event.key === 'Escape') setAnchor(null) }}
         onMouseDown={(event: ReactMouseEvent) => { event.stopPropagation() }}
       >
-        {STATES.map((control) => (
+        {items.map((item) => (
           <button
-            key={control}
+            key={item.key}
             type="button"
-            role="menuitemradio"
-            aria-checked={control === current}
-            className={control === current ? `${css.triItem} ${css.triItemCur}` : css.triItem}
+            role="menuitemcheckbox"
+            aria-checked={item.checked}
+            className={item.checked ? `${css.triItem} ${css.triItemCur}` : css.triItem}
             disabled={pending !== null}
-            onClick={() => { void select(control) }}
+            onClick={() => { void item.toggle() }}
           >
-            <span className={css.triIcon} aria-hidden="true">{iconOf(control)}</span>
             <span className={css.triTx}>
-              <span className={css.triName}>{nameOf(control)}</span>
-              <span className={css.triDesc}>{descOf(control)}</span>
+              <span className={css.triName}>{item.name}</span>
+              <span className={css.triDesc}>{item.desc}</span>
             </span>
-            {control === current && <span className={css.triCheck} aria-hidden="true">✓</span>}
+            {item.checked && <span className={css.triCheck} aria-hidden="true">✓</span>}
           </button>
         ))}
         {error !== null && <div className={css.triError} role="alert">{error}</div>}
-        <div className={css.triMenuHint}>{t('fsm.tri.hint')}</div>
       </div>,
       document.body,
     )
@@ -440,7 +383,13 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   }
 
   return (
-    <span ref={rootRef} className={css.triRoot} data-fsm-tri={current}>
+    <span
+      ref={rootRef}
+      className={css.triRoot}
+      data-fsm-tri={freezePerm}
+      data-freeze-perm={freezePerm}
+      data-archive-perm={archivePerm}
+    >
       {button}
       {menu}
       {rowError}

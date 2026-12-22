@@ -83,14 +83,16 @@ export interface FsmSessionView {
    */
   freezeEnabled?: boolean
   /**
-   * §6.4 three-state control as projected by GET /api/session-freeze/session
-   * (freeze-master-switch-1128 返工·行尾三态下拉 → freeze-exit-fsm-1203 分期 3):
-   * **已解析具体值**（Q1 裁定：会话侧投影键经缺省分档后的答案，`null` 不上线）——
-   * 字段在场 = 判据①。Drives the row-end dropdown's current-state icon and
-   * the「我改过谁」lamp. Absent only on a plugin-absent/host-old answer, where
-   * the client's `?? 'auto'` fail-open fallback renders 自动托管.
+   * 二值控制态 (row-perm-triaxis-1221 二值化): `auto` = 托管 / `human` = 非托管,
+   * projected by GET /api/session-freeze/session
+   * (freeze-master-switch-1128 返工·行尾档位钮 → freeze-exit-fsm-1203 分期 3
+   * → row-perm-triaxis-1221): **已解析具体值**（Q1 裁定：会话侧投影键经缺省
+   * 分档后的答案，`null` 不上线；legacy human-thaw/human-freeze 由宿主归一到
+   * `human`）——字段在场 = 判据①。Drives the row-end two-light face's left
+   * light. Absent only on a plugin-absent/host-old answer, where the client's
+   * `?? 'auto'` fail-open fallback renders 托管.
    */
-  freezeControl?: 'auto' | 'human-freeze' | 'human-thaw'
+  freezeControl?: 'auto' | 'human'
   /**
    * 会话侧冻结态（freeze-exit-fsm-1203 分期 3, §6.3 键①）: `mode: 'frozen' |
    * 'locked'` + 冻结原因。**只在冻结态在场时上浮** —— 键缺席 = 没冻着（读面
@@ -708,22 +710,23 @@ async function postFsmAction(
  * is verified by one session read-back (`view.frozen` 键缺席 = 没冻着 → the
  * wake landed).
  *
- * 人解单写 (session-write-serialize-1209): `options.control: 'human-thaw'`
+ * 人解单写 (session-write-serialize-1209): `options.control: 'human'`
  * folds the gear into THIS POST — the host lands frozen→null +
- * control→human-thaw + audit in one freeze-side record, replacing the old
+ * control→human + audit in one freeze-side record, replacing the old
  * client-first freeze-control leg whose mid-chain failure left 档位已人解、
  * 会话仍冻着 half-open. Absent = legacy body byte-identical (gear untouched).
  * @param sessionId - the session to wake (dual-form server-side; the client
  *   always carries the session-form key, which also feeds the read-back).
  * @param trigger - which of the two §3.3 wake triggers to fire (enum-validated
  *   by the host; log-side discriminant only).
- * @param options - `{ control: 'human-thaw', actor }` → single-write thaw.
+ * @param options - `{ control: 'human', actor }` → single-write thaw (legacy
+ *   `human-thaw` still accepted server-side, normalized to `human`).
  * @returns the action verdict (ok / loud error).
  */
 export function wakeFsmSession(
   sessionId: string,
   trigger: 'prereq-terminal' | 'quota-free',
-  options?: { control?: 'human-thaw'; actor?: string },
+  options?: { control?: 'human'; actor?: string },
 ): Promise<FsmActionResult> {
   return postFsmAction('/api/session-freeze/wake', { taskRef: sessionId, trigger, ...options }, 'wake', {
     sessionId,
@@ -733,9 +736,9 @@ export function wakeFsmSession(
 }
 
 /**
- * 人冻/人解门位 (freeze-master-switch-1128 分期2): write the session-side
- * `freezeControl` gate (`human-freeze` = machine must not auto-wake,
- * `human-thaw` = machine must not auto-freeze, `auto` = back to托管).
+ * 冻结权限门位 (freeze-master-switch-1128 分期2 → row-perm-triaxis-1221 二值化):
+ * write the session-side `freezeControl` gate (`human` = 非托管, the machine
+ * never freezes/thaws; `auto` = 托管, the machine runs by rule).
  * Idempotent by contract; only 404 fails, and it fails loud.
  * 分期④ 审计留痕 (2026-11-30 → 分期 3 随值迁会话侧): body 带 `actor` = 调用面
  * （who），服务端据此落会话侧审计 {who/when/from→to}；缺省值 = 行尾三态下拉这一面。
@@ -743,13 +746,13 @@ export function wakeFsmSession(
  * session read-back (`view.freezeControl === control` = the write landed →
  * success; 分期 3 会话侧单源, concrete value on the wire).
  * @param sessionId - the session whose gate to set.
- * @param control - the §6.4 three-state control value.
+ * @param control - the 二值 control value (row-perm-triaxis-1221).
  * @param actor - the calling face recorded in the audit trail (default row menu).
  * @returns the action verdict (ok / loud error).
  */
 export function setFreezeControl(
   sessionId: string,
-  control: 'auto' | 'human-freeze' | 'human-thaw',
+  control: 'auto' | 'human',
   actor = 'row-menu',
 ): Promise<FsmActionResult> {
   return postFsmAction('/api/session-freeze/freeze-control', { taskRef: sessionId, control, actor }, 'freeze-control', {

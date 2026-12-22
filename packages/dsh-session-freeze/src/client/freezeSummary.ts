@@ -175,7 +175,9 @@ function rowValues(snapshot: ListSnapshotFace | null | undefined, sessionId: str
 }
 
 function toControl(value: unknown): SummaryControl | undefined {
-  return value === 'auto' || value === 'human-freeze' || value === 'human-thaw' ? value : undefined
+  // 二值 + legacy 归一 (row-perm-triaxis-1221): human-thaw / human-freeze → human.
+  if (value === 'auto') return 'auto'
+  return value === 'human' || value === 'human-freeze' || value === 'human-thaw' ? 'human' : undefined
 }
 
 /**

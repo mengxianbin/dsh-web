@@ -11,11 +11,14 @@
  *     answers itself; record-form asks `idForTaskRef`; no row = 404 +
  *     HINT_UNKNOWN_TASKREF; a native failure THROWS to 500 loud (⛔ never a
  *     phantom 404);
- *  ④ write semantics byte-parity with the legacy half: wake's trigger /
+ *  ④ write semantics byte-parity with the legacy half (二值口径判据源 =
+ *     row-perm-triaxis-1221, date 实读 2026-12-21): wake's trigger /
  *     control / actor validation, 409 not-frozen / already-frozen, the
- *     `control: 'human-thaw'` single-write, freeze's default reason '' and
- *     actor `web-ui`, freeze-control's three-value whitelist, face write
- *     failure → 500;
+ *     `control` single-write landing the BINARY gear `human` (legacy
+ *     `human-thaw`/`human-freeze` accepted and normalized on read-in — never
+ *     400), freeze's default reason '' and actor `web-ui` with control
+ *     `human`, freeze-control's binary whitelist (legacy spellings read in
+ *     as `human`), face write failure → 500;
  *  ⑤ response shapes keep the legacy KEYS with record faces nulled
  *     (`record: null`, `queue: null`);
  *  ⑥ GET /session: exact-404 stop rule (empty id / unknown / ARCHIVED row →
@@ -232,23 +235,38 @@ describe('freeze-api POST /wake (④ 写语义 byte-parity)', () => {
     expect(h.side.state.get(SID)?.frozen).toBeNull()
   })
 
-  it("control:'human-thaw' rides the single write (wakeCalls + control lands)", async () => {
+  it("legacy control:'human-thaw' rides the single write and lands the binary gear 'human'", async () => {
     const h = setup()
-    h.side.state.set(SID, { control: 'human-freeze', frozen: { mode: 'frozen', reason: '夹具' } })
+    h.side.state.set(SID, { control: 'auto', frozen: { mode: 'frozen', reason: '夹具' } })
     const res = await call(h.wake, fakeReq(h.wake, 'POST', { taskRef: SID, trigger: 'quota-free', control: 'human-thaw', actor: 'op' }))
     expect(res.status).toBe(200)
     expect(h.side.wakeCalls).toEqual([{ sessionId: SID, actor: 'op' }])
-    expect(h.side.state.get(SID)?.control).toBe('human-thaw')
+    // 读入归一 + 落面二值: the route normalizes BEFORE the single write, so the
+    // side records (and lands) `human` — the retired `human-thaw` echo is gone.
+    expect(h.side.state.get(SID)?.control).toBe('human')
+    expect(h.side.state.get(SID)?.frozen).toBeNull()
+    expect(h.side.audits.get(SID)).toEqual([expect.objectContaining({ who: 'op', from: 'auto', to: 'human' })])
+  })
+
+  it("control:'human' is the normal path (verbatim → the same single write)", async () => {
+    const h = setup()
+    h.side.state.set(SID, { control: 'auto', frozen: { mode: 'frozen', reason: '夹具' } })
+    const res = await call(h.wake, fakeReq(h.wake, 'POST', { taskRef: SID, trigger: 'quota-free', control: 'human', actor: 'op' }))
+    expect(res.status).toBe(200)
+    expect(h.side.wakeCalls).toEqual([{ sessionId: SID, actor: 'op' }])
+    expect(h.side.state.get(SID)?.control).toBe('human')
     expect(h.side.state.get(SID)?.frozen).toBeNull()
   })
 
   it('validates body shape: trigger / control value / actor (400, zero writes)', async () => {
     const h = setup()
     const noTrigger = await call(h.wake, fakeReq(h.wake, 'POST', { taskRef: SID }))
-    const badControl = await call(h.wake, fakeReq(h.wake, 'POST', { taskRef: SID, trigger: 'quota-free', control: 'human-freeze' }))
+    // Legacy spellings are ACCEPTED now; an out-of-vocabulary value stays a 400.
+    const badControl = await call(h.wake, fakeReq(h.wake, 'POST', { taskRef: SID, trigger: 'quota-free', control: 'bogus' }))
     const badActor = await call(h.wake, fakeReq(h.wake, 'POST', { taskRef: SID, trigger: 'quota-free', actor: 7 }))
     expect(noTrigger.status).toBe(400)
     expect(badControl.status).toBe(400)
+    expect(String(badControl.body.error)).toContain("must be 'human' (legacy 'human-thaw'/'human-freeze' also accepted)")
     expect(badActor.status).toBe(400)
     expect(h.side.wakeCalls).toHaveLength(0)
     expect(h.side.setFrozenCalls).toHaveLength(0)
@@ -261,15 +279,15 @@ describe('freeze-api POST /freeze (④)', () => {
     const res = await call(h.freeze, fakeReq(h.freeze, 'POST', { taskRef: SID }))
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ ok: true, record: null, queue: null })
-    expect(h.side.freezeCalls).toEqual([{ sessionId: SID, reason: '', control: 'human-freeze', actor: 'web-ui' }])
-    expect(h.side.state.get(SID)?.control).toBe('human-freeze')
+    expect(h.side.freezeCalls).toEqual([{ sessionId: SID, reason: '', control: 'human', actor: 'web-ui' }])
+    expect(h.side.state.get(SID)?.control).toBe('human')
   })
 
   it('body.reason rides verbatim; already frozen → 409 kind not-applicable', async () => {
     const h = setup()
     const ok = await call(h.freeze, fakeReq(h.freeze, 'POST', { taskRef: SID, reason: '人工冻结', actor: 'row-menu' }))
     expect(ok.status).toBe(200)
-    expect(h.side.freezeCalls[0]).toEqual({ sessionId: SID, reason: '人工冻结', control: 'human-freeze', actor: 'row-menu' })
+    expect(h.side.freezeCalls[0]).toEqual({ sessionId: SID, reason: '人工冻结', control: 'human', actor: 'row-menu' })
 
     const again = await call(h.freeze, fakeReq(h.freeze, 'POST', { taskRef: SID }))
     expect(again.status).toBe(409)
@@ -285,12 +303,24 @@ describe('freeze-api POST /freeze (④)', () => {
   })
 })
 
-describe('freeze-api POST /freeze-control (④)', () => {
-  it('three-value whitelist: anything else → 400, zero face calls', async () => {
+describe('freeze-api POST /freeze-control (④ 二值白名单 + legacy 读入归一)', () => {
+  it('binary whitelist: anything else → 400 with the binary message, zero face calls', async () => {
     const h = setup()
     const res = await call(h.control, fakeReq(h.control, 'POST', { taskRef: SID, control: 'nope' }))
     expect(res.status).toBe(400)
+    expect(String(res.body.error)).toContain('control: auto|human')
     expect(h.side.setControlCalls).toHaveLength(0)
+  })
+
+  it('legacy spellings read in as `human` (never 400); `control: human` passes through verbatim', async () => {
+    const h = setup()
+    const freezeGear = await call(h.control, fakeReq(h.control, 'POST', { taskRef: SID, control: 'human-freeze', actor: 'op' }))
+    expect(freezeGear.status).toBe(200)
+    expect(h.side.setControlCalls[0]).toEqual({ key: SID, control: 'human', actor: 'op' })
+
+    const direct = await call(h.control, fakeReq(h.control, 'POST', { taskRef: SID, control: 'human' }))
+    expect(direct.status).toBe(200)
+    expect(h.side.setControlCalls[1]).toEqual({ key: SID, control: 'human', actor: 'web-ui' })
   })
 
   it('forwards {key, control, actor} for both key forms; response keeps record:null', async () => {
@@ -302,9 +332,10 @@ describe('freeze-api POST /freeze-control (④)', () => {
     expect(sessionForm.body).toEqual({ ok: true, record: null })
     expect(h.side.setControlCalls[0]).toEqual({ key: SID, control: 'auto', actor: 'web-ui' })
 
+    // record-form + legacy spelling: read-in normalizes to the binary gear.
     const recordForm = await call(h.control, fakeReq(h.control, 'POST', { taskRef: REF, control: 'human-thaw', actor: 'op' }))
     expect(recordForm.status).toBe(200)
-    expect(h.side.setControlCalls[1]).toEqual({ key: SID, control: 'human-thaw', actor: 'op' })
+    expect(h.side.setControlCalls[1]).toEqual({ key: SID, control: 'human', actor: 'op' })
   })
 
   it('record-form unbound → 404 + hint; a face write failure → 500', async () => {
@@ -328,10 +359,10 @@ describe('freeze-api GET /session (⑥ found 语义 + view 形 + 批量)', () =>
     expect(res.body).toEqual({ ok: false, found: false })
   })
 
-  it('unknown id → 404; known id → view with the four surviving faces and NO record-only fields', async () => {
+  it('unknown id → 404; known id → view with the surviving faces (binary gear) and NO record-only fields', async () => {
     const h = setup()
     h.scripted.rows.set(SID, row(SID, REF))
-    h.side.state.set(SID, { control: 'human-freeze', frozen: null })
+    h.side.state.set(SID, { control: 'human', frozen: null })
 
     const missing = await call(h.session, fakeGet(h.session, `${FREEZE_API_PREFIX}/session?id=${SID_B}`))
     expect(missing.status).toBe(404)
@@ -343,12 +374,25 @@ describe('freeze-api GET /session (⑥ found 语义 + view 形 + 批量)', () =>
     const view = found.body.view as Record<string, unknown>
     expect(view.taskRef).toBe(REF)
     expect(view.session).toEqual({ id: SID })
-    expect(view.freezeControl).toBe('human-freeze')
+    expect(view.freezeControl).toBe('human')
     expect(view.freezeEnabled).toBe(true)
     expect('frozen' in view).toBe(false)
     for (const dropped of ['title', 'state', 'queue', 'subreasons', 'pendingAck']) {
       expect(dropped in view).toBe(false) // record-only faces die with the FSM file
     }
+  })
+
+  it('a gear-less row answers the 分档 default on the view (binary, never a legacy echo)', async () => {
+    // The REAL legacy→view path (a pre-cut record → `human`) is covered where
+    // the record actually parses — freeze-side.spec's legacy fold test; this
+    // fake's state map is binary-typed, so the honest face here is the
+    // default leg: control null → `defaultFreezeControl(undefined)` = `human`.
+    const h = setup()
+    h.scripted.rows.set(SID, row(SID, REF))
+    h.side.state.set(SID, { control: null, frozen: null })
+    const res = await call(h.session, fakeGet(h.session, `${FREEZE_API_PREFIX}/session?id=${SID}`))
+    expect(res.status).toBe(200)
+    expect((res.body.view as Record<string, unknown>).freezeControl).toBe('human')
   })
 
   it('a frozen session carries the frozen face on the view', async () => {

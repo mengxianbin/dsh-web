@@ -51,7 +51,8 @@ export interface FakeFreezeSide extends FreezeSide {
 /**
  * The permissive fake face (reads fail-open like the real one, writes always
  * land in memory). `controlOf` applies the single-source 分档 default exactly
- * like `defaultFreezeControl(undefined)` → `human-thaw`.
+ * like `defaultFreezeControl(undefined)` → `human` (row-perm-triaxis-1221
+ * 二值: 托管 auto / 非托管 human).
  * @returns a fresh fake (one per fixture).
  */
 export function makeFakeFreezeSide(): FakeFreezeSide {
@@ -127,7 +128,8 @@ export function makeFakeFreezeSide(): FakeFreezeSide {
       return { ok: true, changed: true }
     },
     // 人解单写 (session-write-serialize-1209): 与 freeze 对称 —— 一记同落
-    // frozen→null + control='human-thaw' + 审计。
+    // frozen→null + control='human' + 审计 (row-perm-triaxis-1221 二值: 落面
+    // 归一 human, 与真身 wake 写面同形).
     async wake(sessionId, actor): Promise<FreezeWriteResult> {
       const who = actor ?? 'web-ui' // 接口 actor 可选（真身带缺省）, 与 freeze 同口径
       wakeCalls.push({ sessionId, actor: who })
@@ -143,11 +145,11 @@ export function makeFakeFreezeSide(): FakeFreezeSide {
         next.frozen = null
         changed = true
       }
-      if (current.control !== 'human-thaw') {
+      if (current.control !== 'human') {
         const from = current.control ?? 'auto'
-        const audit = [...(audits.get(sessionId) ?? []), { who, when: new Date().toISOString(), from, to: 'human-thaw' as const }]
+        const audit = [...(audits.get(sessionId) ?? []), { who, when: new Date().toISOString(), from, to: 'human' as const }]
         audits.set(sessionId, audit.length > 100 ? audit.slice(-100) : audit)
-        next.control = 'human-thaw'
+        next.control = 'human'
         changed = true
       }
       if (changed) state.set(sessionId, next)
@@ -283,7 +285,10 @@ export function makeFakeHost(options: FakeHostOptions = {}): FakeHost {
         if (typeof type !== 'string' || typeof data !== 'object' || data === null) continue
         if (type === 'plugin:dsh-task-fsm/freeze') {
           const payload = data as { freezeControl?: unknown; frozen?: unknown }
-          if (payload.freezeControl === 'auto' || payload.freezeControl === 'human-freeze' || payload.freezeControl === 'human-thaw') control = payload.freezeControl
+          // 二值 + legacy 归一 (row-perm-triaxis-1221): wire 只落 auto/human,
+          // 旧记录拼写 human-freeze/human-thaw 归一到 human (与真身 toControl 同形).
+          if (payload.freezeControl === 'auto' || payload.freezeControl === 'human') control = payload.freezeControl
+          else if (payload.freezeControl === 'human-freeze' || payload.freezeControl === 'human-thaw') control = 'human'
           if (payload.frozen === null || (typeof payload.frozen === 'object' && payload.frozen !== null)) frozen = payload.frozen
         } else if (type === 'plugin:session-dispatch/attention') {
           const cls = (data as { class?: unknown }).class

@@ -25,15 +25,14 @@
  * #heavyio-floor-retire-1207, 2026-12-07 地板检下岗) — readers no longer
  * need a cross-repo check to tell whether the old floor is alive.
  *
- * 三态 (§6.4, 裁定 #16): the control state is read from the SESSION-side
- * single source — `freezeSide.controlOf(sid)`（freeze-exit-fsm-1203 分期 3
+ * 二值 (§6.4 → row-perm-triaxis-1221 二值化, 2026-12-21): the control state
+ * is read from the SESSION-side single source — `freezeSide.controlOf(sid)`（freeze-exit-fsm-1203 分期 3
  * 读源改道: the session-scoped gear map and the record-side residue are gone,
  * the projection key carries the gear and its 缺省分档 resolves through
  * `defaultFreezeControl` — this module never writes its own default）——
- *   · `human-thaw`    豁免期不入自动冻列 (auto-freeze retired; the trichotomy
- *     stays the authority a human freeze/thaw records);
- *   · `human-freeze`  只有人能解 (the wake pass skips the row);
- *   · `auto`          自动托管;
+ *   · `human`  非托管 = 只有人能解、人冻 (the wake pass skips the row;
+ *     legacy `human-thaw` / `human-freeze` 归一到此值);
+ *   · `auto`   自动托管;
  *   · 未设值 → 按会话类分档 (§6.2 缺省单源, never `?? 'auto'` in here).
  *
  * Hard boundaries (board row ⛔): the E event set is untouched AND this
@@ -219,9 +218,9 @@ export interface MemFloorWatcherOptions {
   killTick?: (input: KillTickInput) => KillTickResult
   /**
    * freeze-exit-fsm-1203 分期 3 写/读面单源（§6.2/§6.3 终态）: the session-side
-   * face both legs write (`freeze` / `setFrozen`) and the 三态读口 both legs
+   * face both legs write (`freeze` / `setFrozen`) and the 二值读口 both legs
    * read (`controlOf`). Default = {@link NULL_FREEZE_SIDE} — the fail-open
-   * face: reads answer 分档缺省 (`human-thaw` for an unknown class ⇒ this
+   * face: reads answer 分档缺省 (`human` for an unknown class ⇒ this
    * watcher freezes nothing, conservative) and writes answer loud in the
    * background. Production wiring passes the plugin's real face (index.ts).
    */
@@ -480,9 +479,9 @@ export class MemFloorWatcher {
       // actor: 机冻（mem-floor watcher）= 'mem-reclaim' 才由内存线自动醒; 人冻
       // （web-ui 等）在下一行 control 问兜底。
       // 遗留行（by 缺席 = 本字段上线前冻结）→ 放行, 由 control 问兜底
-      // （human-freeze 挡住人冻, 存量机冻保自动解冻）。
+      // （control='human' 挡住人冻, 存量机冻保自动解冻）。
       if (frozen.by !== undefined && frozen.by !== 'mem-reclaim') return false
-      return this.controlOfSession(sessionId) !== 'human-freeze' // §6.4 三态: 只有人能解（会话侧读口）
+      return this.controlOfSession(sessionId) !== 'human' // 二值 (row-perm-triaxis-1221): 非托管 = 只有人能解（会话侧读口; legacy human-freeze 归一）
     })
     const orderedWake = wakeOrder(wakeTargets, this.readOrderContextSafe())
     const rowByRef = new Map(wakeTargets.map((row) => [row.taskRef, row]))

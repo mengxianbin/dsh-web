@@ -14,7 +14,7 @@
  *
  *  · **Fail-open reads** (revive discipline): `controlOf` on a session this
  *    face cannot answer resolves through {@link defaultFreezeControl}
- *    (unknown class → `human-thaw`), `frozenOf` reads `null` = not frozen,
+ *    (unknown class → `human`), `frozenOf` reads `null` = not frozen,
  *    `frozenIds` starts empty until {@link FreezeSide.backfill} completes.
  *    An unreadable projection never blocks a host read — availability first.
  *  · **One default, one place**: {@link defaultFreezeControl} is THE
@@ -73,7 +73,7 @@
  *   setControl(id, control, actor): Promise<FreezeWriteResult>
  *   setFrozen(id, frozen | null): Promise<FreezeWriteResult>
  *   freeze(id, reason, control?, actor?): Promise<FreezeWriteResult>   // 人冻 = frozen+control 同落 (one record)
- *   wake(id, actor): Promise<FreezeWriteResult>                        // 人解 = frozen→null + control→human-thaw 同落 (one record)
+ *   wake(id, actor): Promise<FreezeWriteResult>                        // 人解 = frozen→null + control→human 同落 (one record)
  *   controlOf(id): FreezeControl               // concrete; default 分档 applied
  *   frozenOf(id): FrozenState | null
  *   frozenIds(): Set<string>
@@ -96,11 +96,15 @@ import {
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import { z } from 'zod'
 /**
- * The three-valued freeze gear — the type's own home since L8b 批4 (the
- * fsm core schema died with the package; same union, same spellings,
- * byte-parity with `dsh-task-fsm/src/core/schema.ts:28`).
+ * The TWO-valued freeze gear — row-perm-triaxis-1221 (2026-12-21): 3 值 → 2 值.
+ * `auto` = 托管 (the machine freezes/thaws by rule), `human` = 非托管 (only a
+ * human freezes/thaws — the machine never touches the dim). The retired
+ * spellings `human-thaw` / `human-freeze` still PARSE (legacy records and
+ * checkpoints stay readable) and normalize to `human` via the schema
+ * transform / {@link toControl}: their difference lived only in the frozen
+ * dim (`frozen.by` / 现态), never in the gear itself.
  */
-export type FreezeControl = 'auto' | 'human-freeze' | 'human-thaw'
+export type FreezeControl = 'auto' | 'human'
 
 /** The frozen dimension's whole value (§6.3 键①): `null` = not frozen. */
 export interface FrozenState {
@@ -190,14 +194,21 @@ const DISPATCH_ATTENTION_RECORD = 'plugin:session-dispatch/attention'
 /** Audit cap (分期④ semantics preserved): the newest 100 lines survive. */
 const AUDIT_CAP = 100
 
-/** The one 分档 rule (§6.2 缺省值 / §6.4 形态 5 / §6.7.4 单源一条). */
+/** The one 分档 rule (§6.2 缺省值 / §6.4 形态 5 / §6.7.4 单源一条; row-perm-triaxis-1221 二值化). */
 export function defaultFreezeControl(sessionClass: string | null | undefined): FreezeControl {
-  // bot 类 → 自动托管; human 类 OR unknown → 人工解冻 (宁保守不误冻, 与
-  // managed-store defaultManagedMode 的类缺省方向一致).
-  return sessionClass === 'bot-boss' || sessionClass === 'bot-worker' ? 'auto' : 'human-thaw'
+  // bot 类 → 自动托管; human 类 OR unknown → 非托管 (宁保守不误冻, 与
+  // managed-store defaultManagedMode 的类缺省方向一致: 双托/双非 —
+  // row-perm-triaxis-1221 类缺省二分, human-thaw 字面随 3→2 退役).
+  return sessionClass === 'bot-boss' || sessionClass === 'bot-worker' ? 'auto' : 'human'
 }
 
-const controlSchema = z.union([z.literal('auto'), z.literal('human-freeze'), z.literal('human-thaw')])
+// 二值 + legacy 读兼容 (row-perm-triaxis-1221): stored records / checkpoints /
+// audit lines written before the cut still spell `human-thaw` / `human-freeze`
+// — they PARSE and normalize to `human`, so no stored state is ever dropped by
+// the narrower vocabulary (直切不回填: the value changes, the record survives).
+const controlSchema = z
+  .union([z.literal('auto'), z.literal('human'), z.literal('human-freeze'), z.literal('human-thaw')])
+  .transform((value): FreezeControl => (value === 'auto' ? 'auto' : 'human'))
 const classSchema = z.union([z.literal('human'), z.literal('bot-boss'), z.literal('bot-worker')])
 const frozenSchema = z.object({
   mode: z.union([z.literal('frozen'), z.literal('locked')]),
@@ -251,7 +262,9 @@ function sameCurrent(a: FreezeCurrent, b: FreezeCurrent): boolean {
 }
 
 function toControl(value: unknown): FreezeControl | undefined {
-  return value === 'auto' || value === 'human-freeze' || value === 'human-thaw' ? value : undefined
+  // 二值 + legacy 归一 (row-perm-triaxis-1221): human-thaw / human-freeze → human.
+  if (value === 'auto') return 'auto'
+  return value === 'human' || value === 'human-freeze' || value === 'human-thaw' ? 'human' : undefined
 }
 
 function toFrozen(value: unknown): FrozenState | null | undefined {
@@ -545,12 +558,12 @@ export interface FreezeSide {
   /** 人冻: frozen + optional control land in ONE record (动作即置态 §6.4). */
   freeze(sessionId: string, reason: string, control?: FreezeControl, actor?: string): Promise<FreezeWriteResult>
   /**
-   * 人解: clearing the frozen dim + landing `control='human-thaw'` in ONE
+   * 人解: clearing the frozen dim + landing `control='human'` in ONE
    * record — the mirror of `freeze` (§6.4 动作即置态). One write is what keeps
    * the gear face and the frozen dim from half-splitting: the client no longer
    * sends a separate freeze-control bit before waking (single-writer fix,
    * session-write-serialize-1209). Idempotent — already-thawed + gear already
-   * `human-thaw` appends nothing.
+   * `human` appends nothing.
    */
   wake(sessionId: string, actor?: string): Promise<FreezeWriteResult>
   /** The effective control — concrete; never `undefined` (default 分档 applied). */
@@ -851,17 +864,18 @@ export function createFreezeSide(
       return next
     })
 
-  // 人解 = `freeze` 的镜像：清冻结维 + 落 `control='human-thaw'`，同一条记录。
+  // 人解 = `freeze` 的镜像：清冻结维 + 落 `control='human'`（非托管 —— row-perm-
+  // triaxis-1221 二值化: 人解过 = 机器不再碰该维），同一条记录。
   // 单写（session-write-serialize-1209）取代客户端「先发 freeze-control 再 wake」
   // 两写链——半程失败不再留下 档位已人解、会话仍冻着 的镜像半开态。
   const wake = (sessionId: string, actor = 'web-ui'): Promise<FreezeWriteResult> =>
     writeState(sessionId, (current) => {
       let next = current
       if (current.frozen !== null) next = { ...next, frozen: null }
-      if (current.control !== 'human-thaw') {
-        const entry: FreezeAuditEntry = { who: actor, when: new Date().toISOString(), from: current.control ?? 'auto', to: 'human-thaw' }
+      if (current.control !== 'human') {
+        const entry: FreezeAuditEntry = { who: actor, when: new Date().toISOString(), from: current.control ?? 'auto', to: 'human' }
         const audit = [...current.audit, entry]
-        next = { ...next, control: 'human-thaw', audit: audit.length > AUDIT_CAP ? audit.slice(-AUDIT_CAP) : audit }
+        next = { ...next, control: 'human', audit: audit.length > AUDIT_CAP ? audit.slice(-AUDIT_CAP) : audit }
       }
       return next
     })

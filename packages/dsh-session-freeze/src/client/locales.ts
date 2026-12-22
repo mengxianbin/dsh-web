@@ -22,19 +22,20 @@ export const zh = {
   // 卡片信息行 (frozen-open-1123 原卡内容; 2026-11-29 返工保留 — 它答「机器
   // 何时自动醒」, 非动作; 动作全在行尾三态下拉)。
   'fsm.frozen.wake': '唤醒：前置终态到达 / 配额空（两触发自动解冻）',
-  // 返工·行尾三态下拉 (freeze-master-switch-1128; 判据源 = 用户 2026-11-27
-  // session-fd4344b5 L3468 原话 + 2026-11-29 三态定义重申, date 实读)。
-  'fsm.tri.label': '冻结三态控制',
-  'fsm.tri.auto': '自动托管',
-  'fsm.tri.humanFreeze': '人冻',
-  'fsm.tri.humanThaw': '人解',
-  'fsm.tri.autoDesc': '机器按规则该冻冻该醒醒，每会话独立决策（默认）',
-  'fsm.tri.humanFreezeDesc': '永久冻结，不自动解冻，除非人工改回托管或人解',
-  'fsm.tri.humanThawDesc': '解冻并永久豁免冻结，除非人工改回托管或人冻',
-  'fsm.tri.hint': '本卡只读 · 切态请用会话行右侧的三态下拉',
-  // 分体交互 (session-row-build-1202 §七): 点字形=唤醒、点箭头=菜单。
+  // 行尾权限双灯 (row-perm-triaxis-1221 §二.4 form A 壳灯, 2026-12-21 采纳;
+  // 判据源 = 用户原话「采纳 壳灯 A 案」): 左灯 = 冻结权限, 右灯 = 归档权限,
+  // 菜单 = 2 个可勾选开关项 (EN 日常界面). 三态旧键 (auto/humanFreeze/
+  // humanThaw/*Desc/wake) 随动作即置态退役.
+  'fsm.tri.label': '行尾权限',
+  'fsm.tri.freeze': '冻结托管',
+  'fsm.tri.freezeDesc': '机器按规则冻/解 · 关 = 机器永不触碰',
+  'fsm.tri.archive': '归档托管',
+  'fsm.tri.archiveDesc': '终态自动归档 · 关 = 等人工',
+  'fsm.tri.on': '开',
+  'fsm.tri.off': '关',
+  'fsm.tri.unknown': '未知',
+  'fsm.tri.hint': '本卡只读 · 切态请用会话行右侧的权限钮',
   'fsm.tri.menuLabel': '档位菜单',
-  'fsm.tri.wake': '菜单选「人解」唤醒',
   'fsm.frozen.fail': '操作失败',
 } as const
 
@@ -44,18 +45,18 @@ export const en = {
   'fsm.freeze.reason': 'Freeze reason',
   'fsm.frozen.readonly': 'Session frozen · read-only snapshot',
   'fsm.frozen.wake': 'Wake: prerequisite terminal / quota free (two triggers, auto-thaw)',
-  // 返工·行尾三态下拉 (freeze-master-switch-1128).
-  'fsm.tri.label': 'Freeze three-state control',
-  'fsm.tri.auto': 'Auto',
-  'fsm.tri.humanFreeze': 'Human-freeze',
-  'fsm.tri.humanThaw': 'Human-thaw',
-  'fsm.tri.autoDesc': 'The machine freezes/thaws by rule, per session (default)',
-  'fsm.tri.humanFreezeDesc': 'Frozen permanently; no auto-thaw until a human switches it',
-  'fsm.tri.humanThawDesc': 'Thawed and exempt from freezing until a human switches it',
-  'fsm.tri.hint': 'Read-only card · switch state from the row-end three-state dropdown',
-  // 整钮下拉 (2026-12-03 第二轮返工, §七 分体热区退役): click = menu; wake lives in the menu's Human-thaw item.
+  // 行尾权限双灯 (row-perm-triaxis-1221, form A 壳灯): EN = daily UI language
+  // for this face (menu item names + descriptions ship EN-first).
+  'fsm.tri.label': 'Row permissions',
+  'fsm.tri.freeze': 'Managed freeze',
+  'fsm.tri.freezeDesc': 'Machine freezes/thaws by rule · off = machine never touches',
+  'fsm.tri.archive': 'Managed archive',
+  'fsm.tri.archiveDesc': 'Auto-archive at terminal state · off = wait for a human',
+  'fsm.tri.on': 'on',
+  'fsm.tri.off': 'off',
+  'fsm.tri.unknown': 'unknown',
+  'fsm.tri.hint': 'Read-only card · switch from the row-end permission button',
   'fsm.tri.menuLabel': 'Gear menu',
-  'fsm.tri.wake': 'Pick Human-thaw in the menu to wake',
   'fsm.frozen.fail': 'Action failed',
 } as const
 

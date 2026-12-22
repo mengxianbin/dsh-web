@@ -14,10 +14,12 @@
  * with the same swap: the summary push drives the publish bridge, zero
  * timer, zero overlay seat); and — since
  * session-row-build-1202 (§四/§七, 3 处冻结展示 → 2 处) —
- * `sidebar.session.row.trailing` carries the ONE 常驻三态按钮
- * (FsmTriStateButton: 点字形=唤醒 / 点箭头=档位菜单), which replaced BOTH the
+ * `sidebar.session.row.trailing` carries the ONE 常驻权限双灯按钮
+ * (FsmTriStateButton, row-perm-triaxis-1221 form A 壳灯: 左灯 = 冻结权限 /
+ * 右灯 = 归档权限, 颜色即态, 整钮下拉 = 2 可勾选开关项 gear menu; 三态字形
+ * ☀/⚙/🔒 随「动作即置态」退役), which replaced BOTH the
  * trailing lamp and the hover-strip dropdown (the action-strip injection is
- * retired; ☀/⚙/🔒 all wear a glyph, §九④ 拍板 ⚙). Absent row or
+ * retired). Absent row or
  * unreachable endpoint renders nothing (quiet absence). Declares no settings
  * section and binds no Session — the owner share is the row's id only
  * (ui-workspace contract: occupants must not retain the Session).

@@ -184,10 +184,12 @@
   align-items: center;
 }
 
-/* The ONE narrow icon-slot box (整钮 = 下拉热区):
+/* The ONE narrow shell box (整钮 = 下拉热区):
  * 2026-12-03 第二轮返工「更窄 + 去掉倒三角」— padding 收至 0、min-width 随
- * caret 退役一并摘掉; 2026-12-04 方案C 定宽图标槽: 盒宽固定 24px (border-box,
- * 与字形步进解耦 — 旧盒宽随字形在 18.1/24.5px 间跳), 字形居中. */
+ * caret 退役一并摘掉; 2026-12-04 方案C 定宽槽 24px (border-box, 与字形步进
+ * 解耦); 2026-12-21 A 案 (row-perm-triaxis-1221, 判据源 = 用户「采纳 壳灯
+ * A 案」): 盒 = 壳 24×14 radius 7 (pill), 内容 = 两灯 d=8 gap=2 — 三态字形
+ * 槽随「动作即置态」退役. */
 .triBtn {
   position: relative;
   display: inline-flex;
@@ -195,10 +197,10 @@
   justify-content: center;
   box-sizing: border-box;
   width: 24px;
-  height: 20px;
+  height: 14px;
   padding: 0;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.5));
-  border-radius: 6px;
+  border-radius: 7px;
   background: var(--dsw-alias-bg-base, rgba(128, 128, 128, 0.06));
   color: var(--dsw-alias-label-secondary, #9a9a9a);
   font-size: 12px;
@@ -222,17 +224,32 @@
   cursor: default;
 }
 
-/* 方案C 三态同色同滤 (2026-12-04 拍板 C + V6, 承接 tri-sun-dim-1203 的 A 亮度;
- * 回执 sun-dim-confirm「A 的亮度 + C 的 新太阳图标」): 人解/托管文字形与人冻
- * SVG 锁统一 #b8913f + 同一 filter — 亮度不再因态而异. 字形在定宽槽内居中. */
-.triStateIcon {
+/* A 案壳灯 (2026-12-21 采纳, row-perm-triaxis-1221): 两灯 = 两轴权限, 颜色
+ * 即态 (青 = 托管 / 玫红 = 非托管), 位置即身份 (左冻右归); 未答 = 中性壳色,
+ * 永不画缺省. 零字母 = 与行尾档位 chip (A/B/C/D) 永不撞车 (2026-12-21 字母
+ * 撞车返工的根治面). */
+.triLights {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  font-size: 12px;
-  line-height: 1;
-  color: #b8913f;
-  filter: saturate(.5) brightness(.66);
+  gap: 2px;
+}
+
+.triLight {
+  box-sizing: border-box;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.5));
+}
+
+.triLight[data-perm='auto'],
+.triLight[data-perm='managed'] {
+  background: #0891b2;
+}
+
+.triLight[data-perm='human'],
+.triLight[data-perm='non-managed'] {
+  background: #db2777;
 }
 
 /* Corner caret retired (2026-12-03 第二轮返工「把按钮右侧的倒三角去掉」):
@@ -280,17 +297,7 @@
   background: color-mix(in srgb, var(--dsw-alias-label-primary, #e6e6e6) 8%, transparent);
 }
 
-/* 菜单字形槽 (与行尾同源 iconOf: 文字形 + SVG 锁) — inline-flex 居中让
- * 文字形与 12px SVG 在 16px 槽内同轴, 亮度随 .triItem 文字色 (菜单三态同色). */
-.triIcon {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  font-size: 13px;
-  line-height: 1;
-}
+/* 菜单字形槽随三态字形退役 (row-perm-triaxis-1221: 2 个开关项 = 纯文字 + ✓). */
 
 .triTx {
   display: flex;
@@ -358,11 +365,5 @@
   word-break: break-all;
 }
 
-.triMenuHint {
-  margin-top: 4px;
-  padding: 6px 8px 2px;
-  border-top: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.5));
-  color: var(--dsw-alias-label-secondary, #9a9a9a);
-  font-size: 10px;
-  line-height: 13px;
-}
+/* .triMenuHint 随三态菜单底部提示行退役 (row-perm-triaxis-1221: 卡片提示走
+ * .frozenHint, 按钮菜单 = 2 开关项 + 失败行, 不再有底部 hint). */

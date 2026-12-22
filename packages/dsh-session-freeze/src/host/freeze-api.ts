@@ -109,9 +109,11 @@ function isObject(value: unknown): Record<string, unknown> | undefined {
     : undefined
 }
 
-/** §6.4 三态控制态白名单（裁定 #16）：三值之外一律 400（legacy parity). */
-function isFreezeControl(value: unknown): value is 'auto' | 'human-freeze' | 'human-thaw' {
-  return value === 'auto' || value === 'human-freeze' || value === 'human-thaw'
+/** 控制态白名单（row-perm-triaxis-1221 二值化）：`auto` | `human`，legacy `human-freeze`/`human-thaw` 归一为 `human`（读入兼容，外部调用面不因收窄而 400；裁定 #16 三值域就此收窄）。 */
+function toFreezeControl(value: unknown): 'auto' | 'human' | undefined {
+  if (value === 'auto') return 'auto'
+  if (value === 'human' || value === 'human-freeze' || value === 'human-thaw') return 'human'
+  return undefined
 }
 
 /**
@@ -164,20 +166,23 @@ export function makeFreezeApiRoutes(deps: FreezeApiDeps): WebRoute[] {
       }
       const taskRef = typeof body?.taskRef === 'string' ? body.taskRef : ''
       const trigger = body?.trigger
-      // 人解单写 (session-write-serialize-1209): optional `control: 'human-thaw'`
+      // 人解单写 (session-write-serialize-1209): optional `control: 'human'`
       // folds the gear into THIS one record; absent = legacy semantics (clear
-      // the frozen dim only). actor rules byte-parity with /freeze.
+      // the frozen dim only). Legacy spellings `human-thaw` / `human-freeze`
+      // stay accepted and normalize to `human` (row-perm-triaxis-1221 二值化 —
+      // 外部调用面如 session-profile.mjs 不因收窄而 400). actor rules
+      // byte-parity with /freeze.
       const rawControl: unknown = body?.control
-      if (rawControl !== undefined && rawControl !== 'human-thaw') {
-        writeJson(res, 400, { ok: false, error: "body.control must be 'human-thaw' when present" }); return
+      if (rawControl !== undefined && rawControl !== 'human' && rawControl !== 'human-thaw' && rawControl !== 'human-freeze') {
+        writeJson(res, 400, { ok: false, error: "body.control must be 'human' (legacy 'human-thaw'/'human-freeze' also accepted) when present" }); return
       }
-      const control = rawControl === 'human-thaw' ? 'human-thaw' as const : undefined
+      const control = rawControl !== undefined ? 'human' as const : undefined
       const rawActor: unknown = body?.actor
       const actor = rawActor === undefined ? 'web-ui'
         : typeof rawActor === 'string' && rawActor.trim() !== '' && rawActor.length <= 64 ? rawActor.trim()
         : undefined
       if (body === undefined || taskRef === '' || actor === undefined || (trigger !== 'prereq-terminal' && trigger !== 'quota-free')) {
-        writeJson(res, 400, { ok: false, error: 'body needs { taskRef, trigger: prereq-terminal|quota-free, control? human-thaw, actor? non-blank ≤64 }' }); return
+        writeJson(res, 400, { ok: false, error: 'body needs { taskRef, trigger: prereq-terminal|quota-free, control? human, actor? non-blank ≤64 }' }); return
       }
       try {
         const sessionId = await resolveSessionId(taskRef)
@@ -256,7 +261,7 @@ export function makeFreezeApiRoutes(deps: FreezeApiDeps): WebRoute[] {
         // reason 缺省 = '' (legacy record path defaulted to the record's
         // session.reason — the record face dies with the FSM file).
         const reason = typeof body.reason === 'string' ? body.reason : ''
-        const frozen = await freezeSide.freeze(sessionId, reason, 'human-freeze', actor)
+        const frozen = await freezeSide.freeze(sessionId, reason, 'human', actor)
         if (!frozen.ok) {
           console.warn(`[session-freeze] freeze freeze-side write FAILED taskRef=${taskRef} sessionId=${sessionId} reason=${frozen.reason}`)
           writeJson(res, 500, { ok: false, error: `freeze-side write failed: ${frozen.reason}` })
@@ -290,7 +295,7 @@ export function makeFreezeApiRoutes(deps: FreezeApiDeps): WebRoute[] {
       try { body = isObject(await readBoundedJson(req, BODY_MAX_BYTES)) } catch { /* fallthrough (legacy byte-parity) */ }
       const taskRef = typeof body?.taskRef === 'string' ? body.taskRef : ''
       const rawControl: unknown = body?.control
-      const control = isFreezeControl(rawControl) ? rawControl : undefined
+      const control = toFreezeControl(rawControl)
       // 分期④ 审计留痕: who = 调用面 actor。缺省 `web-ui`; 在场但非法 = 400 拒
       // (fail-closed, 不静默改写; legacy byte-parity).
       const rawActor: unknown = body?.actor
@@ -298,7 +303,7 @@ export function makeFreezeApiRoutes(deps: FreezeApiDeps): WebRoute[] {
         : typeof rawActor === 'string' && rawActor.trim() !== '' && rawActor.length <= 64 ? rawActor.trim()
         : undefined
       if (body === undefined || taskRef === '' || control === undefined || actor === undefined) {
-        writeJson(res, 400, { ok: false, error: 'body needs { taskRef, control: auto|human-freeze|human-thaw, actor? non-blank ≤64 }' }); return
+        writeJson(res, 400, { ok: false, error: 'body needs { taskRef, control: auto|human (legacy human-freeze/human-thaw accepted), actor? non-blank ≤64 }' }); return
       }
       try {
         // 双形键解析（裁定 B, 只读 —— 档位不落文件）: 会话形 → 本尊; 记录形 →

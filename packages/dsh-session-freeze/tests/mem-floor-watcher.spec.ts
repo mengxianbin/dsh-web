@@ -108,8 +108,8 @@ beforeEach(() => {
   now = 1_700_000_000_000
   freezeSide = makeFakeFreezeSide()
   nativeRows = []
-  // 三态读口 = 生产同构：已存档位胜，未设值按 `defaultFreezeControl` 单源分档
-  // （夹具自身同款读口）——⛔ 夹具不写第二套缺省。
+  // 二值读口 = 生产同构：已存档位胜，未设值按 `defaultFreezeControl` 单源分档
+  // （夹具自身同款读口, 类缺省 human/未知 → 非托管 human）——⛔ 夹具不写第二套缺省。
 })
 
 afterEach(() => {
@@ -143,6 +143,7 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
     seed([{
       taskRef: 't-freeze', sessionId: 'session-a',
       frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' },
+      control: 'auto', // 托管机冻显式种档位（夹具类缺省 = human 会挡醒；下同）
     }])
     const watcher = makeWatcher()
 
@@ -184,8 +185,8 @@ describe('双向扳机（判据① 夹具注入假读数，§6.4 双阈值）', 
 describe('唤醒边界（⛔ 不动唤醒两触发语义）', () => {
   it('by 来源问（Phase A 取代 cause quota-wait）：机冻 by=mem-reclaim 才醒，非机冻来源不醒', async () => {
     seed([
-      { taskRef: 't-mem', sessionId: 's-mem', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' } },
-      { taskRef: 't-ui', sessionId: 's-ui', frozen: { mode: 'frozen', reason: '人冻', by: 'web-ui' }, control: 'human-freeze' },
+      { taskRef: 't-mem', sessionId: 's-mem', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' }, control: 'auto' },
+      { taskRef: 't-ui', sessionId: 's-ui', frozen: { mode: 'frozen', reason: '人冻', by: 'web-ui' }, control: 'human' },
     ])
     free = HEALTHY
     const watcher = makeWatcher()
@@ -201,7 +202,7 @@ describe('唤醒边界（⛔ 不动唤醒两触发语义）', () => {
   })
 
   it('读源改道回归：冻结态只信会话侧 —— native 行在列、会话侧冻着的行照常醒（12-15「冻得进醒不出」病灶）', async () => {
-    seed([{ taskRef: 't-diverge', sessionId: 's-div', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' } }])
+    seed([{ taskRef: 't-diverge', sessionId: 's-div', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' }, control: 'auto' }])
     free = HEALTHY
     const watcher = makeWatcher()
 
@@ -224,10 +225,10 @@ describe('唤醒边界（⛔ 不动唤醒两触发语义）', () => {
     expect(freezeSide.setFrozenCalls).toEqual([])
   })
 
-  it('遗留无 by 行按 control 兜底：人冻（human-freeze）不被内存线放行、存量机冻照醒（Phase A 兼容承诺）', async () => {
+  it('遗留无 by 行按 control 兜底：human（非托管）不被内存线放行、auto（托管）照醒（Phase A 兼容承诺）', async () => {
     seed([
-      { taskRef: 't-legacy-ui', sessionId: 's-lui', frozen: { mode: 'frozen', reason: '人冻' }, control: 'human-freeze' },
-      { taskRef: 't-legacy-mem', sessionId: 's-lmem', frozen: { mode: 'frozen', reason: '内存让路' } },
+      { taskRef: 't-legacy-ui', sessionId: 's-lui', frozen: { mode: 'frozen', reason: '人冻' }, control: 'human' },
+      { taskRef: 't-legacy-mem', sessionId: 's-lmem', frozen: { mode: 'frozen', reason: '内存让路' }, control: 'auto' },
     ])
     free = HEALTHY
     const watcher = makeWatcher()
@@ -236,7 +237,7 @@ describe('唤醒边界（⛔ 不动唤醒两触发语义）', () => {
     now += TIME_AXIS_MS * 2
     const info = watcher.tick()
     expect(info.woken).toEqual(['t-legacy-mem'])
-    expect(freezeSide.frozenOf('s-lui')).toMatchObject({ mode: 'frozen' }) // 遗留人冻仍冻着
+    expect(freezeSide.frozenOf('s-lui')).toMatchObject({ mode: 'frozen' }) // 非托管（human）行仍冻着
   })
 })
 describe('频率有界（判据③ 代码断言在场 + D1 拍频 10s）', () => {
@@ -383,9 +384,9 @@ describe('三信号只读接入（分期4 tick 读数，E 事件集 diff = 0）'
 describe('Phase-3 每拍 1（§6.6 验收①：D3 解冻每拍 1）', () => {
   it('解冻每拍 1：三个机冻冻结行逐拍各放一个（全醒 = 反例）', async () => {
     seed([
-      { taskRef: 't-q1', sessionId: 'q1', frozen: { mode: 'frozen', reason: '内存地板', by: 'mem-reclaim' } },
-      { taskRef: 't-q2', sessionId: 'q2', frozen: { mode: 'frozen', reason: '内存地板', by: 'mem-reclaim' } },
-      { taskRef: 't-q3', sessionId: 'q3', frozen: { mode: 'frozen', reason: '内存地板', by: 'mem-reclaim' } },
+      { taskRef: 't-q1', sessionId: 'q1', frozen: { mode: 'frozen', reason: '内存地板', by: 'mem-reclaim' }, control: 'auto' },
+      { taskRef: 't-q2', sessionId: 'q2', frozen: { mode: 'frozen', reason: '内存地板', by: 'mem-reclaim' }, control: 'auto' },
+      { taskRef: 't-q3', sessionId: 'q3', frozen: { mode: 'frozen', reason: '内存地板', by: 'mem-reclaim' }, control: 'auto' },
     ])
     free = HEALTHY
     const watcher = makeWatcher()
@@ -416,8 +417,8 @@ function orderContext(over: Partial<FreezeOrderContext> = {}): FreezeOrderContex
 describe('§6.6.3 醒序（§6.6 验收③：D14 认稿三断言 + D10 出生即判 + D9/D13 零工作项）', () => {
   it('① 持闸者优先：足迹最小的持闸者也排头（先于 2000MB 的非持闸者）', async () => {
     seed([
-      { taskRef: 't-holder', sessionId: 's-holder', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' } },
-      { taskRef: 't-big', sessionId: 's-big', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' } },
+      { taskRef: 't-holder', sessionId: 's-holder', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' }, control: 'auto' },
+      { taskRef: 't-big', sessionId: 's-big', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' }, control: 'auto' },
     ])
     free = HEALTHY
     const watcher = makeWatcher({
@@ -432,9 +433,9 @@ describe('§6.6.3 醒序（§6.6 验收③：D14 认稿三断言 + D10 出生即
 
   it('② 运行中组按足迹降序，停轮（空闲）行排其后（2026-12-16 甲案改判）；每拍取头递进 = 完整序', async () => {
     seed([
-      { taskRef: 't-idle-hi', sessionId: 's-idle-hi', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' } },
-      { taskRef: 't-run-lo', sessionId: 's-run-lo', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' } },
-      { taskRef: 't-run-hi', sessionId: 's-run-hi', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' } },
+      { taskRef: 't-idle-hi', sessionId: 's-idle-hi', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' }, control: 'auto' },
+      { taskRef: 't-run-lo', sessionId: 's-run-lo', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' }, control: 'auto' },
+      { taskRef: 't-run-hi', sessionId: 's-run-hi', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' }, control: 'auto' },
     ])
     free = HEALTHY
     const watcher = makeWatcher({
@@ -456,8 +457,8 @@ describe('§6.6.3 醒序（§6.6 验收③：D14 认稿三断言 + D10 出生即
 
   it('D10 出生即判：同足迹下只按 taskRef 字典序（attempts 字段已随 S3 退场，资历无特判）', async () => {
     seed([
-      { taskRef: 't-aaa-fresh', sessionId: 's-fresh', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' } },
-      { taskRef: 't-zzz-veteran', sessionId: 's-vet', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' } },
+      { taskRef: 't-aaa-fresh', sessionId: 's-fresh', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' }, control: 'auto' },
+      { taskRef: 't-zzz-veteran', sessionId: 's-vet', frozen: { mode: 'frozen', reason: '内存让路', by: 'mem-reclaim' }, control: 'auto' },
     ])
     free = HEALTHY
     // 同足迹下 taskRef 字典序在前就排前 —— 资历/出生无特判、无插队

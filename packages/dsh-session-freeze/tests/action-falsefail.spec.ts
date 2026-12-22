@@ -89,7 +89,7 @@ describe('fsm-action-falsefail-1201 · 判据① 200 + body 读中止（复现�
       // Read-back: the session view still holds the OLD value → the write did not land.
       [SESSION_URL]: () => sessionWith({ freezeControl: 'auto' }),
     })
-    const result = await setFreezeControl(SID, 'human-thaw')
+    const result = await setFreezeControl(SID, 'human')
     expect(result.ok).toBe(false)
     // 不再出现裸 HTTP 200 形态（整串 == 状态码 / 以状态码收尾）。
     expect(result.error).not.toBe('HTTP 200')
@@ -109,7 +109,7 @@ describe('fsm-action-falsefail-1201 · 判据① 200 + body 读中止（复现�
       '/api/session-freeze/freeze-control': () => ({ ok: true, status: 200, json: async () => ({ unexpected: true }) } as Response),
       [SESSION_URL]: () => sessionWith({ freezeControl: 'auto' }),
     })
-    const result = await setFreezeControl(SID, 'human-thaw')
+    const result = await setFreezeControl(SID, 'human')
     expect(result.ok).toBe(false)
     expect(result.error).toContain('响应体异常：应答未带 ok 标记')
     expect(result.error).not.toMatch(/^HTTP \d+$/)
@@ -120,7 +120,7 @@ describe('fsm-action-falsefail-1201 · 判据① 200 + body 读中止（复现�
     routeFetch({
       '/api/session-freeze/freeze-control': () => ({ ok: false, status: 502, json: async () => ({}) } as Response),
     })
-    const result = await setFreezeControl(SID, 'human-thaw')
+    const result = await setFreezeControl(SID, 'human')
     expect(result).toEqual({ ok: false, status: 502, error: 'HTTP 502' })
     // 观测到的真失败：零回读。
     expect(fetchMock.mock.calls).toHaveLength(1)
@@ -134,9 +134,9 @@ describe('fsm-action-falsefail-1201 · 判据② 失败后写结果回读校验'
     routeFetch({
       '/api/session-freeze/freeze-control': () => bodyLost(200, timeoutCause()),
       // 分期 3 单源：回读见会话侧 freezeControl 已切 → 对用户报成功（判据② 不回退）。
-      [SESSION_URL]: () => sessionWith({ freezeControl: 'human-thaw' }),
+      [SESSION_URL]: () => sessionWith({ freezeControl: 'human' }),
     })
-    const result = await setFreezeControl(SID, 'human-thaw')
+    const result = await setFreezeControl(SID, 'human')
     expect(result.ok).toBe(true)
     expect(result.error).toBeUndefined()
     expect(warn).not.toHaveBeenCalled()
@@ -169,7 +169,7 @@ describe('fsm-action-falsefail-1201 · 判据② 失败后写结果回读校验'
       '/api/session-freeze/freeze-control': () => bodyLost(200, timeoutCause()),
       [SESSION_URL]: sessionRefused,
     })
-    const result = await setFreezeControl(SID, 'human-thaw')
+    const result = await setFreezeControl(SID, 'human')
     expect(result.ok).toBe(false)
     expect(result.error).toContain('失败（原因未知，可能已生效）')
     expect(result.error).toContain('响应读取超时中止')
@@ -207,7 +207,7 @@ describe('fsm-action-falsefail-1201 · 判据② 失败后写结果回读校验'
   it('人冻 freeze 假失败但回读会话侧已 frozen → 成功', async () => {
     routeFetch({
       '/api/session-freeze/freeze': () => bodyLost(200, timeoutCause()),
-      [SESSION_URL]: () => sessionWith({ freezeControl: 'human-freeze', frozen: { mode: 'frozen', reason: '人工冻结（人冻 · 行尾三态下拉）' } }),
+      [SESSION_URL]: () => sessionWith({ freezeControl: 'human', frozen: { mode: 'frozen', reason: '人工冻结（人冻 · 行尾三态下拉）' } }),
     })
     const result = await freezeFsmSession(SID, '人工冻结（人冻 · 行尾三态下拉）')
     expect(result.ok).toBe(true)
@@ -221,7 +221,7 @@ describe('fsm-action-falsefail-1201 · 观测面边界（拒绝零回读 / 成�
     routeFetch({
       '/api/session-freeze/freeze-control': () => ({ ok: false, status: 409, json: async () => ({ ok: false, detail: 'unknown taskRef' }) } as Response),
     })
-    const result = await setFreezeControl(SID, 'human-thaw')
+    const result = await setFreezeControl(SID, 'human')
     expect(result).toEqual({ ok: false, status: 409, error: 'unknown taskRef' })
     expect(urls()).toEqual(['/api/session-freeze/freeze-control'])
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('freeze-control REFUSED status=409'))

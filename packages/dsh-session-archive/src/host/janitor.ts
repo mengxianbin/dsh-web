@@ -49,7 +49,7 @@ import {
 } from './ledger.ts'
 import { analyzeSeal, isGreenSeal, isStaleSeal, sealMarker, type AnalyzeSealOptions } from './seal.ts'
 import { mayArchive, readDutyFlags, readIdentityTable, resolveActorClass, type IdentityClass } from './identity.ts'
-import { readFreezeControls, readManaged, resolveManaged, writeManaged, type FreezeControlMap, type ManagedDocument, type ManagedMode } from './managed-store.ts'
+import { readManaged, resolveManaged, writeManaged, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { computeFourTuple, createVerdictSources, fourTupleRefOf, unresolvedReadings, type ArchiveVerdict, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
 import { HANDOFF_DEFAULT, HANDOFF_ENFORCE_DEFAULT, assembleHandoff, lineRedCountOf, readHandoff, runHandoffReader, sessionVerdictOf, type HandoffRunner } from './handoff.ts'
@@ -1523,21 +1523,18 @@ export class ArchiveService {
 
   /**
    * 托管档 query (2026-11-28, B-⑦ read face): the effective mode of each id —
-   * override when set, else the derivation — since session-row-build-1202
-   * §九② the default derives from the FSM freeze control (人解/人冻 →
-   * non-managed, 托管 → managed), falling back to the session-type default
-   * only when no FSM record names the session. The mode store itself is
-   * unreadable only when the whole read fails, which the route turns into a
-   * loud 500 (fail-closed: the UI must not render a default as if it were a
-   * fact).
+   * override when set, else the 类型缺省 (row-perm-triaxis-1221: 冻结档位推导
+   * 层已切除, 归档轴与冻结轴独立, 缺省 = 类型二分 human→非托管 / bot-*→托管).
+   * The mode store itself is unreadable only when the whole read fails, which
+   * the route turns into a loud 500 (fail-closed: the UI must not render a
+   * default as if it were a fact).
    */
   async managedState(ids: readonly string[]): Promise<ManagedStateRow[]> {
     const doc = await readManaged(this.dshHome)
     if (doc === null) throw new Error('managed mode store unreadable')
     const identity = await readIdentityTable(this.dshHome)
-    const freezeControls = await readFreezeControls(this.dshHome)
     return ids.map((id) => {
-      const reading = resolveManaged(doc, id, identity.get(id), freezeControls)
+      const reading = resolveManaged(doc, id, identity.get(id))
       return { id, mode: reading.mode, source: reading.source, sessionType: identity.get(id) ?? 'human' }
     })
   }
@@ -1640,10 +1637,6 @@ export class ArchiveService {
     // `managed-state-unreadable` (档位读失败拒绝自动化, 可用性门 §二).
     // `undefined` = source is not `managed`, the gate does not apply.
     const managedDoc: ManagedDocument | null | undefined = source === 'managed' ? await readManaged(this.dshHome) : undefined
-    // 归档档位推导输入 (session-row-build-1202 §九②): the FSM freeze-control
-    // map, read ONCE per batch beside the override doc; `null` = FSM
-    // unreadable → the derivation fails closed to non-managed (读不到 = 保守).
-    const freezeControls: FreezeControlMap | null | undefined = source === 'managed' ? await readFreezeControls(this.dshHome) : undefined
     return this.withLock(async () => {
       const results: OpResult[] = []
       const events: JournalEvent[] = []
@@ -1704,7 +1697,7 @@ export class ArchiveService {
             results.push({ id, status: 'skipped', reason: 'managed-state-unreadable' })
             continue
           }
-          const reading = resolveManaged(managedDoc, id, identity.get(id), freezeControls)
+          const reading = resolveManaged(managedDoc, id, identity.get(id))
           if (reading.mode !== 'managed') {
             results.push({ id, status: 'skipped', reason: 'not-managed', detail: `effective mode ${reading.mode} (${reading.source})` })
             continue

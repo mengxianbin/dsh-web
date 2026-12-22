@@ -13,7 +13,8 @@
  * longer auto-freezes anything, so the 豁免前置 funnel died with them. Row
  * identity shrank to `{taskRef, sessionId}` (the FSM `TaskRecord` face died
  * with the fsm package; R7 = taskRef + session 维保留). Target selection for
- * a wake (session-side frozen / `by` 来源 / human-freeze) stays with the
+ * a wake (session-side frozen / `by` 来源 / `human` control — 非托管只人解,
+ * row-perm-triaxis-1221 二值) stays with the
  * watcher; this module only ranks the survivors.
  *
  * 杀序 (D14, consumed by 施工序 step 6) = 已裁 #15「释放 MB ÷ 重跑损失」:
@@ -107,7 +108,8 @@ function byOrder(ctx: FreezeOrderContext): (a: FreezeRow, b: FreezeRow) => numbe
 
 /**
  * 醒序 — the §6.6.3 key applied to wake targets (D3 解冻每拍 1 取头).
- * Target selection (session-side frozen / `by` 来源 / human-freeze) stays with
+ * Target selection (session-side frozen / `by` 来源 / `human` control — 二值,
+ * row-perm-triaxis-1221) stays with
  * the caller: the wake filter is the watcher's three questions (Phase A
  * freeze-out-fsm-1216 后 `by` 来源问取代记录维 cause), this only ranks the
  * survivors. (冻结序 `freezeOrder` 随机冻腿退役 — L8b 批4, ask-l8b-1 甲.)
