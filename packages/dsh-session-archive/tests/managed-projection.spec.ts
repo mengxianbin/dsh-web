@@ -45,9 +45,10 @@ describe('sessionManagedProjection fold', () => {
     expect(init).toEqual({ override: null, control: null, klass: null })
     expect(sessionManagedProjection.wire.view(init)).toEqual({ mode: 'non-managed', source: 'default', sessionType: 'human' })
 
-    // Freeze gear `auto` → 托管 default (the §九② derivation).
+    // Freeze gear no longer feeds the archive reading (row-perm-triaxis-1221
+    // 三轴): `auto` still reads the class default — human → non-managed.
     const geared = sessionManagedProjection.apply(init, freezeRec('auto'))
-    expect(sessionManagedProjection.wire.view(geared)).toEqual({ mode: 'managed', source: 'default', sessionType: 'human' })
+    expect(sessionManagedProjection.wire.view(geared)).toEqual({ mode: 'non-managed', source: 'default', sessionType: 'human' })
     // 人解/人冻 → non-managed regardless of class.
     expect(sessionManagedProjection.wire.view(sessionManagedProjection.apply(init, freezeRec('human-thaw'))))
       .toEqual({ mode: 'non-managed', source: 'default', sessionType: 'human' })
@@ -79,13 +80,13 @@ describe('sessionManagedProjection fold', () => {
     expect(sessionManagedProjection.apply(before, managedRec('managed'))).toBe(before)
   })
 
-  it('deriveManaged mirrors resolveManaged: override > freeze gear > class default', () => {
+  it('deriveManaged mirrors resolveManaged: override > class default (gear retired as input — row-perm-triaxis-1221)', () => {
     expect(deriveManaged({ override: 'non-managed', control: 'auto', klass: 'bot-worker' }))
       .toEqual({ mode: 'non-managed', source: 'override', sessionType: 'bot-worker' })
     expect(deriveManaged({ override: null, control: 'auto', klass: null }))
-      .toEqual({ mode: 'managed', source: 'default', sessionType: 'human' })
+      .toEqual({ mode: 'non-managed', source: 'default', sessionType: 'human' })
     expect(deriveManaged({ override: null, control: 'human-thaw', klass: 'bot-worker' }))
-      .toEqual({ mode: 'non-managed', source: 'default', sessionType: 'bot-worker' })
+      .toEqual({ mode: 'managed', source: 'default', sessionType: 'bot-worker' })
     // Fold `control: null` = no stored gear → class leg (the file mirror's
     // unreadable-null fail-closed case is NOT observable here — module header).
     expect(deriveManaged({ override: null, control: null, klass: 'bot-boss' }))

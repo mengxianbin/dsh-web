@@ -97,7 +97,7 @@ const classRecordSchema = z.object({ class: classSchema })
 /**
  * Fold state = the three record dims, all always present (exactOptionalPropertyTypes:
  * no optional-with-undefined props). `override: null` = no override record
- * yet (the derivation is in force); `control: null` = NO stored gear — the
+ * yet (the class default applies); `control: null` = NO stored gear — the
  * record face's "absent from `readFreezeControls`" case, ⚠️ NOT the
  * file-mirror's unreadable-null (a pure fold cannot observe that state;
  * see the module header's divergence note); `klass: null` = no class record
@@ -125,8 +125,10 @@ export type ManagedProjectionValue = z.infer<typeof viewSchema>
 /**
  * Derive the effective reading from the fold dims — the SAME rules the gate
  * resolves with (`resolveManaged` / `defaultManagedMode`): an override wins
- * outright, otherwise the freeze gear, otherwise the session-class default
- * (unrecorded = human → non-managed).
+ * outright, otherwise the session-class default (unrecorded = human →
+ * non-managed). The freeze gear is NO LONGER an input (row-perm-triaxis-1221
+ * 三轴: 归档权限独立于冻结权限，类缺省 = 用户裁定「human 双非 / worker 双托」；
+ * the `control` fold dim stays for record fidelity but never feeds the reading).
  * @param state - one fold state.
  * @returns the wire value.
  */
@@ -135,9 +137,7 @@ export function deriveManaged(state: ManagedProjectionState): ManagedProjectionV
   if (state.override !== null) {
     return { mode: state.override, source: 'override', sessionType }
   }
-  // `control: null` maps to the derivation's "no stored gear" leg (undefined)
-  // — the fold's null is the ABSENT case, never the mirror's unreadable case.
-  return { mode: defaultManagedMode(state.klass ?? undefined, state.control ?? undefined), source: 'default', sessionType }
+  return { mode: defaultManagedMode(state.klass ?? undefined), source: 'default', sessionType }
 }
 
 /**
