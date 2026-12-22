@@ -105,7 +105,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { fileURLToPath } from 'node:url'
@@ -297,10 +297,13 @@ function dim(state: DimState, source: string, note: string): DimReading {
   return { state, source, note }
 }
 
-const SRC_SESSION_QUERY = 'GET /api/session.query?ids='
-const SRC_BOARD = 'board row (taskRef)'
-const SRC_SAVE = 'scripts/git/save-status.py (repos= cell)'
-const SRC_DEBT = 'scripts/dsh/debt-scan.py --json'
+// Source anchors exported for handoff-state.ts (handoff-archive-unify-1223
+// G2): the state→readings reconstruction must name the SAME source strings
+// the 现算 leg stamps, or a state-served row would drift from a computed one.
+export const SRC_SESSION_QUERY = 'GET /api/session.query?ids='
+export const SRC_BOARD = 'board row (taskRef)'
+export const SRC_SAVE = 'scripts/git/save-status.py (repos= cell)'
+export const SRC_DEBT = 'scripts/dsh/debt-scan.py --json'
 const SRC_THIRD = 'transcript+git-log taskRef grep'
 
 /**
@@ -966,6 +969,95 @@ async function fetchJson(url: string): Promise<unknown | null> {
   } catch {
     return null
   }
+}
+
+/**
+ * One `session.query` row as the handoff-state readers consume it
+ * (handoff-archive-unify-1223 G2). `taskRef` keeps the S0 dual-read position
+ * (`extensions.taskRef ?? taskRef`), `extensions` carries the S0 area verbatim.
+ */
+export interface SessionQueryRow {
+  readonly id: string
+  readonly taskRef?: string
+  readonly extensions?: Readonly<Record<string, string>>
+  readonly archived?: boolean
+}
+
+/**
+ * Fetch ONE session's row from the native narrow face `GET /api/session.query?ids=`
+ * (handoff-archive-unify-1223 G2). Same row-match and shape rules as the
+ * binding leg above: a non-200 / malformed body / absent row all answer
+ * `null` = unreadable-or-absent (the caller folds that to fail-closed).
+ * Nothing here writes anything.
+ * @param origin - loopback origin of this host.
+ * @param sessionId - any spelling; matched after {@link canonicalSessionId}.
+ * @returns the row, or `null` when the face could not answer for this id.
+ */
+export async function fetchSessionQueryRow(origin: string, sessionId: string): Promise<SessionQueryRow | null> {
+  const wanted = canonicalSessionId(sessionId)
+  const body = await fetchJson(`${origin}/api/session.query?ids=${encodeURIComponent(wanted)}`)
+  if (typeof body !== 'object' || body === null) return null
+  const record = body as { ok?: unknown; rows?: unknown }
+  if (record.ok !== true || !Array.isArray(record.rows)) return null
+  for (const raw of record.rows) {
+    const entry = raw as { id?: unknown }
+    if (typeof entry.id !== 'string' || canonicalSessionId(entry.id) !== wanted) continue
+    const row = entry as { id: string; taskRef?: unknown; extensions?: unknown; archived?: unknown }
+    const extensions = typeof row.extensions === 'object' && row.extensions !== null && !Array.isArray(row.extensions)
+      ? row.extensions as Record<string, unknown>
+      : undefined
+    return {
+      id: row.id,
+      ...(typeof row.taskRef === 'string' && row.taskRef !== '' ? { taskRef: row.taskRef } : {}),
+      ...(extensions === undefined ? {} : { extensions: extensions as Record<string, string> }),
+      ...(row.archived === true ? { archived: true } : {}),
+    }
+  }
+  return null
+}
+
+/**
+ * The input fingerprint of the §四 state (handoff-archive-unify-1223 G2,
+ * 双源漂移防线): `t<transcript-mtime-ms>:b<board-mtime-ms>:g<head>`. Every
+ * component degrades to `-` when its source is unresolvable (no transcript /
+ * no board / not a git root) — a component the write side could not stat and
+ * the read side CAN stat then mismatches, which is the fail-closed direction:
+ * drift → the reader recomputes live, never a stale green.
+ * @param parts - the three input probes; each is best-effort, never throwing.
+ * @returns the fingerprint string (always well-formed, possibly all `-`).
+ */
+export async function handoffFingerprint(parts: {
+  readonly transcriptDir?: string
+  readonly root?: string
+  readonly taskRef?: string
+}): Promise<string> {
+  let t = '-'
+  try {
+    const file = parts.transcriptDir === undefined ? undefined : latestTranscriptPath(parts.transcriptDir)
+    if (file !== undefined) t = String(Math.floor(statSync(file).mtimeMs))
+  } catch {
+    t = '-'
+  }
+  let b = '-'
+  try {
+    const at = parts.taskRef?.indexOf('#') ?? -1
+    if (parts.root !== undefined && parts.taskRef !== undefined && at > 0) {
+      b = String(Math.floor(statSync(join(parts.root, parts.taskRef.slice(0, at))).mtimeMs))
+    }
+  } catch {
+    b = '-'
+  }
+  let g = '-'
+  try {
+    if (parts.root !== undefined) {
+      const out = await run('git', ['-C', parts.root, 'rev-parse', '--short=7', 'HEAD'], parts.root)
+      const head = out?.trim() ?? ''
+      if (/^[0-9a-f]{7,40}$/.test(head)) g = head
+    }
+  } catch {
+    g = '-'
+  }
+  return `t${t}:b${b}:g${g}`
 }
 
 /** Worker budget for one transcript decode: far above the measured 0.3–0.7s, short enough to fail visible. */

@@ -33,6 +33,7 @@ import type {
   OpResult,
   RunStats,
   SealRef,
+  SealCheckResult,
   SessionPreviewView,
 } from '../core/types.ts'
 import { buildInventory, ledgerEntryFor, readProjcacheIndex, type BuiltInventory, type InventorySources, type ProjcacheFileEntry, type ProjcacheIndex } from './inventory.ts'
@@ -52,7 +53,8 @@ import { mayArchive, readDutyFlags, readIdentityTable, resolveActorClass, type I
 import { readManaged, resolveManaged, writeManaged, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { createManagedProjection, type ManagedProjection } from './managed-projection.ts'
-import { computeFourTuple, createVerdictSources, fourTupleRefOf, unresolvedReadings, type ArchiveVerdict, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
+import { computeFourTuple, createVerdictSources, fetchSessionQueryRow, fourTupleRefOf, handoffFingerprint, unresolvedReadings, type ArchiveVerdict, type SessionQueryRow, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
+import { buildHandoffState, codesOfReadings, handoffStateOfExtensions, verdictRowOfState, writeHandoffState, type HandoffState } from './handoff-state.ts'
 import { HANDOFF_DEFAULT, HANDOFF_ENFORCE_DEFAULT, assembleHandoff, lineRedCountOf, readHandoff, runHandoffReader, sessionVerdictOf, type HandoffRunner } from './handoff.ts'
 import { DirIndexCache } from './dir-index-cache.ts'
 import { AsyncTtlMemo } from './ttl-memo.ts'
@@ -539,6 +541,10 @@ export class ArchiveService {
       onTurnEnd: (sessionId) => {
         void this.releaseDeferred(sessionId)
       },
+      // 停轮物化写腿（handoff-archive-unify-1223 G2）：四元组算完 → §四 九键 →
+      // `extensions.handoffState`（载体 = handoff-state 单一 adapter；失败由
+      // seal-state 响亮 warn，不物化的情形本回调静默跳过）。
+      refreshState: (session, result) => this.refreshHandoffState(String(session.id), result),
     })
     this.sealState.start()
     // 托管档随清单带下 (managed-inventory-1130 分期②): soft-mount the
@@ -1248,6 +1254,178 @@ export class ArchiveService {
     }
   }
 
+  // ------------------------------------------------------------------
+  // handoff-state 读写面 (handoff-archive-unify-1223 G2)
+  // ------------------------------------------------------------------
+
+  /**
+   * 停轮物化写腿：四元组算完 → §四 九键状态 → `extensions.handoffState`
+   * （载体只经 {@link writeHandoffState} 单一 adapter，判据点③ = 选项 A 事件
+   * 载体，G1 在 harness `wt/handoff-archive-unify-1223` 落 `updateExtensions`）。
+   *
+   * 静默跳过（非写失败，⛔ 不 warn 刷屏）：
+   * - 结果不是四元组 / 任一维 `unreadable` → 无定论不物化，读者缺字段回落现算；
+   * - third-source 命中（contract note `transcript-taskref`/`commit-taskref`）
+   *   → 该 taskRef 不在 session.query 行上，物化会丢 seal-check 行的归位锚；
+   * - 旧账行读不到 → **粘性优先**：`debt.adj` 是收口裁决，读不到旧值就绝不
+   *   写新值（宁可这轮不物化，⛔ 不把裁决刷丢）。
+   *
+   * 写失败（adapter 缺缝 / 追加 rejection / 超 500 预算）向上抛 →
+   * seal-state 响亮 warn（session id + 原因）。
+   * @param sessionId - 停轮回调带回的会话 id。
+   * @param result - 本轮 compute 的四元组结果（非四元组则跳过）。
+   */
+  private async refreshHandoffState(sessionId: string, result: SealCheckResult): Promise<void> {
+    // 生产 compute 缝 = sessionVerdict → ArchiveVerdict（带 readings/taskRef）；
+    // 注入缝或 UNKNOWN 兜底的裸 SealCheckResult 没有 readings → 无九键可物化。
+    const verdict = result as ArchiveVerdict
+    const readings = verdict.readings
+    if (readings === undefined) return
+    const codes = codesOfReadings(readings)
+    if (codes === null) return
+    const id = canonicalSessionId(sessionId)
+    const row = await this.sessionQueryRow(id)
+    if (row === null) return
+    const previous = handoffStateOfExtensions(row.extensions)
+    const fp = await this.handoffFingerprintOf(id, verdict.taskRef)
+    const fly = await this.flyCountOf(id)
+    const arch = this.archivedBitOf(id) ? 1 : 0
+    const state = buildHandoffState({
+      fp,
+      e8: codes.e8,
+      push: codes.push,
+      debtN: codes.debtN,
+      adj: previous?.debt.adj ?? [],
+      bind: codes.bind,
+      fly,
+      arch,
+    })
+    await writeHandoffState(this.ctx, id, state)
+  }
+
+  /**
+   * 读面（列表灯 + seal-check 共用，one source both legs）：纯读
+   * `row.extensions.handoffState`（O(1)，不再逐行现算）。`null` =
+   * 缺字段 / JSON 坏 / 指纹失配 / 归档位漂移 / 行读不到 → 调用方一律
+   * **回落现算兜底**（fail-closed 方向，⛔ 不许因为读不到就翻绿）。
+   * @param sessionId - 会话 id（任意拼写，内部归一）。
+   * @param memo - 单次请求去重（行 fetch 与指纹 git 各一跳）。
+   * @returns 新鲜状态 + 行上的 taskRef 锚，或 `null` = 请现算。
+   */
+  async readHandoffState(
+    sessionId: string,
+    memo?: VerdictMemo,
+  ): Promise<{ readonly state: HandoffState; readonly taskRef?: string } | null> {
+    const id = canonicalSessionId(sessionId)
+    const row = await this.sessionQueryRow(id, memo)
+    if (row === null) return null
+    const state = handoffStateOfExtensions(row.extensions)
+    if (state === null) return null
+    // 归档位漂移防线：state 与行的 archived 不一致 → 现算（contract 维会翻红）。
+    if ((state.arch === 1) !== (row.archived === true)) return null
+    const fp = await this.handoffFingerprintOf(id, this.rowTaskRef(row), memo)
+    if (fp !== state.fp) return null
+    const taskRef = this.rowTaskRef(row)
+    return { state, ...(taskRef === undefined ? {} : { taskRef }) }
+  }
+
+  /**
+   * One id's seal-check row — 读面换源（handoff-archive-unify-1223 G2）：
+   * 新鲜状态纯读 O(1)；缺/坏/失配回落 {@link sessionVerdict} 现算。
+   * 归档准入闸（C2）不走这里 —— 它直接调 `sessionVerdict` 现算，零改
+   * （⛔ 归档准入 waterfall 本体不动）。
+   */
+  private async sealCheckRow(id: string, memo: VerdictMemo): Promise<ArchiveVerdict> {
+    const served = await this.readHandoffState(id, memo)
+    if (served !== null) return verdictRowOfState(id, served.state, served.taskRef)
+    return this.sessionVerdict(id, memo)
+  }
+
+  /** One session's `session.query` row through the loopback face (`null` = 读不到/查无), deduped per request. */
+  private async sessionQueryRow(sessionId: string, memo?: VerdictMemo): Promise<SessionQueryRow | null> {
+    const origin = this.origin()
+    if (origin === undefined) return null
+    const id = canonicalSessionId(sessionId)
+    const load = (): Promise<SessionQueryRow | null> => fetchSessionQueryRow(origin, id)
+    if (memo === undefined) return load()
+    const key = `handoff-row:${id}`
+    const hit = memo.get(key)
+    if (hit !== undefined) return hit as Promise<SessionQueryRow | null>
+    const pending = load()
+    memo.set(key, pending)
+    return pending
+  }
+
+  /** The row's taskRef anchor — the S0 dual-read (`extensions.taskRef ?? taskRef`). */
+  private rowTaskRef(row: SessionQueryRow): string | undefined {
+    const fromExtensions = row.extensions?.taskRef
+    if (typeof fromExtensions === 'string' && fromExtensions !== '') return fromExtensions
+    return row.taskRef
+  }
+
+  /**
+   * The §四 input fingerprint for one session (transcript mtime / board mtime /
+   * workspace HEAD), deduped per request. Every component degrades to `-`
+   * rather than throwing — a component one side cannot stat and the other can
+   * then mismatches, which is exactly the fail-closed drift direction.
+   */
+  private async handoffFingerprintOf(sessionId: string, taskRef: string | undefined, memo?: VerdictMemo): Promise<string> {
+    const id = canonicalSessionId(sessionId)
+    const compute = async (): Promise<string> => {
+      let dir: string | undefined
+      try {
+        dir = (await this.dirIndex.get()).byId.get(id)
+      } catch {
+        dir = undefined
+      }
+      let root: string | undefined
+      try {
+        const owner = this.verdictSources.workspaceOf(id)
+        root = owner === undefined || owner === null ? undefined : this.verdictSources.workspaceRoot(owner)
+      } catch {
+        root = undefined
+      }
+      return handoffFingerprint({ transcriptDir: dir, root, taskRef })
+    }
+    if (memo === undefined) return compute()
+    const key = `handoff-fp:${id}`
+    const hit = memo.get(key)
+    if (hit !== undefined) return hit as Promise<string>
+    const pending = compute()
+    memo.set(key, pending)
+    return pending
+  }
+
+  /**
+   * 在飞计数 = 归档准入 waterfall 同源（`workspace/session-activity` 的
+   * turn/job/subagent/schedule 四族监听器各报一条）。face 缺席/读挂 → 0：
+   * state 的 `fly` 是渲染位，归档门自身仍在写入时 fail-closed 现算
+   * （设计 R5①），此处的 0 永不翻绿。
+   */
+  private async flyCountOf(sessionId: string): Promise<number> {
+    try {
+      const face = this.ctx as unknown as {
+        waterfall?: (name: string, request: unknown, next: () => Promise<unknown[]>) => Promise<unknown[]>
+      }
+      if (typeof face.waterfall !== 'function') return 0
+      const activity = await face.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
+      return Array.isArray(activity) ? activity.length : 0
+    } catch {
+      return 0
+    }
+  }
+
+  /** 已归档位（§四 `arch`）：registry 面 O(1) 读；读挂 → 0（读面有 arch 漂移防线兜底）。 */
+  private archivedBitOf(sessionId: string): boolean {
+    const registry = this.serviceFace<{ archivedSessionIds?: readonly string[] }>('workspaceRegistry')
+    try {
+      const id = canonicalSessionId(sessionId)
+      return registry?.archivedSessionIds?.some((sid) => canonicalSessionId(String(sid)) === id) === true
+    } catch {
+      return false
+    }
+  }
+
   /**
    * The six-value seal grouping for a batch of ids — the single implementation
    * behind both archive channels (contract C1: 分组实现全插件仅此一份): the
@@ -1260,6 +1438,10 @@ export class ArchiveService {
    * a silent pass), all four dimensions green answers `DONE`. `recheck` stays
    * on the wire for compatibility and no longer re-probes anything — the git
    * re-probe belonged to the retired transcript layer.
+   *
+   * 读面换源（handoff-archive-unify-1223 G2）：每 id 先纯读
+   * `extensions.handoffState`（O(1)），新鲜即服务；缺字段/JSON 坏/指纹失配
+   * → 回落现算兜底（fail-closed，⛔ 读不到不翻绿）。
    *
    * Sources dedup across the batch through one memo (one bindings fetch, one
    * FSM fetch, one debt scan per root, one save-status run per distinct
@@ -1281,7 +1463,8 @@ export class ArchiveService {
         // fail-closed UNKNOWN tier the transcript layer used for a missing dir.
         return Promise.resolve({ id, verdict: 'UNKNOWN', detail: 'session-not-found', readings: unresolvedReadings(id) })
       }
-      return this.sessionVerdict(id, memo)
+      // G2 读面换源：新鲜 state 纯读服务，否则回落现算（sealCheckRow 内）。
+      return this.sealCheckRow(id, memo)
     }))
     if (!asked) return rows
     // The handoff leg runs per row, in parallel with the others: each row is

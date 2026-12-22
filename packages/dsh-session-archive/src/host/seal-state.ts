@@ -136,6 +136,15 @@ export interface SealStateOptions {
    * 回调异常自吞：放行失败不得打断 seal 投影的排队（janitor 侧自带留痕）。
    */
   readonly onTurnEnd?: (sessionId: string) => void
+  /**
+   * 停轮物化写腿（handoff-archive-unify-1223 G2）：四元组算完后把 §四 状态写进
+   * 该会话 header 的 `extensions.handoffState`。挂在本模块**既有**的 compute
+   * 收尾上 = 零新增订阅/定时器，且**每停轮必跑**（`debt.n` 机械刷新；与
+   * seal record 是否变化无关 —— skip-if-unchanged 只管 record）。
+   * 抛出的失败由本模块响亮 warn（session id + 原因，⛔ 不吞）；不物化的情形
+   * （非四元组结果 / 维度 unreadable / 旧账行读不到）由回调自己静默跳过。
+   */
+  readonly refreshState?: (session: Session, result: SealCheckResult) => void | Promise<void>
 }
 
 /** The lifecycle handle the archive service owns. */
@@ -361,21 +370,31 @@ export function createSealStateSync(ctx: Context, options: SealStateOptions): Se
       // A session the fold cannot materialize yet records anyway; the fold
       // re-reads the log when the Host next prepares it.
     }
-    if (samePayload(current, payload)) return
+    if (!samePayload(current, payload)) {
+      try {
+        // Cross-copy write (seal-write-crosscopy-1127): the Host's own public
+        // `append`, never the brand-checking `appendPluginRecord` helper —
+        // a dual-copy install made the helper throw on every Host instance.
+        appendSealViaHost(session, payload)
+        // A landed record supersedes any re-check still armed for this Session.
+        const armed = retries.get(id)
+        if (armed !== undefined) dropRetry(id, armed)
+      } catch (error) {
+        // Never silent: name the Session, the verdict and the cause, then arm
+        // the bounded re-check — the old empty catch promised "the next turn
+        // end retries" while the histogram showed the writes just stopped.
+        const outcome = scheduleRetry(id, session, payload)
+        console.warn(`[seal] record write failed session=${id} verdict=${payload.verdict} reason=${errorDetail(error)} — ${outcome}`)
+      }
+    }
+    // 停轮物化写腿（handoff-archive-unify-1223 G2）：四元组算完即把 §四 状态写进
+    // `extensions.handoffState` —— 每停轮必跑（`debt.n` 机械刷新、`debt.adj` 粘性
+    // 由回调保留），与上面的 skip-if-unchanged record 守卫无关。失败必须响亮：
+    // session id + 原因，⛔ 不吞（载体 = handoff-state 单一 adapter）。
     try {
-      // Cross-copy write (seal-write-crosscopy-1127): the Host's own public
-      // `append`, never the brand-checking `appendPluginRecord` helper —
-      // a dual-copy install made the helper throw on every Host instance.
-      appendSealViaHost(session, payload)
-      // A landed record supersedes any re-check still armed for this Session.
-      const armed = retries.get(id)
-      if (armed !== undefined) dropRetry(id, armed)
+      await options.refreshState?.(session, result)
     } catch (error) {
-      // Never silent: name the Session, the verdict and the cause, then arm
-      // the bounded re-check — the old empty catch promised "the next turn
-      // end retries" while the histogram showed the writes just stopped.
-      const outcome = scheduleRetry(id, session, payload)
-      console.warn(`[seal] record write failed session=${id} verdict=${payload.verdict} reason=${errorDetail(error)} — ${outcome}`)
+      console.warn(`[handoff-state] write failed session=${id} reason=${errorDetail(error)}`)
     }
   }
 
