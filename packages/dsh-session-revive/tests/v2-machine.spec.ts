@@ -552,18 +552,52 @@ describe('pending ledger export + idempotent replay (design §4.2 rule one)', ()
   })
 
   it('a restored route-unknown defer releases once model/selection names a route', () => {
-    const { m } = machine()
+    const { m, clock } = machine()
     const ledger = { S: { plannedAt: T0, channel: 'fresh' as const, cooldownUntil: 0 } }
     expect(m.restorePending(ledger)).toBe(1)
-    // No route yet: the replay parks exactly like the original defer, and the
-    // probe loop has nothing to target (route-unknown waits for selection).
-    expect(m.releaseDue(T0)).toEqual([])
+    // No route yet: the release now leaves evidence (a route-unknown defer
+    // line, quota-strand-restart-1222 c) and pushes the re-check one cycle
+    // instead of the silent 1Hz spin this used to be — and the probe loop
+    // still has nothing to target (route-unknown waits for selection).
+    expect(m.releaseDue(T0)).toEqual([
+      { kind: 'v2-gate', at: T0, sessionId: 'S', verdict: 'defer', why: 'route-unknown' },
+    ])
+    expect(m.nextWakeAt()).toBe(T0 + 60_000)
     expect(m.routesNeedingProbe(T0)).toEqual([])
     // The durable route arrives; the probe cache is already green from an
     // earlier round on that route, so the deferred decision releases inside
-    // the probe result (the shell's post-probe releaseDue pass).
+    // the probe result once the pushed re-check is due (the shell's
+    // post-probe releaseDue pass).
     m.setRoute({ provider: 'p', model: 'm' })
+    clock.value = T0 + 60_000
     expect(kinds(m.onProbeResult('p', { ok: true }))).toContain('v2-attempt')
     expect(m.pendingSnapshot().sessions).toEqual({})
+  })
+})
+
+describe('routeless pending evidence — no silent skip (quota-strand-restart-1222 c)', () => {
+  it('releaseDue 对无 route pending 响亮留痕并推一周期，且永不干烧', () => {
+    const { m, clock } = machine()
+    // The 2026-12-21 strand shape: a ledger row restored with plannedAt in
+    // the past and NO route field (the writer had none when it parked).
+    expect(
+      m.restorePending({ strand: { plannedAt: T0 - 5 * MIN, channel: 'fresh' as const, cooldownUntil: 0 } }),
+    ).toBe(1)
+    const first = m.releaseDue(clock.value)
+    expect(first).toEqual([
+      { kind: 'v2-gate', at: T0, sessionId: 'strand', verdict: 'defer', why: 'route-unknown' },
+    ])
+    // The re-check push: next pass waits a full cycle — the decision can no
+    // longer spin at 1Hz with zero evidence.
+    expect(m.nextWakeAt()).toBe(T0 + 60_000)
+    clock.value = T0 + 59_999
+    expect(m.releaseDue(clock.value)).toEqual([])
+    clock.value = T0 + 60_000
+    expect(m.releaseDue(clock.value)).toEqual([
+      { kind: 'v2-gate', at: T0 + 60_000, sessionId: 'strand', verdict: 'defer', why: 'route-unknown' },
+    ])
+    // Routeless the whole way: never one attempt (zero burn).
+    clock.value = T0 + 10 * MIN
+    expect(kinds(m.releaseDue(clock.value))).not.toContain('v2-attempt')
   })
 })

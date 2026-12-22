@@ -325,6 +325,17 @@ export interface BootSweepDeps {
    * fails closed (confirmed-closed, never decided).
    */
   reviveClass?: (code: string, message: string) => boolean
+  /**
+   * Whether an unexpired wall suspension holds this session right now
+   * (quota-strand-restart-1222): the confirm step admits a QUOTA tail back
+   * into decide only while NO wall is held — the policy wall map is
+   * in-memory, so a restart clears every hold and the confirm face must not
+   * keep parking that row as confirmed-closed (2026-12-21 five-session
+   * strand). Optional so older bindings keep compiling; absent reads as "no
+   * wall held", but the admission also requires a QUOTA tail, so a missing
+   * binding never widens any other class.
+   */
+  wallActive?: (sessionId: string, at: number) => boolean
   /** Log every record and queue the nudge for revive decisions (the existing applyRecords path). */
   apply: (records: PolicyRecord[]) => void
   /** Sweep-scoped structured evidence line. */
@@ -475,8 +486,20 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
           const errorRevivable =
             tail !== undefined && deps.reviveClass !== undefined && deps.reviveClass(tail.code, tail.message)
           if (!errorRevivable && scan.interruptedTail !== true && openBgJobsOpen(row).length === 0) {
-            confirmedClosed += 1
-            continue
+            // quota-strand-restart-1222: a QUOTA tail with NO wall held in
+            // memory (the wall map is in-memory — a restart clears it) drops
+            // the confirmed-closed park and rides the SAME decide chain
+            // below: breaker/wall/watermark/stagger, then the frozen/
+            // ask-card/cooldown/probe gates — no gate exempted, and QUOTA
+            // stays ruled wall-class (reviveClass never widens). A held
+            // wall — or any other wall code — keeps the 宁漏不误 park, the
+            // zero-burn counterexample the fixtures pin.
+            const quotaTail = tail !== undefined && tail.code === 'QUOTA'
+            const wallHeld = deps.wallActive?.(row.sessionId, deps.now()) ?? false
+            if (!(quotaTail && !wallHeld)) {
+              confirmedClosed += 1
+              continue
+            }
           }
         }
         // The row may have been attached between list and read — but an

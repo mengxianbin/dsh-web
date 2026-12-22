@@ -681,3 +681,73 @@ describe('unsettled bg jobs = candidate cause (bgjob-receipt-wake-1216, 回执�
     expect(failures(sinks)).toHaveLength(0)
   })
 })
+
+describe('QUOTA tail confirm admission — only while no wall holds (quota-strand-restart-1222)', () => {
+  /** The incident tail: a QUOTA error closed the turn (wall class, not revivable). */
+  const QUOTA_TAIL = [
+    ev('turn/start'),
+    ev('turn/end', { reason: { kind: 'error', error: { code: 'QUOTA', message: 'quota exceeded' } } }),
+    ev('request/header', { header: { config: { provider: 'p', model: 'm' } } }),
+  ]
+
+  it('夹具绿: QUOTA 尾 ∧ 内存无墙 → 重启后进候选并 revive', async () => {
+    const { deps, sinks } = makeDeps(async () => [row('q1', { projections: TB_CLOSED_ERROR })], {
+      reviveClass: () => false, // QUOTA ∈ WALL_CODES: the classifier still says no
+      wallActive: () => false, // a restart cleared the in-memory wall map
+    })
+    deps.readEvents = async () => QUOTA_TAIL
+    await runBootSweep(deps)
+    // The admitted tail rides the SAME zero-quota decide chain (no gate
+    // exempted): decided, and the default harness decision revives.
+    expect(sinks.decided).toEqual([{ sessionId: 'q1', at: 1000, contextTokens: undefined }])
+    expect(sinks.applied).toHaveLength(1)
+    expect(sinks.applied[0]?.some((record) => record.kind === 'decision' && record.action === 'revive')).toBe(true)
+    expect(summary(sinks)?.detail).toMatchObject({
+      rows: 1,
+      candidates: 1,
+      reads: 1,
+      revived: 1,
+      confirmedClosed: 0,
+    })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
+  it('零干烧反例: QUOTA 尾 ∧ 有墙 → 维持 confirmedClosed 不复活', async () => {
+    const { deps, sinks } = makeDeps(async () => [row('q2', { projections: TB_CLOSED_ERROR })], {
+      reviveClass: () => false,
+      wallActive: () => true, // the policy still holds the wall — no burn
+    })
+    deps.readEvents = async () => QUOTA_TAIL
+    await runBootSweep(deps)
+    expect(sinks.decided).toHaveLength(0)
+    expect(sinks.applied).toHaveLength(0)
+    expect(summary(sinks)?.detail).toMatchObject({ reads: 1, revived: 0, confirmedClosed: 1 })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
+  it('窄口径: 非 QUOTA 墙尾即便无墙也维持 confirmedClosed（准入只开 QUOTA 一面）', async () => {
+    const { deps, sinks } = makeDeps(async () => [row('q3', { projections: TB_CLOSED_ERROR })], {
+      reviveClass: () => false,
+      wallActive: () => false,
+    })
+    deps.readEvents = async () => [
+      ev('turn/start'),
+      ev('turn/end', { reason: { kind: 'error', error: { code: 'AUTH', message: 'credential wall' } } }),
+    ]
+    await runBootSweep(deps)
+    expect(sinks.decided).toHaveLength(0)
+    expect(summary(sinks)?.detail).toMatchObject({ reads: 1, revived: 0, confirmedClosed: 1 })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
+  it('旧绑定缺 wallActive：QUOTA 尾仍可入（缺省=无墙），其他类不放宽', async () => {
+    const { deps, sinks } = makeDeps(async () => [row('q4', { projections: TB_CLOSED_ERROR })], {
+      reviveClass: () => false,
+      // no wallActive bound — the optional dep reads as "no wall held"
+    })
+    deps.readEvents = async () => QUOTA_TAIL
+    await runBootSweep(deps)
+    expect(sinks.decided).toHaveLength(1)
+    expect(summary(sinks)?.detail).toMatchObject({ reads: 1, revived: 1, confirmedClosed: 0 })
+  })
+})

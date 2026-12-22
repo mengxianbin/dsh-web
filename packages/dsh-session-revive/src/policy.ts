@@ -295,6 +295,25 @@ export class RevivalPolicy {
     return this.classOf(code) === 'revive'
   }
 
+  /**
+   * Whether an unexpired wall suspension holds this session right now — the
+   * read-only twin of decide's wall gate (§4.2), for the boot-sweep confirm
+   * seam (quota-strand-restart-1222): a QUOTA tail whose wall is NOT held
+   * re-enters the decide chain, a held wall stays confirmed-closed (zero
+   * burn). The wall map is in-memory only, so a restart clears every hold
+   * this answers false for — that absence is exactly what the confirm face
+   * must see. A query like {@link revivable}: no records, no counters, no
+   * clearing (an expired hold reads false here; decide still owns the clear).
+   * @param sessionId - the session whose hold is asked about.
+   * @param at - the event timestamp (same explicit-time contract as decide).
+   * @returns true when a wall hold is still in force at `at`.
+   */
+  wallActive(sessionId: string, at: number): boolean {
+    const state = this.states.get(sessionId)
+    if (state === undefined || state.suspendedUntil === undefined) return false
+    return at < state.suspendedUntil
+  }
+
   /** Ledger lines for admission/eviction verdicts (拍板⑭ 决策台账,被动可查零推送). */
   private learnRecords(events: SelfLearnEvent[]): PolicyRecord[] {
     const records: PolicyRecord[] = []
