@@ -105,6 +105,7 @@
  */
 
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
@@ -1018,11 +1019,28 @@ export async function fetchSessionQueryRow(origin: string, sessionId: string): P
 
 /**
  * The input fingerprint of the §四 state (handoff-archive-unify-1223 G2,
- * 双源漂移防线): `t<transcript-mtime-ms>:b<board-mtime-ms>:g<head>`. Every
+ * 双源漂移防线): `t<transcript-mtime-ms>:b<board-sha1-12>:g<head>`. Every
  * component degrades to `-` when its source is unresolvable (no transcript /
- * no board / not a git root) — a component the write side could not stat and
- * the read side CAN stat then mismatches, which is the fail-closed direction:
+ * no board / not a git root) — a component the write side could not read and
+ * the read side CAN read then mismatches, which is the fail-closed direction:
  * drift → the reader recomputes live, never a stale green.
+ *
+ * Component contracts are pinned by the m-note read side
+ * (`scripts/dsh/task-status.py` `_handoff_state_fp_ok`, commit 82ab6c92b).
+ * ⛔ The read side statically forbids file mtime for `b`
+ * (task-status.py:44「⛔ 禁文件 mtime」+ T6 反例钉死), so the WRITE side
+ * follows it — never the other way round (read side = T2 归人):
+ *   - `t` = latest transcript mtime. Read side does NOT verify `t`
+ *     (「读侧无转录路径、不可核 → 不作判据」) → mtime stays here;
+ *   - `b` = `sha1(板行文件字节).hexdigest()[:12]`. Read side regex-parses
+ *     `b([0-9a-f]{6,64})` and compares `mb.group(1) != want_b` — an mtime
+ *     number parses but can never equal the hash → permanent fallback, so
+ *     both sides must hash the SAME bytes;
+ *   - `g` = `rev-parse --short=7 HEAD` of the repo containing the board file
+ *     (`parts.root`), matching the read side's `--short=7`. Known narrow
+ *     deviation (unchanged by design): when task-status runs from inside a
+ *     worktree, the read side takes the process-cwd repo's HEAD → mismatch →
+ *     回落现算 (fail-closed safe); read side untouched (T2 归人).
  * @param parts - the three input probes; each is best-effort, never throwing.
  * @returns the fingerprint string (always well-formed, possibly all `-`).
  */
@@ -1042,7 +1060,10 @@ export async function handoffFingerprint(parts: {
   try {
     const at = parts.taskRef?.indexOf('#') ?? -1
     if (parts.root !== undefined && parts.taskRef !== undefined && at > 0) {
-      b = String(Math.floor(statSync(join(parts.root, parts.taskRef.slice(0, at))).mtimeMs))
+      // 跨仓契约（读侧 task-status.py `_handoff_state_fp_ok`）：b = 板行文件
+      // 字节 sha1 前 12 位，⛔ 不是 mtime（mtime 读侧恒比不中 → 永久回落）。
+      const bytes = readFileSync(join(parts.root, parts.taskRef.slice(0, at)))
+      b = createHash('sha1').update(bytes).digest('hex').slice(0, 12)
     }
   } catch {
     b = '-'

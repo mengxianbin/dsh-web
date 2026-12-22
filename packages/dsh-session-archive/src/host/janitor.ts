@@ -1364,10 +1364,13 @@ export class ArchiveService {
   }
 
   /**
-   * The §四 input fingerprint for one session (transcript mtime / board mtime /
-   * workspace HEAD), deduped per request. Every component degrades to `-`
-   * rather than throwing — a component one side cannot stat and the other can
-   * then mismatches, which is exactly the fail-closed drift direction.
+   * The §四 input fingerprint for one session (transcript mtime / board-file
+   * sha1[:12] / workspace HEAD), deduped per request. Every component
+   * degrades to `-` rather than throwing — a component one side cannot read
+   * and the other can then mismatches, which is exactly the fail-closed
+   * drift direction. `b` follows the m-note read-side contract
+   * (`task-status.py _handoff_state_fp_ok`: sha1 of board bytes,
+   * ⛔ 禁 mtime), see {@link handoffFingerprint}.
    */
   private async handoffFingerprintOf(sessionId: string, taskRef: string | undefined, memo?: VerdictMemo): Promise<string> {
     const id = canonicalSessionId(sessionId)

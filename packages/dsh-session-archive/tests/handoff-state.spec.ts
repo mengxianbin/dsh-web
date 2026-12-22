@@ -20,13 +20,17 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { Session } from '@deepseek-ai/dsh-session'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { ArchiveService } from '../src/host/janitor.ts'
 import { createSealStateSync } from '../src/host/seal-state.ts'
-import { computeFourTuple, type ArchiveVerdict } from '../src/host/archive-verdict.ts'
+import { computeFourTuple, handoffFingerprint, type ArchiveVerdict } from '../src/host/archive-verdict.ts'
 import {
   HANDOFF_STATE_KEY,
   HANDOFF_STATE_KEYS,
@@ -537,6 +541,36 @@ describe('acceptance ② — 列表读数 vs seal-check 读数逐键相等', () 
     expect(sealReading).toEqual(listReading)
     // 服务出的行与列表读数同源：行 = 该状态的折叠。
     expect(rows[0]).toEqual(verdictRowOfState(ID, listReading as never, G2_REF))
+  })
+})
+
+// ── fp 跨仓契约：b = 板行文件 sha1 前 12 位（读侧 task-status.py 钉死） ──
+
+describe('handoffFingerprint 跨仓契约（b 分量格式）', () => {
+  it('b = sha1(板行字节)[:12] 不是 mtime；逐项降级 b-/g- 照旧不抛', async () => {
+    // Given a board file under a non-git root, When the write side builds the
+    // §四 input fingerprint, Then `b` = sha1(board bytes).hexdigest()[:12] —
+    // 与 m-note 读侧 `_handoff_state_fp_ok`（task-status.py，commit 82ab6c92b）
+    // 逐位可比；⛔ 不是 mtime（mtime 纯数字能被 hex 正则吃掉但恒比不中 →
+    // 读侧永久回落）。读侧「⛔ 禁文件 mtime」= 静态钉死契约，写侧随读侧。
+    const dir = mkdtempSync(join(tmpdir(), 'g2-fp-'))
+    try {
+      const board = join(dir, 'tasks.md')
+      const bytes = Buffer.from('# 板行\n| # | 判据 |\n|---|---|\n')
+      writeFileSync(board, bytes)
+      const want = createHash('sha1').update(bytes).digest('hex').slice(0, 12)
+      expect(want).toMatch(/^[0-9a-f]{12}$/)
+
+      // 无转录 → t- 降级；非 git 仓 → g- 降级；b 是精确 hash。
+      const fp = await handoffFingerprint({ root: dir, taskRef: 'tasks.md#g2-fp' })
+      expect(fp).toBe(`t-:b${want}:g-`)
+
+      // 逐项降级不抛：板行读不到 → b-（读侧比不中 → 回落现算，fail-closed）。
+      const missing = await handoffFingerprint({ root: dir, taskRef: 'absent.md#gone' })
+      expect(missing).toBe('t-:b-:g-')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 
