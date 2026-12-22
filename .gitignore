@@ -63,5 +63,7 @@ packages/dsh-usage/lib/
 /.wt-meta.yaml
 # Worktree 占用登记（occupancy v2，本地不提交；与 m-note 同口径 D1 2026-09-25 拍板）
 .wt-occupancy.json*
+# Worktree 初始化挂起标记（worktree.py INIT_PENDING_MARKER，install 失败待补，本地不提交；同口径第二件，回执 q-out-guifile18）
+.wt-init-pending.json*
 # 梁神模式评测运行产物（本地临时报告，含本机路径，不入库）
 .benchmark-results/

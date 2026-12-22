@@ -575,6 +575,53 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
       )
     }
 
+    /**
+     * quota-strand-restart-1222 (c): fold the stored log for restored pending
+     * entries that carry no route of their own. The sweep seeds only the rows
+     * it admits (a confirmed-closed QUOTA tail never reaches seedRoute) and
+     * `releaseDue` used to skip a routeless pending with no line at all — the
+     * 2026-12-21 strand (five sessions, ~3h parked until an interrupt). Loud
+     * both ways: seeded evidence logs `pending-route-seeded`, an empty log
+     * logs `pending-route-missing`, a failed read logs
+     * `pending-route-seed-failed` — this gap is never silent again.
+     * @param sessionIds - restored entries whose ledger row has no route.
+     */
+    const seedRoutelessPending = async (sessionIds: readonly string[]): Promise<void> => {
+      for (const sessionId of sessionIds) {
+        if (abort.signal.aborted) return
+        try {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- boot-time fold over a handful of restored entries: sequential reads keep the stored-log scan off the threadpool (an unbounded Promise.all here would be the load spike this gate exists to avoid).
+          const scan = scanOpenTurn(await readStoredEvents(sessionId, abort.signal))
+          if (scan.route === undefined) {
+            log({
+              kind: 'log',
+              at: Date.now(),
+              event: 'pending-route-missing',
+              sessionId,
+              detail: { why: 'no route evidence in stored log' },
+            })
+          } else {
+            machine.seedRoute(sessionId, scan.route)
+            log({
+              kind: 'log',
+              at: Date.now(),
+              event: 'pending-route-seeded',
+              sessionId,
+              detail: { provider: scan.route.provider, model: scan.route.model ?? null },
+            })
+          }
+        } catch (error) {
+          log({
+            kind: 'log',
+            at: Date.now(),
+            event: 'pending-route-seed-failed',
+            sessionId,
+            detail: { error: String(error).slice(0, 300) },
+          })
+        }
+      }
+    }
+
     // ── Pending-decision replay (design §4.2 rule one, revive-restart-gap-1126) ──
     // A deferred decision must survive a UI restart: read the ledger ONCE at
     // activation (single-read gate — the writer is seeded from this very read,
@@ -610,6 +657,14 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
         // loops now, the same way a fresh defer would.
         armV2Wake()
         armProbeLoop()
+        // quota-strand-restart-1222 (c): routeless restored entries fold
+        // their stored log in the background — seeded before the first wake
+        // tick in the common case; a genuine evidence gap lands loud instead
+        // of parking silently in releaseDue.
+        const routeless = Object.entries(pendingRead.entries)
+          .filter(([, entry]) => entry.route === undefined)
+          .map(([sessionId]) => sessionId)
+        if (routeless.length > 0) void seedRoutelessPending(routeless)
       }
     }
 
@@ -1145,6 +1200,10 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
       readEvents: readStoredEvents,
       isAttached,
       seedRoute: (sessionId, route) => machine.seedRoute(sessionId, route),
+      // quota-strand-restart-1222: the confirm face asks the policy whether
+      // a wall still holds (in-memory map — a restart clears it), so a QUOTA
+      // tail with no hold re-enters decide while a held wall stays parked.
+      wallActive: (sessionId, at) => policy.wallActive(sessionId, at),
       // Design §4.2 rule two: the closed-error confirm classifies with the
       // SAME effective flow as the live turn/end path — refine first (拍板⑬),
       // then the policy's admission/eviction + ruled lists.

@@ -51,6 +51,7 @@ import { analyzeSeal, isGreenSeal, isStaleSeal, sealMarker, type AnalyzeSealOpti
 import { mayArchive, readDutyFlags, readIdentityTable, resolveActorClass, type IdentityClass } from './identity.ts'
 import { readManaged, resolveManaged, writeManaged, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
+import { createManagedProjection, type ManagedProjection } from './managed-projection.ts'
 import { computeFourTuple, createVerdictSources, fourTupleRefOf, unresolvedReadings, type ArchiveVerdict, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
 import { HANDOFF_DEFAULT, HANDOFF_ENFORCE_DEFAULT, assembleHandoff, lineRedCountOf, readHandoff, runHandoffReader, sessionVerdictOf, type HandoffRunner } from './handoff.ts'
 import { DirIndexCache } from './dir-index-cache.ts'
@@ -408,6 +409,12 @@ export class ArchiveService {
   /** The turn-end seal sync, alive exactly while this service is mounted. */
   private sealState: SealStateSync | undefined
   /**
+   * The `managed` projection mount (managed-inventory-1130 分期②, 缝 =
+   * 插件贡献字段): carries the effective 托管档 on `session/list` rows.
+   * Lifecycle rides the service exactly like `sealState` (mounted ⇔ registered).
+   */
+  private managedProjection: ManagedProjection | undefined
+  /**
    * 串行闸的待归账（archive-abort-save-1202 ①）：本批被推迟的会话 → 原请求的
    * `source`/`actor`，轮 end 时按**原样**重放（source 决定 managed/identity 闸走哪条，
    * 不能改写）。进程内存态：重启丢失 = 该会话回到「等下一次归档触发/人工 force」，
@@ -534,6 +541,19 @@ export class ArchiveService {
       },
     })
     this.sealState.start()
+    // 托管档随清单带下 (managed-inventory-1130 分期②): soft-mount the
+    // `managed` projection through the SAME inject seam as seal (no registry
+    // → no key), then mirror the legacy overrides once — ONE boot read of
+    // managed.json, per-id appends only where a record is missing
+    // (class-projection's backfill shape; sessions already gone stat-skip).
+    this.managedProjection = createManagedProjection(this.ctx)
+    await this.managedProjection.mount()
+    const managedDoc = await readManaged(this.dshHome)
+    if (managedDoc !== null && Object.keys(managedDoc.entries).length > 0) {
+      void this.managedProjection.backfill(managedDoc.entries).catch((error: unknown) => {
+        console.warn(`[dsh-session-archive] managed projection backfill failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    }
     // External-change visibility (分期② 止血, archive-inventory-refresh-1129):
     // a native archive never takes the operation lock, so the trio above would
     // otherwise only ever run for this plugin's own writes.
@@ -550,6 +570,8 @@ export class ArchiveService {
     this.disposed = true
     this.sealState?.stop()
     this.sealState = undefined
+    this.managedProjection?.dispose()
+    this.managedProjection = undefined
     // Release the harness archive/unarchive subscriptions first: no listener
     // may outlive the service it invalidates for.
     const disposeEvents = this.disposeWorkspaceEvents
@@ -1544,23 +1566,52 @@ export class ArchiveService {
    * per-session override — `'default'` removes it so the type default
    * applies again. Single-process read-modify-write like archiveOverride;
    * the store is written atomically (fsync + rename) by writeManaged.
+   * Audit (managed-inventory-1130 分期①): each true change is journaled to
+   * the shared `archive-events.jsonl` (`op: 'managed'`, from→to), best-effort
+   * fail-open — see the body.
    */
   async setManaged(ids: readonly string[], mode: ManagedMode | 'default'): Promise<ManagedStateRow[]> {
     const doc = await readManaged(this.dshHome)
     if (doc === null) throw new Error('managed mode store unreadable')
+    // managed-inventory-1130 分期① (审计令): every TRUE per-id change joins the
+    // shared `archive-events.jsonl` journal as `op: 'managed'` with the
+    // from→to pair; an id already holding the target value (or a clear with
+    // no override) writes NOTHING — same-value writes stay silent. The
+    // append rides the existing best-effort `this.journal()` channel
+    // (fail-open: a journal failure warns and never blocks the override
+    // write, same policy as the archive rows) and the batch timestamp comes
+    // from the same `nextBatchAt()` clock — no new file, no new channel.
+    let at: number | undefined
+    const events: JournalEvent[] = []
     let changed = false
     for (const id of ids) {
+      const from = doc.entries[id] ?? 'default'
       if (mode === 'default') {
         if (doc.entries[id] !== undefined) {
           delete doc.entries[id]
           changed = true
+          at ??= this.nextBatchAt()
+          events.push({ id, op: 'managed', at, from, to: 'default' })
         }
       } else if (doc.entries[id] !== mode) {
         doc.entries[id] = mode
         changed = true
+        at ??= this.nextBatchAt()
+        events.push({ id, op: 'managed', at, from, to: mode })
       }
     }
-    if (changed) await writeManaged(this.dshHome, doc)
+    if (changed) {
+      await writeManaged(this.dshHome, doc)
+      await this.journal(events)
+      // 分期②: carry each TRUE-change id into the row payload — a record
+      // append the `managed` projection folds into `session/list`. Best-effort
+      // by contract (failures warn inside and self-heal at the next boot's
+      // backfill; ⛔ no retry timers — availability four questions).
+      for (const event of events) {
+        const target = event.to === 'managed' || event.to === 'non-managed' ? event.to : null
+        this.managedProjection?.syncById(event.id, target)
+      }
+    }
     return this.managedState(ids)
   }
 

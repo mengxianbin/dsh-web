@@ -1,6 +1,8 @@
 /**
  * Append-only archive event journal (B′, archive-audit-journal-1114): one
- * JSONL line per successful archive/unarchive under
+ * JSONL line per successful archive/unarchive — and, since
+ * managed-inventory-1130 分期①, per TRUE 托管档 override flip (`op:
+ * 'managed'`, `from`→`to`) — under
  * `$DSH_HOME/dsh-session-archive/archive-events.jsonl`, keeping a full
  * serialization of the ledger entry an unarchive is about to erase. The
  * journal is a pure side log — it never reads or writes the ledger document,
@@ -20,13 +22,26 @@ import { dirname } from 'node:path'
 export interface JournalEvent {
   /** Canonical session id (the ledger entry key). */
   id: string
-  op: 'archive' | 'unarchive'
+  /**
+   * `archive`/`unarchive` carry the ledger serialization in `entry`;
+   * `managed` (managed-inventory-1130 分期①) is the 托管档 override flip —
+   * its payload is the `from`/`to` pair below, never a ledger entry.
+   */
+  op: 'archive' | 'unarchive' | 'managed'
   /** Batch timestamp (epoch ms); batches are strictly ordered in-process. */
   at: number
   /** Who ordered this archive (REST actor); absent on auto/unarchive rows. */
   actor?: string
   /** Full serialization of the ledger entry at the moment of the operation. */
   entry?: Record<string, unknown>
+  /**
+   * `op: 'managed'` only: the per-session override BEFORE/AFTER the write.
+   * `default` = no override (the type/freeze derivation is in force).
+   * Absent on `archive`/`unarchive` rows.
+   */
+  from?: 'managed' | 'non-managed' | 'default'
+  /** `op: 'managed'` only: the override the write settled on (`default` = cleared). */
+  to?: 'managed' | 'non-managed' | 'default'
 }
 
 /** Roll the journal to `<path>.1` once it passes 32 MiB (≈28 years at 10 ops/day, ≈3 at 100). */
