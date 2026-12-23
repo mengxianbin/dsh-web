@@ -240,6 +240,10 @@
   height: 8px;
   border-radius: 50%;
   background: var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.5));
+  /* 半透明定档 (perm-light-translucent-1223, 用户 2026-12-23 选 40% 档):
+   * 行尾双灯抢眼 → 压到 0.4 不透明度; 颜色即态 (青/玫红) 与位置即身份
+   * (左冻右归) 不变, 未答中性壳灯同压 (同一盏灯, 不区别对待)。 */
+  opacity: 0.4;
 }
 
 .triLight[data-perm='auto'],
