@@ -824,6 +824,103 @@ describe('§4.2 规则三 — 同线路成功轮解墙 (quota-wall-revive-1217)'
   })
 })
 
+// ── revive-step-release-1223 · §4.2 规则三证据扩面（2026-12-23 扩面随注）──
+// 证据从「同线路一整轮 completed」扩为并集「一次带 usage 的成功应答」；
+// 应答级只做三件（自身墙+hold 解除 / 同线路 peer 解除 / 重入 decide），
+// ⛔ 不喂 self-learning（拍板⑭）、⛔ 不动轮级计数面（onSuccessTurn / 拍板⑮）、
+// ⛔ 零新探针/定时器/参数（拍板⑯三否）。index.ts 接线 = assistant/message
+// 的 `usage !== undefined` 分支内调 onStepSuccess（无 usage 不进分支 = fail-closed）。
+
+describe('§4.2 规则三证据扩面 — 应答级解墙 (revive-step-release-1223)', () => {
+  const routeA = { provider: 'deepseek', model: 'deepseek-v4-pro' }
+
+  it('正态: 同线路一次成功应答即解 QUOTA 墙并按原码重入 decide', () => {
+    const p = policy()
+    expect(lastDecision(p.onError({ sessionId: 'A', code: 'QUOTA', at: T0, route: routeA }))).toMatchObject({
+      action: 'skip',
+      reason: 'wall-class',
+      resetsAt: null,
+      quotaUsed: 0, // 判据③-②: QUOTA stays a zero-consumption wall class
+    })
+    expect(p.snapshot(T0).suspended).toBe(1)
+
+    // B's answer rides the EXACT same route: the provider answered and billed,
+    // so the quota A hit on that route is proven back — at step level, without
+    // waiting for a whole turn to complete.
+    const released = p.onStepSuccess('B', T0 + MIN, routeA)
+    expect(released).toContainEqual(
+      expect.objectContaining({
+        kind: 'log',
+        event: 'wall-success-release',
+        sessionId: 'A',
+        detail: expect.objectContaining({ releasedCode: 'QUOTA', by: 'B', route: routeA }),
+      }),
+    )
+    expect(lastDecision(released)).toMatchObject({
+      action: 'revive',
+      reason: 'ok',
+      sessionId: 'A',
+      chainId: 'A',
+      quotaUsed: 1, // the can still counts: a release is a candidate, not a free pass
+      quotaLimit: 4,
+    })
+    expect(p.snapshot(T0 + MIN).suspended).toBe(0)
+  })
+
+  it('正态: 应答级也解除自身 wave hold（三件之一）', () => {
+    const p = policy()
+    p.onStall({ sessionId: 's1', at: T0 })
+    const held = p.onStall({ sessionId: 's2', at: T0 + MIN })
+    expect(lastDecision(held)).toMatchObject({ action: 'hold', reason: 'wave-hold' })
+    const cleared = p.onStepSuccess('s2', T0 + 2 * MIN, routeA)
+    expect(cleared).toContainEqual(
+      expect.objectContaining({ kind: 'state', event: 'clear', sessionId: 's2', cleared: ['held'] }),
+    )
+  })
+
+  it('反态: 无墙零足迹 — 无墙应答零记录零日志', () => {
+    const p = policy()
+    expect(p.onStepSuccess('B', T0, routeA)).toEqual([])
+  })
+
+  it('反态: 线路比对 fail-closed — 换 provider/model 或缺字段不释放', () => {
+    const p = policy()
+    p.onError({ sessionId: 'A', code: 'QUOTA', at: T0, route: routeA })
+    const otherModel = p.onStepSuccess('B', T0 + MIN, { provider: 'deepseek', model: 'other-model' })
+    expect(otherModel).not.toContainEqual(expect.objectContaining({ event: 'wall-success-release' }))
+    const otherProvider = p.onStepSuccess('B', T0 + 2 * MIN, { provider: 'mimo', model: 'deepseek-v4-pro' })
+    expect(otherProvider).not.toContainEqual(expect.objectContaining({ event: 'wall-success-release' }))
+    const missingModel = p.onStepSuccess('B', T0 + 3 * MIN, { provider: 'deepseek' })
+    expect(missingModel).not.toContainEqual(expect.objectContaining({ event: 'wall-success-release' }))
+    expect(p.snapshot(T0 + 3 * MIN).suspended).toBe(1) // the wall stands until real evidence arrives
+  })
+
+  it('⛔ 应答级不喂 self-learning（拍板⑭ trail 仍只认轮级 completed）', () => {
+    const p = policy()
+    p.onError({ sessionId: 'A', code: 'TRANSPORT', at: T0 }) // pending sample opens
+    const stat = (at: number) => p.snapshot(at).selflearn.codes.find((c) => c.code === 'TRANSPORT')
+    expect(stat(T0 + MIN)).toMatchObject({ n: 0, recovered: 0 })
+    p.onStepSuccess('A', T0 + MIN, routeA) // step-level success must NOT close the sample
+    expect(stat(T0 + 2 * MIN)).toMatchObject({ n: 0, recovered: 0 })
+    p.onSuccess('A', T0 + 3 * MIN) // turn-level completed closes it recovered
+    expect(stat(T0 + 4 * MIN)).toMatchObject({ n: 1, recovered: 1 })
+  })
+
+  it('干烧防线 (判据③): 重入仍受未动四闸约束 — breaker trip、零直发', () => {
+    expect(WALL_CODES).toContain('QUOTA') // QUOTA never left the wall list
+    const p = policy()
+    // A revived just now and immediately hit the wall again.
+    expect(lastDecision(p.onError({ sessionId: 'A', code: 'TRANSPORT', at: T0 }))).toMatchObject({ action: 'revive' })
+    p.onError({ sessionId: 'A', code: 'QUOTA', at: T0 + MIN, route: routeA })
+    // Released 2 min after the revival: the 10-min breaker still binds the
+    // re-entry → trip + skip, the nudge is never sent (no bypass, no burn).
+    const released = p.onStepSuccess('B', T0 + 2 * MIN, routeA)
+    expect(released).toContainEqual(expect.objectContaining({ kind: 'breaker', event: 'trip', sessionId: 'A' }))
+    expect(lastDecision(released)).toMatchObject({ action: 'skip', reason: 'breaker-trip' })
+    expect(p.snapshot(T0 + 2 * MIN).suspended).toBe(0) // released, then stopped by the breaker
+  })
+})
+
 describe('§4.2 规则四 — resetsAt 到期经 wake 通路自动重入 (quota-wall-revive-1217)', () => {
   it('正态: the wake deadline arms at the wall; expiry re-enters decide with the original code', () => {
     const p = policy()

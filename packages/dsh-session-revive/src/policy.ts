@@ -347,19 +347,77 @@ export class RevivalPolicy {
   }
 
   /**
+   * Own wall + wave-hold clear: the session demonstrably runs, so a wall
+   * suspension and a wave hold both lose their subject. Single source shared
+   * by turn-level {@link onSuccess} and step-level {@link onStepSuccess}
+   * (revive-step-release-1223); pushes the `clear` state record and counts it.
+   */
+  private clearOwnWall(sessionId: string, at: number, records: PolicyRecord[]): void {
+    const state = this.states.get(sessionId)
+    if (state === undefined) return
+    const cleared: string[] = []
+    if (state.suspendedUntil !== undefined) {
+      state.suspendedUntil = undefined
+      state.wallRoute = undefined
+      state.wallCode = undefined
+      cleared.push('suspended')
+    }
+    if (this.dropHeld(sessionId)) cleared.push('held')
+    if (cleared.length > 0) {
+      this.counters.cleared += 1
+      records.push({ kind: 'state', at, sessionId, event: 'clear', cleared })
+    }
+  }
+
+  /**
+   * §4.2 规则三 (quota-wall-revive-1217) route scope: release **every** wall
+   * opened on the exact route — the success rode that provider+model, so the
+   * provider's quota for it is proven back (2026-11-01 "不烧重试" ruling
+   * extended from session scope to route scope). Route compare is exact on
+   * provider **and** model (fail-closed: an absent route on either side
+   * proves nothing and releases nothing). Each released wall re-enters
+   * `decide` with its **original** failure code through the untouched gate
+   * chain — this method only produces candidates, never sends (判据③
+   * 干烧防线: no bypass, no second frequency control). Single source shared
+   * by turn-level {@link onSuccess} and step-level {@link onStepSuccess}.
+   */
+  private releaseRoutePeers(
+    route: { provider: string; model?: string },
+    at: number,
+    bySessionId: string,
+    records: PolicyRecord[],
+  ): void {
+    for (const [peerId, peer] of this.states.entries()) {
+      if (peerId === bySessionId) continue
+      if (peer.suspendedUntil === undefined) continue
+      if (peer.wallRoute === undefined) continue
+      if (peer.wallRoute.provider !== route.provider || peer.wallRoute.model !== route.model) continue
+      const releasedCode = peer.wallCode ?? ROUTE_RECOVERED_CODE
+      peer.suspendedUntil = undefined
+      peer.wallRoute = undefined
+      peer.wallCode = undefined
+      this.counters.cleared += 1
+      records.push({ kind: 'state', at, sessionId: peerId, event: 'clear', cleared: ['suspended'] })
+      records.push({
+        kind: 'log',
+        at,
+        event: 'wall-success-release',
+        sessionId: peerId,
+        detail: { releasedCode, by: bySessionId, route },
+      })
+      records.push(...this.decide({ sessionId: peerId, code: releasedCode, at, allowWaveHold: false }))
+    }
+  }
+
+  /**
    * A turn ended without an error: the session demonstrably runs, so a wall
    * suspension and a wave hold both lose their subject and are cleared; the
    * self-learning trail's pending sample (if any) decides recovered (拍板⑭).
    *
    * §4.2 规则三 (quota-wall-revive-1217): a success also releases **every
-   * wall opened on the same route** — the success rode that provider+model,
-   * so the provider's quota for it is proven back (2026-11-01 "不烧重试"
-   * ruling extended from session scope to route scope). Route compare is
-   * exact on provider **and** model (fail-closed: an absent route on either
-   * side proves nothing and releases nothing). Each released wall re-enters
-   * `decide` with its **original** failure code through the untouched gate
-   * chain — this method only produces candidates, never sends (判据③
-   * 干烧防线: no bypass, no second frequency control).
+   * wall opened on the same route** — the route account (exact provider+model
+   * compare, fail-closed; original-code re-entry; candidates only) lives in
+   * {@link releaseRoutePeers}, the shared single source.
    * @param sessionId - the session that completed a turn.
    * @param at - event timestamp.
    * @param route - provider/model the successful request used (folded from
@@ -373,44 +431,42 @@ export class RevivalPolicy {
   ): PolicyRecord[] {
     const learn = this.selfLearn.onSuccess(sessionId, at)
     const records: PolicyRecord[] = []
-    const state = this.states.get(sessionId)
-    if (state !== undefined) {
-      const cleared: string[] = []
-      if (state.suspendedUntil !== undefined) {
-        state.suspendedUntil = undefined
-        state.wallRoute = undefined
-        state.wallCode = undefined
-        cleared.push('suspended')
-      }
-      if (this.dropHeld(sessionId)) cleared.push('held')
-      if (cleared.length > 0) {
-        this.counters.cleared += 1
-        records.push({ kind: 'state', at, sessionId, event: 'clear', cleared })
-      }
-    }
-    if (route !== undefined) {
-      for (const [peerId, peer] of this.states.entries()) {
-        if (peerId === sessionId) continue
-        if (peer.suspendedUntil === undefined) continue
-        if (peer.wallRoute === undefined) continue
-        if (peer.wallRoute.provider !== route.provider || peer.wallRoute.model !== route.model) continue
-        const releasedCode = peer.wallCode ?? ROUTE_RECOVERED_CODE
-        peer.suspendedUntil = undefined
-        peer.wallRoute = undefined
-        peer.wallCode = undefined
-        this.counters.cleared += 1
-        records.push({ kind: 'state', at, sessionId: peerId, event: 'clear', cleared: ['suspended'] })
-        records.push({
-          kind: 'log',
-          at,
-          event: 'wall-success-release',
-          sessionId: peerId,
-          detail: { releasedCode, by: sessionId, route },
-        })
-        records.push(...this.decide({ sessionId: peerId, code: releasedCode, at, allowWaveHold: false }))
-      }
-    }
+    this.clearOwnWall(sessionId, at, records)
+    if (route !== undefined) this.releaseRoutePeers(route, at, sessionId, records)
     records.push(...this.learnRecords(learn))
+    return records
+  }
+
+  /**
+   * §4.2 规则三证据扩面 (2026-12-23 扩面随注, revive-step-release-1223): a
+   * successful ANSWER (`assistant/message` carrying `usage` — the provider
+   * really answered and billed) is route-level success evidence just like a
+   * finished turn, so walls release at the moment quota recovers instead of
+   * waiting for a whole turn to complete (on file: 2026-12-23 24-min signal
+   * gap with 0 completed turns machine-wide; overnight 3h strand).
+   *
+   * Does ONLY the three ruled steps — own wall+hold clear, same-route peer
+   * release, re-entry decide — through the same shared single source as
+   * {@link onSuccess}. **⛔ no self-learning feed** (拍板⑭ trail still only
+   * accepts turn-level completed; sample semantics unchanged), **⛔ no
+   * turn-level counters** (`machine.onSuccessTurn` / 拍板⑮ breaker clear
+   * stay in the completed-turn path), **⛔ zero new probes/timers/params**
+   * (拍板⑯三否: rides the existing event stream; a walled route with no
+   * traffic still produces nothing — the ruled cost of zero probes).
+   * @param sessionId - the session whose answer arrived.
+   * @param at - event timestamp.
+   * @param route - provider/model the answered request used (folded
+   *   `requestHeader()`); absent = own holds only.
+   * @returns records to log; empty when nothing was walled (zero footprint).
+   */
+  onStepSuccess(
+    sessionId: string,
+    at: number,
+    route?: { provider: string; model?: string },
+  ): PolicyRecord[] {
+    const records: PolicyRecord[] = []
+    this.clearOwnWall(sessionId, at, records)
+    if (route !== undefined) this.releaseRoutePeers(route, at, sessionId, records)
     return records
   }
 

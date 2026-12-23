@@ -1078,6 +1078,28 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
         const usage = event.data.usage
         if (usage !== undefined) {
           policy.recordUsage(sessionId, usage.inputTokens + (usage.cacheReadTokens ?? 0))
+          // §4.2 规则三证据扩面 (2026-12-23 扩面随注, revive-step-release-1223):
+          // a billed answer IS route-level success evidence — same-route walls
+          // release at the moment quota recovers instead of waiting for a
+          // whole turn (24-min signal gap / overnight strand on file). Rides
+          // this existing event (零新探针/零新定时器, 拍板⑯三否); no `usage`
+          // = this branch never runs = fail-closed. Records are candidates
+          // only: they re-enter decide through applyRecords, and armWake
+          // re-arms the ONE existing timer; zero records when nothing was
+          // walled (⛔ step level never feeds self-learning or turn counters —
+          // those stay in the completed-turn path).
+          const answerHeader = session.requestHeader()
+          const stepRecords = policy.onStepSuccess(
+            sessionId,
+            typeof event.time === 'number' ? event.time : Date.now(),
+            answerHeader === undefined
+              ? undefined
+              : { provider: answerHeader.config.provider, model: answerHeader.config.model },
+          )
+          if (stepRecords.length > 0) {
+            applyRecords(stepRecords)
+            armWake()
+          }
         }
         // v2: fold spend into the in-flight attempt and the episode, and
         // record the output half of the progress boolean (state only - a
