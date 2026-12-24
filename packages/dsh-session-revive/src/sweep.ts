@@ -458,6 +458,7 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
         if (deps.signal.aborted) break
         // restart-frame-lag A案: a REAL timer gap between candidate reads once
         // the slice budget is spent — the loop never yielded before.
+        // oxlint-disable-next-line no-await-in-loop -- the awaited gap IS the boot trickle (restart-frame-lag A案), per-iteration by design
         await tick()
         let scan: SweepScan
         try {

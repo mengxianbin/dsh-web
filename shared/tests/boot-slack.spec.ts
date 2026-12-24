@@ -36,15 +36,19 @@ describe('boot-slack', () => {
 
   it('afterGrace defers the task until the grace window closes', async () => {
     vi.useFakeTimers()
-    const { afterGrace, graceRemainingMs } = await loadBootSlack({ DSH_BOOT_GRACE_MS: '60000' })
-    expect(graceRemainingMs()).toBeGreaterThan(50_000)
+    // A one-hour window keeps the assertion independent of how long the test
+    // process has already been alive (uptime is real and only grows).
+    const { afterGrace, graceRemainingMs } = await loadBootSlack({ DSH_BOOT_GRACE_MS: '3600000' })
+    const remaining = graceRemainingMs()
+    expect(remaining).toBeGreaterThan(0)
+    expect(remaining).toBeLessThanOrEqual(3_600_000)
     let ran = false
     const pending = afterGrace(() => {
       ran = true
     }).then(() => 'done')
     await vi.advanceTimersByTimeAsync(0)
     expect(ran).toBe(false)
-    await vi.advanceTimersByTimeAsync(61_000)
+    await vi.advanceTimersByTimeAsync(remaining)
     expect(await pending).toBe('done')
     expect(ran).toBe(true)
   })
@@ -60,6 +64,7 @@ describe('boot-slack', () => {
     let gapped = false
     const pending = tick().then(() => {
       gapped = true
+      return gapped
     })
     await vi.advanceTimersByTimeAsync(0)
     expect(gapped).toBe(false)
