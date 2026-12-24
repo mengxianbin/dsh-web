@@ -54,7 +54,7 @@ import { readManaged, resolveManaged, writeManaged, type ManagedDocument, type M
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { createManagedProjection, type ManagedProjection } from './managed-projection.ts'
 import { computeFourTuple, createVerdictSources, fetchSessionQueryRow, fourTupleRefOf, handoffFingerprint, unresolvedReadings, type ArchiveVerdict, type SessionQueryRow, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
-import { buildHandoffState, codesOfReadings, handoffStateOfExtensions, verdictRowOfState, writeHandoffState, type HandoffState } from './handoff-state.ts'
+import { buildHandoffState, codesOfReadings, handoffStateOfExtensions, recordMaterializeSkip, verdictRowOfState, writeHandoffState, type HandoffState } from './handoff-state.ts'
 import { HANDOFF_DEFAULT, HANDOFF_ENFORCE_DEFAULT, assembleHandoff, lineRedCountOf, readHandoff, runHandoffReader, sessionVerdictOf, type HandoffRunner } from './handoff.ts'
 import { DirIndexCache } from './dir-index-cache.ts'
 import { AsyncTtlMemo } from './ttl-memo.ts'
@@ -1259,35 +1259,51 @@ export class ArchiveService {
   // ------------------------------------------------------------------
 
   /**
-   * 停轮物化写腿：四元组算完 → §四 九键状态 → `extensions.handoffState`
+   * 停轮物化写腿：四元组算完 → §四 十键状态（v2）→ `extensions.handoffState`
    * （载体只经 {@link writeHandoffState} 单一 adapter，判据点③ = 选项 A 事件
    * 载体，G1 在 harness `wt/handoff-archive-unify-1223` 落 `updateExtensions`）。
    *
-   * 静默跳过（非写失败，⛔ 不 warn 刷屏）：
-   * - 结果不是四元组 / 任一维 `unreadable` → 无定论不物化，读者缺字段回落现算；
-   * - third-source 命中（contract note `transcript-taskref`/`commit-taskref`）
-   *   → 该 taskRef 不在 session.query 行上，物化会丢 seal-check 行的归位锚；
+   * 两清一留（archive-seal-fastpath-1224，判据源 = 用户「【不可物化】两清 一留」裁定）：
+   * - 任一维 `unreadable` / third-source 命中 → **写 `u` 码**（两清①，尝试在场
+   *   可审计），读者拒 `u` 回落现算（fail-closed 语义与旧跳过一致）+ `dim-u:*`
+   *   响亮计数；
+   * - 无四元组 / 行读不到 → **保留旧 state**（留）+ `retain:*` 响亮计数
+   *   （{@link recordMaterializeSkip}，⛔ 不再静默 return）；
    * - 旧账行读不到 → **粘性优先**：`debt.adj` 是收口裁决，读不到旧值就绝不
-   *   写新值（宁可这轮不物化，⛔ 不把裁决刷丢）。
+   *   写新值（adj=[]，codesOfReadings 已保证其余维可表）。
    *
    * 写失败（adapter 缺缝 / 追加 rejection / 超 500 预算）向上抛 →
    * seal-state 响亮 warn（session id + 原因）。
    * @param sessionId - 停轮回调带回的会话 id。
-   * @param result - 本轮 compute 的四元组结果（非四元组则跳过）。
+   * @param result - 本轮 compute 的四元组结果（非四元组则保留旧账 + 计数）。
    */
   private async refreshHandoffState(sessionId: string, result: SealCheckResult): Promise<void> {
     // 生产 compute 缝 = sessionVerdict → ArchiveVerdict（带 readings/taskRef）；
-    // 注入缝或 UNKNOWN 兜底的裸 SealCheckResult 没有 readings → 无九键可物化。
+    // 注入缝或 UNKNOWN 兜底的裸 SealCheckResult 没有 readings → 保留旧账 + 计数。
     const verdict = result as ArchiveVerdict
     const readings = verdict.readings
-    if (readings === undefined) return
+    if (readings === undefined) {
+      recordMaterializeSkip('retain:no-readings')
+      return
+    }
     const codes = codesOfReadings(readings)
-    if (codes === null) return
     const id = canonicalSessionId(sessionId)
     const row = await this.sessionQueryRow(id)
-    if (row === null) return
+    if (row === null) {
+      recordMaterializeSkip('retain:row-unreadable')
+      return
+    }
     const previous = handoffStateOfExtensions(row.extensions)
-    const fp = await this.handoffFingerprintOf(id, verdict.taskRef)
+    const taskRef = this.rowTaskRef(row)
+    // 半物化先记账（两清①：u 码落盘前响亮，⛔ 不静默）。
+    if (codes.bind === 'u') recordMaterializeSkip('dim-u:contract')
+    if (codes.e8 === 'u') recordMaterializeSkip('dim-u:e8')
+    if (codes.push === 'u') recordMaterializeSkip('dim-u:push')
+    if (codes.debtN === -1) recordMaterializeSkip('dim-u:debt')
+    // 写后取值序（修法 A③）：fp 成分 = 板行行级 hash + ref 锚，均不受本次
+    // `session/extensions` 追加影响（v2 已无 transcript mtime 分量），紧贴写前
+    // 取值 = 「存进去的 = 下次读出来的」。
+    const fp = await this.handoffFingerprintOf(id, taskRef)
     const fly = await this.flyCountOf(id)
     const arch = this.archivedBitOf(id) ? 1 : 0
     const state = buildHandoffState({
@@ -1299,6 +1315,7 @@ export class ArchiveService {
       bind: codes.bind,
       fly,
       arch,
+      ref: taskRef ?? '-',
     })
     await writeHandoffState(this.ctx, id, state)
   }
@@ -1306,10 +1323,11 @@ export class ArchiveService {
   /**
    * 读面（列表灯 + seal-check 共用，one source both legs）：纯读
    * `row.extensions.handoffState`（O(1)，不再逐行现算）。`null` =
-   * 缺字段 / JSON 坏 / 指纹失配 / 归档位漂移 / 行读不到 → 调用方一律
-   * **回落现算兜底**（fail-closed 方向，⛔ 不许因为读不到就翻绿）。
+   * 缺字段 / JSON 坏 / 指纹失配 / 归档位漂移 / **ref 锚漂移**（两清② 绑定
+   * 漂移清零）/ **任一带 `u` 码**（两清① 半物化不服务）/ 行读不到 →
+   * 调用方一律 **回落现算兜底**（fail-closed 方向，⛔ 不许因为读不到就翻绿）。
    * @param sessionId - 会话 id（任意拼写，内部归一）。
-   * @param memo - 单次请求去重（行 fetch 与指纹 git 各一跳）。
+   * @param memo - 单次请求去重（行 fetch 与板行指纹各一跳）。
    * @returns 新鲜状态 + 行上的 taskRef 锚，或 `null` = 请现算。
    */
   async readHandoffState(
@@ -1323,9 +1341,13 @@ export class ArchiveService {
     if (state === null) return null
     // 归档位漂移防线：state 与行的 archived 不一致 → 现算（contract 维会翻红）。
     if ((state.arch === 1) !== (row.archived === true)) return null
-    const fp = await this.handoffFingerprintOf(id, this.rowTaskRef(row), memo)
-    if (fp !== state.fp) return null
     const taskRef = this.rowTaskRef(row)
+    // 绑定锚漂移防线（两清②）：换绑 / 绑定增删 → ref 对不上 → 现算。
+    if (state.ref !== (taskRef ?? '-')) return null
+    // 半物化不服务（两清①）：任一带 u 码 → 现算（= 旧「无定论不物化」语义）。
+    if (state.e8 === 'u' || state.push === 'u' || state.bind === 'u' || state.debt.n === -1) return null
+    const fp = await this.handoffFingerprintOf(id, taskRef, memo)
+    if (fp !== state.fp) return null
     return { state, ...(taskRef === undefined ? {} : { taskRef }) }
   }
 
@@ -1364,23 +1386,16 @@ export class ArchiveService {
   }
 
   /**
-   * The §四 input fingerprint for one session (transcript mtime / board-file
-   * sha1[:12] / workspace HEAD), deduped per request. Every component
-   * degrades to `-` rather than throwing — a component one side cannot read
-   * and the other can then mismatches, which is exactly the fail-closed
-   * drift direction. `b` follows the m-note read-side contract
-   * (`task-status.py _handoff_state_fp_ok`: sha1 of board bytes,
-   * ⛔ 禁 mtime), see {@link handoffFingerprint}.
+   * The §四 input fingerprint for one session (v2 = 行级板行 block
+   * sha1[:12]), deduped per request. Degrades to `b-` rather than throwing —
+   * a component one side cannot read and the other can then mismatches,
+   * which is exactly the fail-closed drift direction. Cross-repo contract =
+   * m-note `task-status.py _handoff_state_fp_ok`（v2，golden vector 双侧钉）,
+   * see {@link handoffFingerprint}.
    */
   private async handoffFingerprintOf(sessionId: string, taskRef: string | undefined, memo?: VerdictMemo): Promise<string> {
     const id = canonicalSessionId(sessionId)
     const compute = async (): Promise<string> => {
-      let dir: string | undefined
-      try {
-        dir = (await this.dirIndex.get()).byId.get(id)
-      } catch {
-        dir = undefined
-      }
       let root: string | undefined
       try {
         const owner = this.verdictSources.workspaceOf(id)
@@ -1388,7 +1403,7 @@ export class ArchiveService {
       } catch {
         root = undefined
       }
-      return handoffFingerprint({ transcriptDir: dir, root, taskRef })
+      return handoffFingerprint({ root, taskRef })
     }
     if (memo === undefined) return compute()
     const key = `handoff-fp:${id}`

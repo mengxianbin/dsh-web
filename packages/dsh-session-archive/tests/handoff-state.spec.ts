@@ -2,15 +2,17 @@
 /**
  * handoff-archive-unify-1223 G2 — 停轮写腿 + 读面换源：
  *
- *  ① 写腿正例：停轮四元组算完 → `extensions.handoffState` 值在场、§四九键齐
- *     (`v/at/fp/e8/push/debt/bind/fly/arch`)、≤500 预算；`debt.n` 每轮机械
+ *  ① 写腿正例：停轮四元组算完 → `extensions.handoffState` 值在场、§四十键齐
+ *     (`v/at/fp/e8/push/debt/bind/fly/arch/ref`)、≤500 预算；`debt.n` 每轮机械
  *     刷新而 `debt.adj`（收口裁决）原样保留；
- *  ② 反例：缺字段 / JSON 坏 / 指纹失配 / 归档位漂移 → 读面回落现算兜底
- *     （fail-closed，⛔ 不翻绿）；写失败响亮 warn（session id + 原因）；
+ *  ② 反例：缺字段 / JSON 坏 / 指纹失配 / ref 锚漂移 / u 半物化 / 归档位漂移
+ *     → 读面回落现算兜底（fail-closed，⛔ 不翻绿）；写失败响亮 warn（session id + 原因）；
  *  ③ 验收判据②：同一会话「归档灯列表读数」与「seal-check 读数」逐键相等，
  *     两份读数直接打印；
- *  ④ 不可物化即不写：维度 unreadable / third-source 命中 / 旧账行读不到
- *     （粘性优先）→ 静默跳过，读面自然回落现算。
+ *  ④ 两清一留（archive-seal-fastpath-1224，判据源 = 用户「【不可物化】两清 一留」裁定）：
+ *     维度 unreadable / third-source 命中 → 写 `u` 码 + `dim-u:*` 响亮计数
+ *     （读者拒 u → 回落现算）；无四元组 / 旧账行读不到（粘性优先）→ 保留旧账
+ *     + `retain:*` 响亮计数 —— ⛔ 不再静默跳过。
  *
  * 载体（判据点③ = ask 回执 id=`q1-write-surface`「A ok」, 2026-12-23）= 选项 A
  * 事件载体：`sessionController.updateExtensions({sessionId, extensions})` 由
@@ -20,7 +22,6 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -37,8 +38,10 @@ import {
   HANDOFF_STATE_VALUE_MAX,
   buildHandoffState,
   codesOfReadings,
+  flushMaterializeSkips,
   handoffStateOfExtensions,
   parseHandoffState,
+  resetMaterializeSkips,
   serializeHandoffState,
   verdictRowOfState,
   writeHandoffState,
@@ -59,7 +62,7 @@ afterEach(() => {
 /** One well-formed §四 state for the pure schema legs. */
 function sampleState(over: Partial<Parameters<typeof buildHandoffState>[0]> = {}) {
   return buildHandoffState({
-    fp: 't1766472085000:b-:g-',
+    fp: 'b0123456789ab',
     e8: 'x',
     push: 'ok',
     debtN: 0,
@@ -67,13 +70,14 @@ function sampleState(over: Partial<Parameters<typeof buildHandoffState>[0]> = {}
     bind: 'alive',
     fly: 0,
     arch: 0,
+    ref: G2_REF,
     ...over,
   })
 }
 
 describe('§四 handoffState schema', () => {
-  it('operator round-trips the nine keys in §四 order and stays inside the 500-char budget', () => {
-    // Given a built state, When it serializes and parses back, Then the nine
+  it('operator round-trips the ten keys in §四 order and stays inside the 500-char budget', () => {
+    // Given a built state, When it serializes and parses back, Then the ten
     // keys come back in §四 order (acceptance① 键齐) and the value ships.
     const state = sampleState({ debtN: 2, adj: ['q-receipt'] })
     const value = serializeHandoffState(state)
@@ -93,7 +97,7 @@ describe('§四 handoffState schema', () => {
     const noDebt = { ...sampleState() } as Record<string, unknown>
     delete noDebt.debt
     expect(parseHandoffState(JSON.stringify(noDebt))).toBeNull()
-    expect(parseHandoffState(JSON.stringify({ ...sampleState(), v: 2 }))).toBeNull()
+    expect(parseHandoffState(JSON.stringify({ ...sampleState(), v: 1 }))).toBeNull()
     expect(parseHandoffState(JSON.stringify(sampleState({ push: 'zzz' })))).toBeNull()
     expect(handoffStateOfExtensions(undefined)).toBeNull()
     expect(handoffStateOfExtensions({ other: 'x' })).toBeNull()
@@ -128,7 +132,7 @@ describe('state ↔ four-tuple round-trip', () => {
     } as const
     const codes = codesOfReadings(readings)
     expect(codes).toEqual({ e8: 'x', push: 'ok', debtN: 0, bind: 'alive' })
-    const row = verdictRowOfState(ID, buildHandoffState({ fp: 't1:b-:g-', ...codes!, adj: [], fly: 0, arch: 0 }), G2_REF)
+    const row = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...codes!, adj: [], fly: 0, arch: 0, ref: G2_REF }), G2_REF)
     expect(row.verdict).toBe('DONE')
     expect(row.detail).toBe('4t-pass')
     expect(row.taskRef).toBe(G2_REF)
@@ -146,7 +150,7 @@ describe('state ↔ four-tuple round-trip', () => {
       debt: { state: 'pass', source: 's', note: 'no-debt-markers' },
     })
     expect(e8Red?.e8).toBe('o')
-    const e8Row = verdictRowOfState(ID, buildHandoffState({ fp: 't1:b-:g-', ...e8Red!, adj: [], fly: 0, arch: 0 }))
+    const e8Row = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...e8Red!, adj: [], fly: 0, arch: 0, ref: G2_REF }))
     expect([e8Row.verdict, e8Row.detail]).toEqual(['UNSEALED', '4t-red-e8'])
 
     const pushedRed = codesOfReadings({
@@ -156,7 +160,7 @@ describe('state ↔ four-tuple round-trip', () => {
       debt: { state: 'pass', source: 's', note: 'no-debt-markers' },
     })
     expect(pushedRed?.push).toBe('2/3')
-    const pushedRow = verdictRowOfState(ID, buildHandoffState({ fp: 't1:b-:g-', ...pushedRed!, adj: [], fly: 0, arch: 0 }))
+    const pushedRow = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...pushedRed!, adj: [], fly: 0, arch: 0, ref: G2_REF }))
     expect(pushedRow.readings.pushed).toEqual({ state: 'fail', source: 'scripts/git/save-status.py (repos= cell)', note: 'not-reached-2of3' })
     expect(pushedRow.detail).toBe('4t-red-pushed')
 
@@ -167,7 +171,7 @@ describe('state ↔ four-tuple round-trip', () => {
       debt: { state: 'fail', source: 's', note: 'debt-markers-3' },
     })
     expect(debtRed?.debtN).toBe(3)
-    const debtRow = verdictRowOfState(ID, buildHandoffState({ fp: 't1:b-:g-', ...debtRed!, adj: [], fly: 0, arch: 0 }))
+    const debtRow = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...debtRed!, adj: [], fly: 0, arch: 0, ref: G2_REF }))
     expect([debtRow.verdict, debtRow.detail]).toEqual(['UNSEALED', '4t-red-debt'])
 
     const nonTask = codesOfReadings({
@@ -177,26 +181,26 @@ describe('state ↔ four-tuple round-trip', () => {
       debt: { state: 'pass', source: 's', note: 'not-applicable' },
     })
     expect(nonTask?.bind).toBe('none')
-    const nonTaskRow = verdictRowOfState(ID, buildHandoffState({ fp: 't1:b-:g-', ...nonTask!, adj: [], fly: 0, arch: 0 }))
+    const nonTaskRow = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...nonTask!, adj: [], fly: 0, arch: 0, ref: G2_REF }))
     expect([nonTaskRow.verdict, nonTaskRow.detail]).toEqual(['DONE', '4t-non-task'])
   })
 
-  it('operator refuses to materialize unreadable dims and third-source hits (fallback stays live)', () => {
-    // Given an unreadable debt dim and a third-source contract hit, Then no
-    // codes exist — those sessions keep the full recompute (无定论不物化 /
-    // 行锚 taskRef 不在行上), never a state a reader could mis-serve.
+  it('operator folds unreadable dims and third-source hits to u codes (readers refuse them)', () => {
+    // Given an unreadable debt dim and a third-source contract hit, Then the
+    // codes carry `u`/`-1` instead of null (两清① 尝试在场可审计) — readers
+    // refuse u-states and fall back to the live recompute, so no mis-serve.
     expect(codesOfReadings({
       contract: { state: 'pass', source: 's', note: 'alive-binding' },
       e8: { state: 'pass', source: 's', note: 'e8-done' },
       pushed: { state: 'pass', source: 's', note: 'reached-push-lines' },
       debt: { state: 'unreadable', source: 's', note: 'git-error' },
-    })).toBeNull()
+    })).toEqual({ e8: 'x', push: 'ok', debtN: -1, bind: 'alive' })
     expect(codesOfReadings({
       contract: { state: 'pass', source: 's', note: 'transcript-taskref' },
       e8: { state: 'pass', source: 's', note: 'e8-done' },
       pushed: { state: 'pass', source: 's', note: 'reached-push-lines' },
       debt: { state: 'pass', source: 's', note: 'no-debt-markers' },
-    })).toBeNull()
+    })).toEqual({ e8: 'x', push: 'ok', debtN: 0, bind: 'u' })
   })
 })
 
@@ -389,10 +393,10 @@ function refresh(fx: G2Fixture, verdict: SealCheckResult): Promise<void> {
 }
 
 describe('stop-turn write leg (refreshHandoffState)', () => {
-  it('operator materializes the nine keys with fly from the activity waterfall and arch from the registry', async () => {
+  it('operator materializes the ten keys with fly from the activity waterfall and arch from the registry', async () => {
     // Given a green four-tuple and a host seam, When the stop-turn leg runs,
-    // Then updateExtensions receives a §四 state: nine keys present, fp
-    // degrades its missing components to '-', fly counts the waterfall's
+    // Then updateExtensions receives a §四 state: ten keys present, fp
+    // degrades its missing board to 'b-', fly counts the waterfall's
     // turn+job entries, arch reads the registry (0 here), value ≤500.
     const fx = g2Fixture()
     await refresh(fx, await greenVerdict())
@@ -403,10 +407,10 @@ describe('stop-turn write leg (refreshHandoffState)', () => {
     const state = parseHandoffState(value)
     expect(state).not.toBeNull()
     expect(Object.keys(state as object)).toEqual([...HANDOFF_STATE_KEYS])
-    expect(state).toMatchObject({ v: 1, e8: 'x', push: 'ok', bind: 'alive', fly: 2, arch: 0 })
+    expect(state).toMatchObject({ v: 2, e8: 'x', push: 'ok', bind: 'alive', fly: 2, arch: 0, ref: G2_REF })
     expect(state?.debt.n).toBe(0)
     expect(state?.debt.adj).toEqual([])
-    expect(state?.fp).toMatch(/^t\d+:b-:g-$/)
+    expect(state?.fp).toMatch(/^b(-|[0-9a-f]{12})$/)
     expect(Number.isNaN(Date.parse(state?.at ?? ''))).toBe(false)
   })
 
@@ -415,7 +419,7 @@ describe('stop-turn write leg (refreshHandoffState)', () => {
     // next stop-turn computes debt-markers-3, Then the written state has the
     // NEW n and the OLD adj verbatim — 裁决粘性, ⛔ never refreshed away.
     const sticky = serializeHandoffState(buildHandoffState({
-      fp: 't0:b-:g-', e8: 'x', push: 'ok', debtN: 0, adj: ['q-debt-rule'], bind: 'alive', fly: 0, arch: 0,
+      fp: 'b0123456789ab', e8: 'x', push: 'ok', debtN: 0, adj: ['q-debt-rule'], bind: 'alive', fly: 0, arch: 0, ref: G2_REF,
     }))
     const fx = g2Fixture({ rowExtensions: { [HANDOFF_STATE_KEY]: sticky } })
     await refresh(fx, await greenVerdict(fixtureSources({ debt: { count: 3 } })))
@@ -423,23 +427,41 @@ describe('stop-turn write leg (refreshHandoffState)', () => {
     expect(state?.debt).toEqual({ n: 3, adj: ['q-debt-rule'] })
   })
 
-  it('operator skips the write for unreadable dims, third-source hits and an unreadable old row', async () => {
+  it('operator writes u codes for unreadable dims/third-source hits and retains loudly for an unreadable row', async () => {
     // Given (a) an unreadable debt dim, (b) a third-source contract hit and
-    // (c) a host with no session.query origin, When the leg runs, Then no
-    // write happens — 无定论/无行锚/读不到旧账都不物化（(c) 粘性优先）,
-    // and the readers fall back to the live recompute.
-    const unreadable = g2Fixture()
-    await refresh(unreadable, await greenVerdict(fixtureSources({ debt: null })))
-    expect(unreadable.writes).toHaveLength(0)
+    // (c) a host with no session.query origin, When the leg runs, Then (a)(b)
+    // WRITE a u-state + `dim-u:*` counter (两清①, readers refuse → recompute)
+    // while (c) RETAINS the old state + `retain:*` counter (两清②留) —
+    // ⛔ nothing is skipped silently any more.
+    const lines: string[] = []
+    resetMaterializeSkips()
+    try {
+      const unreadable = g2Fixture()
+      await refresh(unreadable, await greenVerdict(fixtureSources({ debt: null })))
+      expect(unreadable.writes).toHaveLength(1)
+      const uState = parseHandoffState(unreadable.writes[0]?.extensions[HANDOFF_STATE_KEY] ?? '')
+      expect(uState?.debt).toEqual({ n: -1, adj: [] })
 
-    const thirdSources = fixtureSources({ bindings: { [ID]: undefined }, taskRefEvidence: { transcript: 'content/x.md#found' } })
-    const thirdSource = g2Fixture({ sources: thirdSources })
-    await refresh(thirdSource, await greenVerdict(thirdSources))
-    expect(thirdSource.writes).toHaveLength(0)
+      const thirdSources = fixtureSources({ bindings: { [ID]: undefined }, taskRefEvidence: { transcript: 'content/x.md#found' } })
+      const thirdSource = g2Fixture({ sources: thirdSources })
+      await refresh(thirdSource, await greenVerdict(thirdSources))
+      expect(thirdSource.writes).toHaveLength(1)
+      const uBind = parseHandoffState(thirdSource.writes[0]?.extensions[HANDOFF_STATE_KEY] ?? '')
+      expect(uBind?.bind).toBe('u')
 
-    const noOrigin = g2Fixture({ withOrigin: false })
-    await refresh(noOrigin, await greenVerdict())
-    expect(noOrigin.writes).toHaveLength(0)
+      const noOrigin = g2Fixture({ withOrigin: false })
+      await refresh(noOrigin, await greenVerdict())
+      expect(noOrigin.writes).toHaveLength(0)
+
+      flushMaterializeSkips(Date.now(), (line) => lines.push(line))
+      const aggregate = lines.find((line) => line.includes('materialize-skip'))
+      expect(aggregate).toBeTruthy()
+      expect(aggregate).toContain('dim-u:debt=1')
+      expect(aggregate).toContain('dim-u:contract=1')
+      expect(aggregate).toContain('retain:row-unreadable=1')
+    } finally {
+      resetMaterializeSkips()
+    }
   })
 
   it('operator lets a missing harness seam surface as a rejection for the loud warn upstream', () => {
@@ -486,14 +508,17 @@ describe('seal-check read face (读面换源)', () => {
     expect(debt).not.toHaveBeenCalled()
   })
 
-  it('operator falls back to the live recompute for a missing key, bad JSON, fingerprint drift and archive drift', async () => {
-    // Given four broken rows in turn — no key / corrupt value / tampered fp /
-    // archived-bit drift — When seal-check runs, Then EACH one recomputes
-    // live (binding called, fail-closed: ⛔ 读不到不翻绿).
+  it('operator falls back to the live recompute for a missing key, bad JSON, fp/ref drift, u states and archive drift', async () => {
+    // Given six broken rows in turn — no key / corrupt value / tampered fp /
+    // ref-anchor drift / u half-materialization / archived-bit drift — When
+    // seal-check runs, Then EACH one recomputes live (binding called,
+    // fail-closed: ⛔ 读不到不翻绿).
     const cases: Array<{ label: string; extensions?: Record<string, string>; archived?: boolean }> = [
       { label: '缺字段', extensions: undefined },
       { label: 'JSON 坏', extensions: { [HANDOFF_STATE_KEY]: '{oops' } },
-      { label: '指纹失配', extensions: { [HANDOFF_STATE_KEY]: serializeHandoffState(sampleState({ fp: 't1:b-:g-' })) } },
+      { label: '指纹失配', extensions: { [HANDOFF_STATE_KEY]: serializeHandoffState(sampleState({ fp: 'bdeadbeef0000' })) } },
+      { label: 'ref锚漂移', extensions: { [HANDOFF_STATE_KEY]: serializeHandoffState(sampleState({ ref: 'content/tech/ai/dsh/tasks.md#other' })) } },
+      { label: 'u半物化', extensions: { [HANDOFF_STATE_KEY]: serializeHandoffState(sampleState({ e8: 'u' })) } },
       { label: '归档位漂移', extensions: { [HANDOFF_STATE_KEY]: serializeHandoffState(sampleState()) }, archived: true },
     ]
     for (const testCase of cases) {
@@ -516,7 +541,7 @@ describe('acceptance ② — 列表读数 vs seal-check 读数逐键相等', () 
   it('operator prints both readings of one session and proves them key-for-key equal', async () => {
     // Given one session with a fresh materialized state, When the list-face
     // reader and the seal-check flow each read it, Then both readings carry
-    // the SAME nine keys with EQUAL values — 两灯同读一账 (打印两份读数).
+    // the SAME ten keys with EQUAL values — 两灯同读一账 (打印两份读数).
     const fx = g2Fixture()
     await refresh(fx, await greenVerdict())
 
@@ -544,30 +569,61 @@ describe('acceptance ② — 列表读数 vs seal-check 读数逐键相等', () 
   })
 })
 
-// ── fp 跨仓契约：b = 板行文件 sha1 前 12 位（读侧 task-status.py 钉死） ──
+// ── fp 跨仓契约：b = 板行 block sha1 前 12 位（读侧 task-status.py v2 钉死） ──
 
-describe('handoffFingerprint 跨仓契约（b 分量格式）', () => {
-  it('b = sha1(板行字节)[:12] 不是 mtime；逐项降级 b-/g- 照旧不抛', async () => {
-    // Given a board file under a non-git root, When the write side builds the
-    // §四 input fingerprint, Then `b` = sha1(board bytes).hexdigest()[:12] —
-    // 与 m-note 读侧 `_handoff_state_fp_ok`（task-status.py，commit 82ab6c92b）
-    // 逐位可比；⛔ 不是 mtime（mtime 纯数字能被 hex 正则吃掉但恒比不中 →
-    // 读侧永久回落）。读侧「⛔ 禁文件 mtime」= 静态钉死契约，写侧随读侧。
+describe('handoffFingerprint 跨仓契约（行级 b 分量 + 金标向量）', () => {
+  /**
+   * 金标向量：与 m-note `scripts/dsh/task-status.py` 测试同文同序（逐字符
+   * 一致），两侧各自 sha1(join('\n'))[:12] 都必须得 GOLDEN_FP — 任一侧定位
+   * 或拼接漂移即红。哨兵行收尾使 block 恰为 4 行（空行/EOF 不进块）。
+   */
+  const GOLDEN_BLOCK = [
+    '- [ ] **golden 行——跨仓 fp 契约金标（golden-fp-vec，2026-12-24 立，taskRef 锚 = `content/tech/ai/dsh/tasks.md#golden-fp-vec`）** — 人话 = 金标向量。',
+    '  【索引】golden-fp-vec',
+    '  【版本】v1',
+    '  【分期】1 立行落账:[x] | 2 门绿:[ ] | 3 落点头:[ ]',
+  ]
+  const GOLDEN_FP = 'baf9508a99701'
+
+  it('golden vector: the shared 4-line row block hashes to the pinned value on both repos', async () => {
+    // Given the golden board (block terminated by a sentinel row), When the
+    // write side fingerprints it, Then `b` = the pinned sha1[:12] — the same
+    // value m-note's reader computes over the same block (cross-repo pin).
     const dir = mkdtempSync(join(tmpdir(), 'g2-fp-'))
     try {
       const board = join(dir, 'tasks.md')
-      const bytes = Buffer.from('# 板行\n| # | 判据 |\n|---|---|\n')
-      writeFileSync(board, bytes)
-      const want = createHash('sha1').update(bytes).digest('hex').slice(0, 12)
-      expect(want).toMatch(/^[0-9a-f]{12}$/)
-
-      // 无转录 → t- 降级；非 git 仓 → g- 降级；b 是精确 hash。
-      const fp = await handoffFingerprint({ root: dir, taskRef: 'tasks.md#g2-fp' })
-      expect(fp).toBe(`t-:b${want}:g-`)
-
-      // 逐项降级不抛：板行读不到 → b-（读侧比不中 → 回落现算，fail-closed）。
+      writeFileSync(board, `${GOLDEN_BLOCK.join('\n')}\n- [ ] **哨兵行** — 块边界停在此。\n`, 'utf8')
+      const fp = await handoffFingerprint({ root: dir, taskRef: 'tasks.md#golden-fp-vec' })
+      expect(fp).toBe(GOLDEN_FP)
+      expect(GOLDEN_FP).toMatch(/^b[0-9a-f]{12}$/)
+      // 读不到 → b-（读侧比不中 → 回落现算，fail-closed），降级不抛。
       const missing = await handoffFingerprint({ root: dir, taskRef: 'absent.md#gone' })
-      expect(missing).toBe('t-:b-:g-')
+      expect(missing).toBe('b-')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('appending elsewhere in the board keeps fp (命中率修复); editing the row flips it', async () => {
+    // Given a located row, When an UNRELATED row is appended to the board,
+    // Then fp stays byte-identical — v1's whole-file `b` died here (命中率≈0);
+    // when the ROW itself changes, fp flips (freshness still enforced).
+    const dir = mkdtempSync(join(tmpdir(), 'g2-fp-'))
+    try {
+      const board = join(dir, 'tasks.md')
+      const sentinel = '- [ ] **哨兵行** — 块边界停在此。'
+      const file = () => `${GOLDEN_BLOCK.join('\n')}\n${sentinel}\n`
+      writeFileSync(board, file(), 'utf8')
+      const before = await handoffFingerprint({ root: dir, taskRef: 'tasks.md#golden-fp-vec' })
+      expect(before).toBe(GOLDEN_FP)
+      writeFileSync(board, `${file()}- [ ] **无关追加行** — 与金标行无关。\n`, 'utf8')
+      const afterAppend = await handoffFingerprint({ root: dir, taskRef: 'tasks.md#golden-fp-vec' })
+      expect(afterAppend).toBe(before)
+      const edited = [...GOLDEN_BLOCK]
+      edited[2] = '  【版本】v2'
+      writeFileSync(board, `${edited.join('\n')}\n${sentinel}\n`, 'utf8')
+      const afterEdit = await handoffFingerprint({ root: dir, taskRef: 'tasks.md#golden-fp-vec' })
+      expect(afterEdit).not.toBe(before)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

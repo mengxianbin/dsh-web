@@ -1,7 +1,8 @@
 /**
  * The materialized handoff state (handoff-archive-unify-1223 G2): the §四
- * nine-key JSON stored under the session header extension `handoffState`
- * (键序 = `v/at/fp/e8/push/debt/bind/fly/arch`, 值 ≤500 chars — the S0
+ * ten-key JSON (v2, archive-seal-fastpath-1224) stored under the session
+ * header extension `handoffState`
+ * (键序 = `v/at/fp/e8/push/debt/bind/fly/arch/ref`, 值 ≤500 chars — the S0
  * extension area shape, `session-ext-area-design-1217`, is harness-managed
  * and untouched here).
  *
@@ -24,9 +25,14 @@
  *   each way (the source anchors are the SAME exported strings the 现算 leg
  *   stamps, so a state-served row cannot drift from a computed one).
  *
- * Non-materializable readings (any dim `unreadable`, or a third-source
- * contract hit whose row carries no taskRef anchor) simply produce no write —
- * readers then read an absent/stale-fingerprint state and recompute.
+ * v2（两清一留，判据源 = 用户 2026-12-24「【不可物化】两清 一留，也带在施工计划里」）:
+ * an unreadable dim / third-source contract hit no longer vanishes silently —
+ * the write leg records `u` codes (`debt.n = -1`) so the attempt stays
+ * auditable in-state, while readers refuse any `u` state → recompute
+ * (fail-closed, identical verdicts to the old skip). When NOTHING can be
+ * written (no readings / row unreadable) the previous state is RETAINED and
+ * the skip is counted loudly ({@link recordMaterializeSkip} — 响亮计数,
+ * ⛔ never a silent return).
  * @module @linxin666/dsh-session-archive/host/handoff-state
  */
 
@@ -44,33 +50,34 @@ import {
 /** The extension key this state lives under (业务键单源在业务层; harness 不见语义). */
 export const HANDOFF_STATE_KEY = 'handoffState'
 
-/** Schema version (§四 `v`): parse refuses anything else → readers recompute. */
-export const HANDOFF_STATE_VERSION = 1
+/** Schema version (§四 `v`): parse refuses anything else → readers recompute. v2 = 行级 fp + `u` unreadable codes + `ref` anchor (archive-seal-fastpath-1224); a v1 value answers null → one-time recompute wave. */
+export const HANDOFF_STATE_VERSION = 2
 
 /** The S0 extension-value budget (≤500 chars, harness-enforced shape). */
 export const HANDOFF_STATE_VALUE_MAX = 500
 
-/** §四 debt block: `n` = mechanical per-turn count, `adj` = sticky receipts (收口写, never refreshed). */
+/** §四 debt block: `n` = mechanical per-turn count (`-1` = unreadable, v2), `adj` = sticky receipts (收口写, never refreshed). */
 export interface HandoffStateDebt {
   readonly n: number
   readonly adj: readonly string[]
 }
 
-/** §四 state schema — the nine keys, verbatim. */
+/** §四 state schema — the ten keys (v2), verbatim. `u` = unreadable (两清①), `ref` = taskRef anchor (两清②: 绑定漂移清零可见). */
 export interface HandoffState {
   readonly v: number
   readonly at: string
   readonly fp: string
-  readonly e8: 'x' | 'o' | 'm'
+  readonly e8: 'x' | 'o' | 'm' | 'u'
   readonly push: string
   readonly debt: HandoffStateDebt
-  readonly bind: 'alive' | 'dead' | 'none'
+  readonly bind: 'alive' | 'dead' | 'none' | 'u'
   readonly fly: number
   readonly arch: 0 | 1
+  readonly ref: string
 }
 
-/** The nine keys in §四 order (the acceptance① 键齐 check reads this list). */
-export const HANDOFF_STATE_KEYS = ['v', 'at', 'fp', 'e8', 'push', 'debt', 'bind', 'fly', 'arch'] as const
+/** The ten keys in §四 order (the acceptance① 键齐 check reads this list). */
+export const HANDOFF_STATE_KEYS = ['v', 'at', 'fp', 'e8', 'push', 'debt', 'bind', 'fly', 'arch', 'ref'] as const
 
 /** `push` value vocabulary: the repos cell when the reading carries it, `ok` for a reached n/n (the exact n lives in no DimReading note). */
 const PUSH_OK = 'ok'
@@ -78,7 +85,7 @@ const PUSH_CELL_RE = /^\d+\/\d+$/
 
 /**
  * Parse one handoffState value (string JSON or already-decoded object) with
- * the full nine-key + shape check. ANY deviation — not JSON, wrong `v`,
+ * the full ten-key + shape check. ANY deviation — not JSON, wrong `v`,
  * missing key, bad enum, bad debt block — answers `null`, and the caller
  * falls back to the live recompute (fail-closed, ⛔ never a partial state).
  * Extra keys are tolerated (forward noise within `v` never breaks a reader).
@@ -100,16 +107,17 @@ export function parseHandoffState(raw: unknown): HandoffState | null {
   if (record.v !== HANDOFF_STATE_VERSION) return null
   if (typeof record.at !== 'string' || record.at === '') return null
   if (typeof record.fp !== 'string' || record.fp === '') return null
-  if (record.e8 !== 'x' && record.e8 !== 'o' && record.e8 !== 'm') return null
-  if (typeof record.push !== 'string' || !(record.push === PUSH_OK || PUSH_CELL_RE.test(record.push))) return null
-  if (record.bind !== 'alive' && record.bind !== 'dead' && record.bind !== 'none') return null
+  if (record.e8 !== 'x' && record.e8 !== 'o' && record.e8 !== 'm' && record.e8 !== 'u') return null
+  if (typeof record.push !== 'string' || !(record.push === PUSH_OK || PUSH_CELL_RE.test(record.push) || record.push === 'u')) return null
+  if (record.bind !== 'alive' && record.bind !== 'dead' && record.bind !== 'none' && record.bind !== 'u') return null
   if (typeof record.fly !== 'number' || !Number.isInteger(record.fly) || record.fly < 0) return null
   if (record.arch !== 0 && record.arch !== 1) return null
+  if (typeof record.ref !== 'string') return null
   const debt = record.debt
   if (typeof debt !== 'object' || debt === null || Array.isArray(debt)) return null
   const n = (debt as Record<string, unknown>).n
   const adj = (debt as Record<string, unknown>).adj
-  if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) return null
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < -1) return null
   if (!Array.isArray(adj) || adj.some((item) => typeof item !== 'string')) return null
   return {
     v: HANDOFF_STATE_VERSION,
@@ -121,6 +129,7 @@ export function parseHandoffState(raw: unknown): HandoffState | null {
     bind: record.bind,
     fly: record.fly,
     arch: record.arch,
+    ref: record.ref,
   }
 }
 
@@ -160,13 +169,14 @@ export function serializeHandoffState(state: HandoffState): string {
 /** Inputs of one state write; `at` defaults to the refresh clock (§四 停轮时钟). */
 export interface HandoffStateInput {
   readonly fp: string
-  readonly e8: 'x' | 'o' | 'm'
+  readonly e8: 'x' | 'o' | 'm' | 'u'
   readonly push: string
   readonly debtN: number
   readonly adj: readonly string[]
-  readonly bind: 'alive' | 'dead' | 'none'
+  readonly bind: 'alive' | 'dead' | 'none' | 'u'
   readonly fly: number
   readonly arch: 0 | 1
+  readonly ref: string
   readonly at?: string
 }
 
@@ -174,7 +184,7 @@ export interface HandoffStateInput {
  * Build one §四 state (key order fixed = §四 order, so the stored JSON is
  * diff-stable). `debt.adj` is copied — the caller owns stickiness (only the
  * closeout writes receipts; the turn-end refresh carries the old list over).
- * @param input - the materialized readings' codes plus fingerprint/clock.
+ * @param input - the materialized readings' codes plus fingerprint/clock/ref.
  * @returns the state ready to serialize.
  */
 export function buildHandoffState(input: HandoffStateInput): HandoffState {
@@ -188,60 +198,59 @@ export function buildHandoffState(input: HandoffStateInput): HandoffState {
     bind: input.bind,
     fly: input.fly,
     arch: input.arch,
+    ref: input.ref,
   }
 }
 
-/** The §四 codes folded out of one four-tuple (write side). */
+/** The §四 codes folded out of one four-tuple (write side); `u` / `-1` = unreadable dim (v2 两清①). */
 export interface HandoffStateCodes {
-  readonly e8: 'x' | 'o' | 'm'
+  readonly e8: 'x' | 'o' | 'm' | 'u'
   readonly push: string
   readonly debtN: number
-  readonly bind: 'alive' | 'dead' | 'none'
+  readonly bind: 'alive' | 'dead' | 'none' | 'u'
 }
 
 /**
- * Convert four-tuple readings into §四 codes — `null` when the readings are
- * NOT materializable and the write leg must skip:
- * - any dim `unreadable` (无定论不物化; readers then recompute fail-closed);
- * - a third-source contract hit (`transcript-taskref` / `commit-taskref`):
- *   its taskRef lives in no session.query row, so a state-served seal-check
- *   row could not re-anchor the handoff merge — those sessions keep the
- *   full recompute (round-trip completeness over coverage).
+ * Convert four-tuple readings into §四 codes — v2 NEVER answers `null`: an
+ * unreadable dim folds to `u` (`debt.n = -1`) and a third-source contract hit
+ * (`transcript-taskref` / `commit-taskref`) folds to `bind: 'u'`, so the
+ * write leg records the attempt in-state (两清①, auditable) while readers
+ * refuse `u` states and recompute — the SAME fail-closed verdict the old
+ * blanket skip produced, minus the silent blind spot. Only a missing
+ * four-tuple (the caller's `readings === undefined` check) prevents a write.
  * @param readings - the freshly computed four-tuple.
- * @returns the codes, or `null` = do not write.
+ * @returns the codes, always representable as a v2 state.
  */
-export function codesOfReadings(readings: FourTuple): HandoffStateCodes | null {
+export function codesOfReadings(readings: FourTuple): HandoffStateCodes {
   const contract = readings.contract
   let bind: HandoffStateCodes['bind']
   if (contract.state === 'pass' && contract.note === 'alive-binding') bind = 'alive'
   else if (contract.state === 'fail' && contract.note === 'binding-not-alive') bind = 'dead'
   else if (contract.state === 'pass' && contract.note === 'non-task-session') bind = 'none'
-  else return null
+  else bind = 'u'
 
   const e8Reading = readings.e8
   let e8: HandoffStateCodes['e8']
   if (e8Reading.state === 'pass') e8 = 'x'
   else if (e8Reading.note === 'task-not-done') e8 = 'o'
   else if (e8Reading.note === 'task-missing') e8 = 'm'
-  else return null
+  else e8 = 'u'
 
   const pushed = readings.pushed
   let push: string
   if (pushed.state === 'pass') push = pushed.note === 'no-changed-repos' ? '0/0' : PUSH_OK
   else if (pushed.state === 'fail') {
     const cell = /^not-reached-(\d+)of(\d+)$/.exec(pushed.note)
-    if (cell === null) return null
-    push = `${cell[1]}/${cell[2]}`
-  } else return null
+    push = cell === null ? 'u' : `${cell[1]}/${cell[2]}`
+  } else push = 'u'
 
   const debt = readings.debt
   let debtN: number
   if (debt.state === 'pass') debtN = 0
   else if (debt.state === 'fail') {
     const count = /^debt-markers-(\d+)$/.exec(debt.note)
-    if (count === null) return null
-    debtN = Number(count[1])
-  } else return null
+    debtN = count === null ? -1 : Number(count[1])
+  } else debtN = -1
 
   return { e8, push, debtN, bind }
 }
@@ -266,22 +275,29 @@ export function stateFourTuple(state: HandoffState): FourTuple {
   }
   const contract: DimReading = state.bind === 'alive'
     ? { state: 'pass', source: SRC_SESSION_QUERY, note: 'alive-binding' }
-    : { state: 'fail', source: SRC_SESSION_QUERY, note: 'binding-not-alive' }
+    : state.bind === 'dead'
+      ? { state: 'fail', source: SRC_SESSION_QUERY, note: 'binding-not-alive' }
+      : { state: 'unreadable', source: SRC_SESSION_QUERY, note: 'state-unreadable' }
   const e8: DimReading = state.e8 === 'x'
     ? { state: 'pass', source: SRC_BOARD, note: 'e8-done' }
     : state.e8 === 'o'
       ? { state: 'fail', source: SRC_BOARD, note: 'task-not-done' }
-      : { state: 'fail', source: SRC_BOARD, note: 'task-missing' }
+      : state.e8 === 'm'
+        ? { state: 'fail', source: SRC_BOARD, note: 'task-missing' }
+        : { state: 'unreadable', source: SRC_BOARD, note: 'state-unreadable' }
   let pushed: DimReading
   if (state.push === '0/0') pushed = { state: 'pass', source: SRC_SAVE, note: 'no-changed-repos' }
   else if (state.push === PUSH_OK) pushed = { state: 'pass', source: SRC_SAVE, note: 'reached-push-lines' }
+  else if (state.push === 'u') pushed = { state: 'unreadable', source: SRC_SAVE, note: 'state-unreadable' }
   else {
     const [reached, changed] = state.push.split('/').map(Number)
     pushed = { state: 'fail', source: SRC_SAVE, note: `not-reached-${String(reached)}of${String(changed)}` }
   }
   const debt: DimReading = state.debt.n === 0
     ? { state: 'pass', source: SRC_DEBT, note: 'no-debt-markers' }
-    : { state: 'fail', source: SRC_DEBT, note: `debt-markers-${String(state.debt.n)}` }
+    : state.debt.n === -1
+      ? { state: 'unreadable', source: SRC_DEBT, note: 'state-unreadable' }
+      : { state: 'fail', source: SRC_DEBT, note: `debt-markers-${String(state.debt.n)}` }
   return { contract, e8, pushed, debt }
 }
 
@@ -357,4 +373,53 @@ export async function writeHandoffState(ctx: unknown, sessionId: string, state: 
     throw new Error('handoff-state: host exposes no sessionController.updateExtensions (TODO(handoff-archive-unify-1223/G1): awaiting G1 landing on harness wt/handoff-archive-unify-1223, 判据点③=选项A 事件载体)')
   }
   await face.updateExtensions({ sessionId, extensions: { [HANDOFF_STATE_KEY]: value } })
+}
+
+// ── 两清一留·留 + 响亮计数（archive-seal-fastpath-1224，判据源 = 用户「两清 一留」裁定）──
+// 不可物化不再静默：`retain:*` = 无物可写（保留旧 state）、`dim-u:*` = 写了但带 u 码。
+// 聚合 WARN 最多 60s 一条（⛔ 不刷屏，但必须响亮可 grep = materialize-skip）。
+
+/** Flush cadence for the aggregate warn line (one per minute while skips occur). */
+const MATERIALIZE_SKIP_FLUSH_MS = 60_000
+let materializeSkipAccum = new Map<string, number>()
+let materializeSkipTotal = 0
+let materializeSkipLastFlush = Date.now()
+
+/**
+ * Record one not-fully-servable materialization (响亮计数, replaces the old
+ * silent `return`). Reasons: `retain:no-readings` / `retain:row-unreadable`
+ * (previous state kept) / `dim-u:<contract|e8|push|debt>` (state written
+ * with `u` codes). Emits at most one aggregate warn per flush window.
+ * @param reason - the stable reason key.
+ * @param now - clock seam for tests.
+ */
+export function recordMaterializeSkip(reason: string, now: number = Date.now()): void {
+  materializeSkipAccum.set(reason, (materializeSkipAccum.get(reason) ?? 0) + 1)
+  materializeSkipTotal += 1
+  if (now - materializeSkipLastFlush >= MATERIALIZE_SKIP_FLUSH_MS) flushMaterializeSkips(now)
+}
+
+/**
+ * Flush the accumulated counters as ONE warn line and reset the window
+ * (test seam: injectable sink + clock).
+ * @param now - clock seam for tests.
+ * @param sink - where the line goes (default `console.warn`).
+ */
+export function flushMaterializeSkips(
+  now: number = Date.now(),
+  sink: (line: string) => void = (line) => console.warn(line),
+): void {
+  materializeSkipLastFlush = now
+  if (materializeSkipTotal === 0) return
+  const reasons = [...materializeSkipAccum.entries()].map(([key, count]) => `${key}=${String(count)}`).sort().join(' ')
+  sink(`[handoff-state] materialize-skip total=${String(materializeSkipTotal)} reasons=${reasons}`)
+  materializeSkipAccum = new Map()
+  materializeSkipTotal = 0
+}
+
+/** Test seam: zero the counters between cases (production never calls this). */
+export function resetMaterializeSkips(): void {
+  materializeSkipAccum = new Map()
+  materializeSkipTotal = 0
+  materializeSkipLastFlush = Date.now()
 }
