@@ -46,6 +46,7 @@ import {
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import { z } from 'zod'
 import { canonicalSessionId } from './bindings.ts'
+import { bootTrace, makeSliceClock } from './boot-slack.ts'
 import type { SessionClass } from './routes.ts'
 
 /** The record type this fold reads; mirrors the attention ledger's classes. */
@@ -568,8 +569,18 @@ export function createClassProjection(ctx: Context): ClassProjection {
       const lane = writeLane()
       if (persistence === undefined || cache === undefined || lane === undefined) return
       const face = store()
+      const startedAt = Date.now()
+      const tick = makeSliceClock()
+      let attempted = 0
+      let maxUnitMs = 0
+      let maxUnitId: string | undefined
       try {
         for (const [id, value] of Object.entries(classes)) {
+          // restart-frame-lag A案 slice clock: a REAL timer gap once the slice
+          // budget is spent — the old setImmediate pacing never dropped elu.
+          // oxlint-disable-next-line eslint/no-await-in-loop -- the slice tick IS the pacing: budgeted gap, then the next Session.
+          await tick()
+          const unitStart = Date.now()
           const sessionClass = toClass(value)
           if (sessionClass === undefined) continue
           try {
@@ -595,9 +606,21 @@ export function createClassProjection(ctx: Context): ClassProjection {
             const outcome = scheduleRetry(id, sessionClass)
             console.warn(`[session-class] backfill failed session=${id} class=${sessionClass} reason=${errorDetail(error)} — ${outcome}`)
           }
-          // oxlint-disable-next-line eslint/no-await-in-loop -- the pacing yield is the point: work one Session, then hand the loop back.
-          await new Promise<void>((resolve) => { setImmediate(resolve) })
+          // Biggest-unit metric: the B批 trigger if one Session's cold read
+          // runs past the p99 frame budget (restart-frame-lag §10.5).
+          const unitMs = Date.now() - unitStart
+          if (unitMs > maxUnitMs) {
+            maxUnitMs = unitMs
+            maxUnitId = id
+          }
+          attempted += 1
         }
+        bootTrace('backfill-pass', startedAt, {
+          entries: Object.keys(classes).length,
+          attempted,
+          maxUnitMs,
+          maxUnitId,
+        })
       } finally {
         // The pass ran: a cold settle from here on is the post-pass signature
         // and warns instead of arming silently.

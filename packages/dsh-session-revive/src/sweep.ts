@@ -63,6 +63,7 @@
  */
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { LogRecord, PolicyRecord } from './policy.ts'
+import { bootTrace, makeSliceClock } from './host/boot-slack.ts'
 
 /** One `SessionSummary` row as the sweep reads it (structural cast, same style as `ReviveSessionApi`). */
 export interface SweepRow {
@@ -414,6 +415,7 @@ async function listRowsWhenReady(deps: BootSweepDeps): Promise<readonly SweepRow
  * @param deps - bound host services (see {@link BootSweepDeps}).
  */
 export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
+  const startedAt = Date.now()
   try {
     const rows = await listRowsWhenReady(deps)
     if (rows === undefined) return
@@ -441,6 +443,8 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
     }
     const readEvents = deps.readEvents
     let reads = 0
+    let maxReadMs = 0
+    let maxReadId: string | undefined
     let revived = 0
     let parked = 0
     let confirmedClosed = 0
@@ -449,11 +453,21 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
     // below (revive-attach-sweep-1206).
     let attached = 0
     if (readEvents !== undefined) {
+      const tick = makeSliceClock()
       for (const row of candidates) {
         if (deps.signal.aborted) break
+        // restart-frame-lag A案: a REAL timer gap between candidate reads once
+        // the slice budget is spent — the loop never yielded before.
+        await tick()
         let scan: SweepScan
         try {
+          const readStart = deps.now()
           scan = scanOpenTurn(await readEvents(row.sessionId, deps.signal))
+          const readMs = deps.now() - readStart
+          if (readMs > maxReadMs) {
+            maxReadMs = readMs
+            maxReadId = row.sessionId
+          }
           reads += 1
         } catch (error) {
           deps.log({
@@ -543,6 +557,13 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
         confirmedClosed,
         attached,
       },
+    })
+    bootTrace('boot-sweep', startedAt, {
+      rows: rows.length,
+      candidates: candidates.length,
+      reads,
+      maxReadMs,
+      maxReadId,
     })
   } catch (error) {
     try {

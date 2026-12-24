@@ -365,6 +365,17 @@ const MANIFEST = [
       'packages/dsh-plugin-manager/src/host/detached-work.ts',
     ],
   },
+  {
+    // restart-frame-lag A案: the grace window, slice clock, and boot-trace
+    // append shared by the background boot passes (class backfill chain in
+    // dsh-session-dispatch, revive seed + boot sweep in dsh-session-revive).
+    file: 'boot-slack.ts',
+    source: 'shared/host/boot-slack.ts',
+    targets: [
+      'packages/dsh-session-dispatch/src/host/boot-slack.ts',
+      'packages/dsh-session-revive/src/host/boot-slack.ts',
+    ],
+  },
 ]
 
 /** One source-to-consumer copy step. */

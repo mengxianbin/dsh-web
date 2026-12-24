@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import z from 'schemastery'
 import { mountOnce } from './mount-once.ts'
 import { resolveDshHome } from './dsh-home.ts'
+import { afterGrace, bootTrace } from './host/boot-slack.ts'
 import { defaultStorePaths, FileBindingStore } from './host/bindings.ts'
 import { AttentionLedger, defaultAttentionPath, type AttentionRegistry } from './host/attention.ts'
 import { createClassProjection } from './host/class-projection.ts'
@@ -90,12 +91,16 @@ export const apply = mountOnce('dsh-session-dispatch', (ctx: Context, config?: C
     // and the fold is mounted, mirror every recorded class into its Session
     // log (fast-path skip per Session; per-Session fail-open; quiet when the
     // profile serves no persistence/cache services).
-    void (async () => {
+    // restart-frame-lag A案: the boot passes ride the grace window — the port
+    // and the first user queries are served before the cold-read storm runs.
+    void afterGrace(async () => {
+      const startedAt = Date.now()
       await attention.startupPass().catch(() => {})
       await projectionMounted
       const classes = await attention.classes().catch(() => undefined)
+      bootTrace('attention-startup', startedAt)
       if (classes !== undefined) await classProjection.backfill(classes).catch(() => {})
-    })()
+    })
     // Structural view of the Host session service: the real controller
     // brands requestId/sessionId, which the routes mint as plain strings.
     const sessions = ctx.sessionController as unknown as DispatchSessionApi

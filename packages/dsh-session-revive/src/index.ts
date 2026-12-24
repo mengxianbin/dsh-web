@@ -38,6 +38,7 @@ import {
 } from './config.ts'
 import { MechanismHealth, readHostReviveHalted, removeReviveHealth } from './health-state.ts'
 import { mountOnce } from './mount-once.ts'
+import { afterGrace, bootTrace } from './host/boot-slack.ts'
 import { RevivalPolicy, STALL_CODE, type PolicyRecord } from './policy.ts'
 import { makeListRows, runBootSweep, scanOpenTurn, type SweepListApi } from './sweep.ts'
 import { checkReleasePremise, type ReleasePremise, type ScanPremise } from './release-recheck.ts'
@@ -359,7 +360,17 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
     // counts — the boot sweep's tier-1 checkpoint projection names it, and
     // the silence clock starts at seed time (never retroactive).
     if (resolved.stall.watch) {
-      void makeListRows(ctx.sessionController as unknown as SweepListApi, noticeRow)(abort.signal)
+      void afterGrace(async () => {
+        const startedAt = Date.now()
+        try {
+          const rows = await makeListRows(ctx.sessionController as unknown as SweepListApi, noticeRow)(abort.signal)
+          bootTrace('revive-seed', startedAt, { rows: rows.length })
+          return rows
+        } catch (error) {
+          bootTrace('revive-seed', startedAt, { error: String(error).slice(0, 200) })
+          throw error
+        }
+      })
         .then((rows) => {
           for (const row of rows) {
             const boundary = row.projections?.values.turnBoundary as { openTurnStartSeq?: number | null } | undefined
@@ -1215,7 +1226,7 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
     // (only process death leaves a turn open) and wake through this same
     // applyRecords/sendNudge path: staggered, breaker-armed, watermark-
     // checked, and quota-exempt (status counters/quota 零增).
-    void runBootSweep({
+    void afterGrace(() => runBootSweep({
       listRows: makeListRows(ctx.sessionController as unknown as SweepListApi, noticeRow),
       // One seam shared with the send leg's raw re-read (revive-recheck-1211):
       // same per-read resolution, same fail-closed behaviour.
@@ -1241,7 +1252,7 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
       log,
       now: () => Date.now(),
       signal: abort.signal,
-    }).catch((error: unknown) => {
+    })).catch((error: unknown) => {
       // runBootSweep contains its own failure lines; this only catches a
       // failing evidence logger during shutdown.
       try {
