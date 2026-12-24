@@ -336,8 +336,13 @@ function legHarness(host: FakeHost, sources: VerdictSources): { ctx: Context; se
   // and verifies the ignorable stamp (seal-write-crosscopy-1127); model that
   // contract on the rc.3 test copy, whose own append has no LogIntent slot.
   modelHostAppend(session)
-  let registered: typeof sessionSealProjection | undefined
+  // Keyed by `definition.key` — the production registry is keyed, and
+  // `service.start()` mounts BOTH the managed and the seal projections; the
+  // old single slot let the later mount shadow the seal fold (dev 既有红 2 条,
+  // stash 对照证实非 archive-seal-fastpath-1224 改出).
+  const definitions = new Map<string, typeof sessionSealProjection>()
   const stateOf = (): unknown => {
+    const registered = definitions.get('seal')
     if (registered === undefined) return undefined
     let state = registered.init(session.header, session.seq)
     for (const event of session.snapshotEvents()) state = registered.apply(state, event)
@@ -345,8 +350,8 @@ function legHarness(host: FakeHost, sources: VerdictSources): { ctx: Context; se
   }
   ctx.provide('sessionProjections', {
     register: (definition: typeof sessionSealProjection) => {
-      registered = definition
-      return () => { registered = undefined }
+      definitions.set(definition.key, definition)
+      return () => { definitions.delete(definition.key) }
     },
     stateOf: (target: Session, key: string) => (key === 'seal' ? stateOf() : undefined),
     onChanged: () => () => undefined,

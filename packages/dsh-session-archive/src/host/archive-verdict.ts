@@ -106,7 +106,7 @@
 
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { fileURLToPath } from 'node:url'
@@ -1018,67 +1018,54 @@ export async function fetchSessionQueryRow(origin: string, sessionId: string): P
 }
 
 /**
- * The input fingerprint of the §四 state (handoff-archive-unify-1223 G2,
- * 双源漂移防线): `t<transcript-mtime-ms>:b<board-sha1-12>:g<head>`. Every
- * component degrades to `-` when its source is unresolvable (no transcript /
- * no board / not a git root) — a component the write side could not read and
- * the read side CAN read then mismatches, which is the fail-closed direction:
- * drift → the reader recomputes live, never a stale green.
+ * The input fingerprint of the §四 state (handoff-archive-unify-1223 G2 →
+ * archive-seal-fastpath-1224 v2): ONE component — `b<row-sha1-12>` — the
+ * sha1 (first 12 hex) of the task's board-row BLOCK: {@link locateBoardRow}
+ * lines joined with `\n` (the text itself was split on `/\r?\n/`, so the hash
+ * input is LF-normalized and CRLF-safe). Unlocatable row / no root / no
+ * taskRef → `b-`: a read side that ALSO cannot locate the row matches `b-`
+ * (serving the `task-missing` state), a read side that CAN locate it
+ * mismatches → recompute. Fail-closed direction unchanged: drift → live
+ * recompute, never a stale green.
  *
- * Component contracts are pinned by the m-note read side
- * (`scripts/dsh/task-status.py` `_handoff_state_fp_ok`, commit 82ab6c92b).
- * ⛔ The read side statically forbids file mtime for `b`
- * (task-status.py:44「⛔ 禁文件 mtime」+ T6 反例钉死), so the WRITE side
- * follows it — never the other way round (read side = T2 归人):
- *   - `t` = latest transcript mtime. Read side does NOT verify `t`
- *     (「读侧无转录路径、不可核 → 不作判据」) → mtime stays here;
- *   - `b` = `sha1(板行文件字节).hexdigest()[:12]`. Read side regex-parses
- *     `b([0-9a-f]{6,64})` and compares `mb.group(1) != want_b` — an mtime
- *     number parses but can never equal the hash → permanent fallback, so
- *     both sides must hash the SAME bytes;
- *   - `g` = `rev-parse --short=7 HEAD` of the repo containing the board file
- *     (`parts.root`), matching the read side's `--short=7`. Known narrow
- *     deviation (unchanged by design): when task-status runs from inside a
- *     worktree, the read side takes the process-cwd repo's HEAD → mismatch →
- *     回落现算 (fail-closed safe); read side untouched (T2 归人).
- * @param parts - the three input probes; each is best-effort, never throwing.
- * @returns the fingerprint string (always well-formed, possibly all `-`).
+ * v1 (`t<transcript mtime>:b<board file>:g<HEAD>`) retired by
+ * archive-seal-fastpath-1224（判据源 = 用户「修法 A」+「两清 一留」裁定）:
+ *   - `t` was never a four-tuple input (only the third source reads
+ *     transcripts, and third-source hits never materialize) yet every
+ *     `session/extensions` append advanced it — states were born stale
+ *     (实测 = 生而即旧);
+ *   - `g` (HEAD) moved on every commit anywhere in the repo → unrelated
+ *     work invalidated every state;
+ *   - whole-file `b` died to ANY board edit (实测命中率 ≈ 0).
+ * Row-level `b` covers exactly what the served dims read from the board (e8
+ * status, 分期/【收口】commits in the row) — the hit-rate fix — while the
+ * binding anchor rides the state's `ref` key (两清②) and `arch` stays a live
+ * read-side check.
+ *
+ * Cross-repo contract = m-note `scripts/dsh/task-status.py`
+ * `_handoff_state_fp_ok` (v2), which hashes the SAME row block through a
+ * mirrored locator; both suites pin one shared golden vector so a drift on
+ * either side goes red instead of silently mismatching. ⛔ 零 mtime 契约:
+ * mtime enters neither side.
+ * @param parts - workspace root (board base) + taskRef; no transcript input.
+ * @returns `b<12 hex>` or `b-` (always well-formed).
  */
 export async function handoffFingerprint(parts: {
-  readonly transcriptDir?: string
   readonly root?: string
   readonly taskRef?: string
 }): Promise<string> {
-  let t = '-'
-  try {
-    const file = parts.transcriptDir === undefined ? undefined : latestTranscriptPath(parts.transcriptDir)
-    if (file !== undefined) t = String(Math.floor(statSync(file).mtimeMs))
-  } catch {
-    t = '-'
-  }
   let b = '-'
   try {
     const at = parts.taskRef?.indexOf('#') ?? -1
     if (parts.root !== undefined && parts.taskRef !== undefined && at > 0) {
-      // 跨仓契约（读侧 task-status.py `_handoff_state_fp_ok`）：b = 板行文件
-      // 字节 sha1 前 12 位，⛔ 不是 mtime（mtime 读侧恒比不中 → 永久回落）。
-      const bytes = readFileSync(join(parts.root, parts.taskRef.slice(0, at)))
-      b = createHash('sha1').update(bytes).digest('hex').slice(0, 12)
+      const text = readFileSync(join(parts.root, parts.taskRef.slice(0, at)), 'utf8')
+      const row = locateBoardRow(text, parts.taskRef)
+      if (row !== null) b = createHash('sha1').update(row.block.join('\n')).digest('hex').slice(0, 12)
     }
   } catch {
     b = '-'
   }
-  let g = '-'
-  try {
-    if (parts.root !== undefined) {
-      const out = await run('git', ['-C', parts.root, 'rev-parse', '--short=7', 'HEAD'], parts.root)
-      const head = out?.trim() ?? ''
-      if (/^[0-9a-f]{7,40}$/.test(head)) g = head
-    }
-  } catch {
-    g = '-'
-  }
-  return `t${t}:b${b}:g${g}`
+  return `b${b}`
 }
 
 /** Worker budget for one transcript decode: far above the measured 0.3–0.7s, short enough to fail visible. */
