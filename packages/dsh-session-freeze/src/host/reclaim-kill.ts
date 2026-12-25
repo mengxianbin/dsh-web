@@ -110,7 +110,7 @@
  * scoped to the watcher file).
  * @module dsh-session-freeze/host/reclaim-kill
  */
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -181,7 +181,7 @@ export interface PidIdentity {
 }
 
 /** Identity seam: one read, one source. Default = win32 CIM single query. */
-export type ReadPidIdentity = (pid: number) => IdentityReadResult
+export type ReadPidIdentity = (pid: number) => IdentityReadResult | Promise<IdentityReadResult>
 
 /**
  * Why an identity read returned nothing (C0 遥测, reclaim-skipmismatch-recur-1217).
@@ -235,16 +235,73 @@ export interface IdentityVerdict {
 /** The default identity source (one `Win32_Process` query answers both fields). */
 const IDENTITY_SOURCE = 'win32-cim'
 
+/** One async spawn outcome, shaped like the spawnSync fields the interpreter reads. */
+interface AsyncSpawnResult {
+  readonly status: number | null
+  readonly error: Error | null
+  readonly stdout: string | null
+}
+
+/**
+ * Promise form of a bounded child spawn (restart-frame-lag 批3 = 去事件循环钉):
+ * the child runs while other frames turn — a cold `pwsh` under memory pressure
+ * used to pin the loop for the whole spawnSync (observed 60s), and the 5s cap
+ * now resolves with the same `ETIMEDOUT` shape `spawnSync` produced, so the
+ * interpreter's vocabulary is unchanged.
+ * @param command - executable to run.
+ * @param args - argv (copied — callers pass literals).
+ * @param options - `windowsHide` + `timeout` cap + optional `maxBuffer` cap.
+ * @returns exit status / error / stdout — the interpreter's three inputs.
+ */
+function spawnAsync(
+  command: string,
+  args: readonly string[],
+  options: { readonly windowsHide: boolean; readonly timeout: number; readonly maxBuffer?: number },
+): Promise<AsyncSpawnResult> {
+  return new Promise((resolve) => {
+    let settled = false
+    let stdout = ''
+    let timer: NodeJS.Timeout | undefined
+    const finish = (result: AsyncSpawnResult): void => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      resolve(result)
+    }
+    try {
+      const child = spawn(command, [...args], { windowsHide: options.windowsHide, stdio: ['ignore', 'pipe', 'ignore'] })
+      timer = setTimeout(() => {
+        child.kill()
+        finish({ status: null, error: Object.assign(new Error('spawn timed out'), { code: 'ETIMEDOUT' }), stdout })
+      }, options.timeout)
+      child.stdout?.setEncoding('utf8')
+      child.stdout?.on('data', (chunk: string) => {
+        if (options.maxBuffer === undefined || stdout.length < options.maxBuffer) stdout += chunk
+      })
+      child.on('error', (error) => {
+        finish({ status: null, error, stdout })
+      })
+      child.on('close', (code) => {
+        finish({ status: code, error: null, stdout })
+      })
+    } catch (error) {
+      finish({ status: null, error: error instanceof Error ? error : new Error(String(error)), stdout })
+    }
+  })
+}
+
 /**
  * Default identity read — ONE source, ONE query: `Win32_Process` carries both
  * `CreationDate` and `CommandLine`, so pid + creation can never describe two
  * different processes. Non-win32 / dead pid / spawn or parse failure → a
  * `cause` bucket (C0 遥测; the gate reads that as「unreadable」and refuses to
  * kill, fail-closed — behaviour identical to the pre-telemetry `null`).
+ * Async since 批3: the cold `pwsh` spawn must never block the event loop
+ * (double-read per candidate = two spawns; sync = the observed 60s pin).
  * @param pid - the candidate pid.
  * @returns its identity, or the bucket explaining why this source cannot vouch.
  */
-function defaultReadIdentity(pid: number): IdentityReadResult {
+async function defaultReadIdentity(pid: number): Promise<IdentityReadResult> {
   if (process.platform !== 'win32') return { cause: 'non-win32' }
   if (!Number.isInteger(pid) || pid <= 0) return { cause: 'invalid-pid' }
   try {
@@ -254,9 +311,8 @@ function defaultReadIdentity(pid: number): IdentityReadResult {
       'if ($null -eq $p) { exit 0 }; ' +
       '$ft = [int64](([datetime]$p.CreationDate).ToUniversalTime().Ticks); ' +
       'Write-Output (@{ creationFt = $ft; cmdline = [string]$p.CommandLine } | ConvertTo-Json -Compress)'
-    const result = spawnSync('pwsh', ['-NoProfile', '-Command', script], {
+    const result = await spawnAsync('pwsh', ['-NoProfile', '-Command', script], {
       windowsHide: true,
-      encoding: 'utf8',
       timeout: 5_000,
     })
     return interpretIdentitySpawn(result.status, result.error, result.stdout)
@@ -350,9 +406,9 @@ export function cmdlineSnapshotMatches(recorded: string, live: string): boolean 
  * @param read - the identity source (one source serves both reads).
  * @returns whether it may be killed, and the evidence when it may not.
  */
-export function verifyCandidateIdentity(candidate: KillCandidate, read: ReadPidIdentity): IdentityVerdict {
-  const first = read(candidate.pid)
-  const second = read(candidate.pid)
+export async function verifyCandidateIdentity(candidate: KillCandidate, read: ReadPidIdentity): Promise<IdentityVerdict> {
+  const first = await read(candidate.pid)
+  const second = await read(candidate.pid)
   if (!isPidIdentity(first) || !isPidIdentity(second)) {
     const cause = failureCause(!isPidIdentity(first) ? first : second)
     return {
@@ -771,7 +827,7 @@ function defaultKillPid(pid: number): boolean {
  * @param input - tick faces + carried state + seams.
  * @returns the state to carry and what ran.
  */
-export function reclaimKillTick(input: KillTickInput): KillTickResult {
+export async function reclaimKillTick(input: KillTickInput): Promise<KillTickResult> {
   if (input.state.escalated) {
     return { state: input.state, killed: null, escalated: true } // silent after escalation
   }
@@ -824,7 +880,8 @@ export function reclaimKillTick(input: KillTickInput): KillTickResult {
   }
   let target: KillCandidate | undefined
   for (const candidate of auto) {
-    const verdict = verifyCandidateIdentity(candidate, readIdentity)
+    // eslint-disable-next-line no-await-in-loop -- 批3（restart-frame-lag）：逐候选身份双读必须串行让位；硬地板拍的同步冷 spawn 正是被修的 60s 钉，循环内 await 是刻意行为
+    const verdict = await verifyCandidateIdentity(candidate, readIdentity)
     if (verdict.ok) {
       target = candidate
       break
@@ -840,7 +897,8 @@ export function reclaimKillTick(input: KillTickInput): KillTickResult {
       } else {
         // 被定位者再走一遍同一身份闸（verifyCandidateIdentity 本体零改）——过闸才谈杀谁。
         const located: KillCandidate = { ...candidate, pid: hit.locatedPid, sessionId: null }
-        const locatedVerdict = verifyCandidateIdentity(located, readIdentity)
+        // eslint-disable-next-line no-await-in-loop -- 批3：同上——被定位者复闸也逐个让位，串行语义（同源双读）保持不变
+        const locatedVerdict = await verifyCandidateIdentity(located, readIdentity)
         if (locatedVerdict.ok) {
           // 树内 → 杀自账 pid（树杀连带真身，整条作业停掉）；
           // 树外 → 自账 pid 已被复用，杀真身、绝不碰戴着这个号的无辜进程。

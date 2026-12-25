@@ -215,7 +215,7 @@ export interface MemFloorWatcherOptions {
    * 模块内）；测试注入计数缝。执行器（taskkill spawn）也住在 reclaim-kill.ts——
    * 本文件保持零子进程（既有 D 反证 grep 续绿）。
    */
-  killTick?: (input: KillTickInput) => KillTickResult
+  killTick?: (input: KillTickInput) => KillTickResult | Promise<KillTickResult>
   /**
    * freeze-exit-fsm-1203 分期 3 写/读面单源（§6.2/§6.3 终态）: the session-side
    * face both legs write (`freeze` / `setFrozen`) and the 二值读口 both legs
@@ -256,7 +256,7 @@ export class MemFloorWatcher {
   private readonly loadNativeRows?: () => Promise<readonly FreezeRow[]>
   private readonly tier1Path: string | null
   private readonly cancelRunning?: (sessionIds: readonly string[]) => void
-  private readonly killTick: (input: KillTickInput) => KillTickResult
+  private readonly killTick: (input: KillTickInput) => KillTickResult | Promise<KillTickResult>
   /** 会话侧冻结单源 (分期 3): 两腿写面 + 三态读口都走它（§6.2/§6.3 终态）. */
   private readonly freezeSide: FreezeSide
   /**
@@ -265,6 +265,8 @@ export class MemFloorWatcher {
    * below-enter clears it (回线即复位) — no persistence, no batch state (D9).
    */
   private killState: KillState = EMPTY_KILL_STATE
+  /** 批3（restart-frame-lag）：one kill attempt in flight — the next tick yields until it lands. */
+  private killInFlight = false
   /** Refreshed caches read by the default context builder (D15 表 + running). */
   private orderCaches: { pidTable: PidSessionTable; running: ReadonlySet<string> } = {
     pidTable: new Map(),
@@ -446,7 +448,14 @@ export class MemFloorWatcher {
       // 档2 kill (D7 K=3 / D12 每杀回读=下一拍水位 / #4 白名单 / #15 自账池)：
       // armed（档1 信号在 ∧ 持续满轴）与预算判定都在 reclaimKillTick 内——每拍
       // 至多 1 杀，连 3 杀未回进场线 → 停手升级（§5.4 审计留痕）。本文件零 spawn。
-      const kill = this.killTick({
+      // 批3（restart-frame-lag）：kill 缝可返 Promise（身份读异步化，去 60s 钉）——
+      // tick 面仍同步（本文件设计钉：spec pins tick()），Promise 结果脱离拍面落地：
+      // state 在 resolve 后写回、在飞期间后续拍让位（串行化，K 预算不被并发拍打穿）；
+      // 同步 fake 走快路径 = 行为逐字节同旧。
+      if (this.killInFlight) {
+        return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: 'below-enter' })
+      }
+      const outcome = this.killTick({
         free,
         now: at,
         dshHome: this.dshHome,
@@ -460,7 +469,20 @@ export class MemFloorWatcher {
         // 写账 fail-open、不入本文件 spawn 面（本文件仍零子进程）。
         killAuditPath: resolveKillAuditPath(),
       })
-      this.killState = kill.state
+      if (outcome instanceof Promise) {
+        this.killInFlight = true
+        void (async () => {
+          try {
+            this.killState = (await outcome).state
+          } catch {
+            /* killTick 契约 Never throws；即便抛也不动 state（fail-open 同步语义） */
+          } finally {
+            this.killInFlight = false
+          }
+        })()
+      } else {
+        this.killState = outcome.state
+      }
       return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: 'below-enter' })
     }
 

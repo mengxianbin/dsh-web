@@ -140,7 +140,7 @@ function makeTick(f: Fixture, over: Partial<KillTickInput> = {}): KillTickInput 
 }
 
 describe('collectKillPool (自账池, protection #15)', () => {
-  it('merges metrics footprint with history live acquires, alive-filtered and attributed', () => {
+  it('merges metrics footprint with history live acquires, alive-filtered and attributed', async () => {
     const f = makeFixture()
     writeMetrics(f, [
       metric(101, 'pnpm run build', 500, 120_000),
@@ -161,7 +161,7 @@ describe('collectKillPool (自账池, protection #15)', () => {
     expect(pool.find((c) => c.pid === 101)).toMatchObject({ sessionId: 'session-aaa', releaseMB: 500 })
   })
 
-  it('answers an empty pool when no dsh file names a pid — nothing enumerates processes (#15)', () => {
+  it('answers an empty pool when no dsh file names a pid — nothing enumerates processes (#15)', async () => {
     const f = makeFixture()
     // isAlive says yes to everything: a process scan would surface pids here.
     expect(collectKillPool({ dshHome: f.dshHome, env: f.env, now: NOW, isAlive: () => true })).toEqual([])
@@ -169,12 +169,12 @@ describe('collectKillPool (自账池, protection #15)', () => {
 })
 
 describe('reclaimKillTick (档2)', () => {
-  it('kills the auto head once per tick and audits it — the human row is never touched (#4)', () => {
+  it('kills the auto head once per tick and audits it — the human row is never touched (#4)', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000), metric(102, 'git push origin main', 800, 60_000)])
     armSignal(f)
     const killPid = vi.fn(() => true)
-    const result: KillTickResult = reclaimKillTick(makeTick(f, { killPid }))
+    const result: KillTickResult = await reclaimKillTick(makeTick(f, { killPid }))
     expect(result.killed).toBe(101)
     expect(result.state).toEqual({ streak: 1, escalated: false })
     expect(killPid).toHaveBeenCalledTimes(1)
@@ -207,7 +207,7 @@ describe('reclaimKillTick (档2)', () => {
       ? readFileSync(seat, 'utf8').split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as KillAuditRow)
       : []
 
-  it('writes the pending intent row before the executor runs and closes it with an outcome (kill-preaudit-1204)', () => {
+  it('writes the pending intent row before the executor runs and closes it with an outcome (kill-preaudit-1204)', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     armSignal(f)
@@ -217,7 +217,7 @@ describe('reclaimKillTick (档2)', () => {
       atKill = readKillAudit(seat) // 回读：executor 落地时刻账本已有什么
       return true
     })
-    const result = reclaimKillTick(makeTick(f, { killPid, killAuditPath: seat }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, killAuditPath: seat }))
     expect(result.killed).toBe(101)
     // 先写后杀：taskkill 落地时 pending 意图行已在场
     const pendingAtKill = atKill.filter((row) => row.outcome === 'pending' && row.pid === 101)
@@ -237,41 +237,41 @@ describe('reclaimKillTick (档2)', () => {
     expect(rows[killedIdx]).toMatchObject({ actor: 'reclaim-kill', pid: 101, outcome: 'killed' })
   })
 
-  it('a failed kill still leaves the intent row — pending → kill-failed pair (反例: 杀失败零账被破)', () => {
+  it('a failed kill still leaves the intent row — pending → kill-failed pair (反例: 杀失败零账被破)', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     armSignal(f)
     const seat = join(f.dshHome, 'kill-audit.log')
-    const result = reclaimKillTick(makeTick(f, { killPid: () => false, killAuditPath: seat }))
+    const result = await reclaimKillTick(makeTick(f, { killPid: () => false, killAuditPath: seat }))
     expect(result.killed).toBe(101) // 失败照耗预算（语义零改）
     const rows = readKillAudit(seat)
     expect(rows.filter((row) => row.outcome === 'pending')).toHaveLength(1)
     expect(rows.filter((row) => row.outcome === 'kill-failed')).toHaveLength(1)
   })
 
-  it('an unwritable audit seat never blocks the kill (fail-open)', () => {
+  it('an unwritable audit seat never blocks the kill (fail-open)', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     armSignal(f)
     // 父目录不存在 → appendFileSync ENOENT → recordKillIntent/Outcome 吞掉
     const seat = join(f.dshHome, 'no-such-dir', 'kill-audit.log')
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, { killPid, killAuditPath: seat }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, killAuditPath: seat }))
     expect(result.killed).toBe(101)
     expect(killPid).toHaveBeenCalledTimes(1)
     expect(existsSync(seat)).toBe(false)
   })
 
-  it('no seat passed → zero kill-audit writes (tests stay write-free by default)', () => {
+  it('no seat passed → zero kill-audit writes (tests stay write-free by default)', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     armSignal(f)
     const seat = join(f.dshHome, 'kill-audit.log')
-    reclaimKillTick(makeTick(f, { killPid: () => true, killAuditPath: null }))
+    await reclaimKillTick(makeTick(f, { killPid: () => true, killAuditPath: null }))
     expect(existsSync(seat)).toBe(false)
   })
 
-  it('three kills with no recovery → the 4th tick stops and escalates (D7 · acceptance ④)', () => {
+  it('three kills with no recovery → the 4th tick stops and escalates (D7 · acceptance ④)', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000), metric(102, 'git push origin main', 800, 60_000)])
     appendHistory(f, [acquire(103, 'vitest run tests/foo.spec.ts', 60_000)])
@@ -286,16 +286,16 @@ describe('reclaimKillTick (档2)', () => {
     })
     const isAlive = (pid: number): boolean => !dead.has(pid)
 
-    const t1 = reclaimKillTick(makeTick(f, { killPid, isAlive }))
+    const t1 = await reclaimKillTick(makeTick(f, { killPid, isAlive }))
     expect(t1).toMatchObject({ killed: 101, state: { streak: 1, escalated: false } })
-    const t2 = reclaimKillTick(makeTick(f, { killPid, isAlive, state: t1.state }))
+    const t2 = await reclaimKillTick(makeTick(f, { killPid, isAlive, state: t1.state }))
     expect(t2).toMatchObject({ killed: 103, state: { streak: 2, escalated: false } })
-    const t3 = reclaimKillTick(makeTick(f, { killPid, isAlive, state: t2.state }))
+    const t3 = await reclaimKillTick(makeTick(f, { killPid, isAlive, state: t2.state }))
     expect(t3).toMatchObject({ killed: 103, state: { streak: 3, escalated: false } })
     // 4th below-enter observation still < enter line = 水位未回 evidence → stop.
-    const t4 = reclaimKillTick(makeTick(f, { killPid, isAlive, state: t3.state }))
+    const t4 = await reclaimKillTick(makeTick(f, { killPid, isAlive, state: t3.state }))
     expect(t4).toMatchObject({ killed: null, escalated: true, state: { streak: KILL_BUDGET, escalated: true } })
-    const t5 = reclaimKillTick(makeTick(f, { killPid, isAlive, state: t4.state }))
+    const t5 = await reclaimKillTick(makeTick(f, { killPid, isAlive, state: t4.state }))
     expect(t5).toMatchObject({ killed: null, escalated: true })
     expect(killPid).toHaveBeenCalledTimes(3) // no 4th attempt — 停手归人
 
@@ -305,78 +305,78 @@ describe('reclaimKillTick (档2)', () => {
     expect(audit.find((entry) => entry.action === 'escalate')).toMatchObject({ reason: 'mem-reclaim:hard-floor', tier: 'tier2-kill' })
   })
 
-  it('does not arm without the tier1 signal (档1 已生效是档2 的前置)', () => {
+  it('does not arm without the tier1 signal (档1 已生效是档2 的前置)', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, { killPid })) // signal file never written
+    const result = await reclaimKillTick(makeTick(f, { killPid })) // signal file never written
     expect(result).toEqual({ state: EMPTY_KILL_STATE, killed: null, escalated: false })
     expect(killPid).not.toHaveBeenCalled()
     expect(readAudit(f)).toEqual([])
   })
 
-  it('does not arm before the time axis holds (D12 与冻结同轴)', () => {
+  it('does not arm before the time axis holds (D12 与冻结同轴)', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     armSignal(f)
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, { killPid, zoneHeldMs: 10_000 }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, zoneHeldMs: 10_000 }))
     expect(result.killed).toBeNull()
     expect(killPid).not.toHaveBeenCalled()
   })
 
-  it('crossing back ≥ enter line resets the budget (回线即复位)', () => {
+  it('crossing back ≥ enter line resets the budget (回线即复位)', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     armSignal(f)
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, { killPid, free: 900 * MB, state: { streak: 2, escalated: false } }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, free: 900 * MB, state: { streak: 2, escalated: false } }))
     expect(result).toEqual({ state: EMPTY_KILL_STATE, killed: null, escalated: false })
     expect(killPid).not.toHaveBeenCalled()
     expect(readAudit(f)).toEqual([])
   })
 
-  it('stays silent once escalated (no audit spam, no attempts)', () => {
+  it('stays silent once escalated (no audit spam, no attempts)', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     armSignal(f)
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, { killPid, state: { streak: KILL_BUDGET, escalated: true } }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, state: { streak: KILL_BUDGET, escalated: true } }))
     expect(result).toEqual({ state: { streak: KILL_BUDGET, escalated: true }, killed: null, escalated: true })
     expect(killPid).not.toHaveBeenCalled()
     expect(readAudit(f)).toEqual([])
   })
 
-  it('a human-only pool never gets killed (#4)', () => {
+  it('a human-only pool never gets killed (#4)', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(102, 'git push origin main', 800, 60_000), metric(105, 'gh pr create --fill', 400, 30_000)])
     armSignal(f)
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, { killPid }))
+    const result = await reclaimKillTick(makeTick(f, { killPid }))
     expect(result).toEqual({ state: EMPTY_KILL_STATE, killed: null, escalated: false })
     expect(killPid).not.toHaveBeenCalled()
     expect(readAudit(f)).toEqual([]) // no attempt → budget untouched, no line
   })
 
-  it('falls to the next candidate when the head pid is already dead', () => {
+  it('falls to the next candidate when the head pid is already dead', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000), metric(104, 'pnpm run typecheck', 300, 10_000)])
     armSignal(f)
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, { killPid, isAlive: (pid) => pid === 104 }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, isAlive: (pid) => pid === 104 }))
     expect(result.killed).toBe(104)
     expect(killPid).toHaveBeenCalledWith(104)
   })
 })
 
 describe('身份闸 kill-pool-identity-1204（creation 同源复读 + cmdline 快照核对）', () => {
-  it('正常存活：两读同源一致、cmdline 快照命中 → 照杀（每候选恰读 2 次、零留痕）', () => {
+  it('正常存活：两读同源一致、cmdline 快照命中 → 照杀（每候选恰读 2 次、零留痕）', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     armSignal(f)
     const killPid = vi.fn(() => true)
     const readIdentity = vi.fn(makeReadIdentity(f))
-    const result = reclaimKillTick(makeTick(f, { killPid, readIdentity }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, readIdentity }))
     expect(result).toMatchObject({ killed: 101, state: { streak: 1, escalated: false } })
     expect(killPid).toHaveBeenCalledWith(101)
     expect(readIdentity).toHaveBeenCalledTimes(2) // creation 同源复读 = 一候选两读
@@ -384,7 +384,7 @@ describe('身份闸 kill-pool-identity-1204（creation 同源复读 + cmdline �
     expect(readAudit(f).filter((entry) => entry.action === 'skip-mismatch')).toHaveLength(0)
   })
 
-  it('pid 复用夹具（creation 两读不等）→ 剔出池 + skip-mismatch 留痕，不杀（误杀回归）', () => {
+  it('pid 复用夹具（creation 两读不等）→ 剔出池 + skip-mismatch 留痕，不杀（误杀回归）', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 800, 60_000), metric(104, 'pnpm run typecheck', 300, 10_000)])
     armSignal(f)
@@ -399,7 +399,7 @@ describe('身份闸 kill-pool-identity-1204（creation 同源复读 + cmdline �
       return { ...live, creationFt: reads % 2 === 1 ? live.creationFt + 4096 : live.creationFt, source: 'fixture' }
     }
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, { killPid, readIdentity }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, readIdentity }))
     expect(result.killed).toBe(104) // 101 被剔，顺位落到 104
     expect(killPid).not.toHaveBeenCalledWith(101)
     const skips = readAudit(f).filter((entry) => entry.action === 'skip-mismatch')
@@ -408,14 +408,14 @@ describe('身份闸 kill-pool-identity-1204（creation 同源复读 + cmdline �
     expect(String(skips[0].detail)).toContain('creation 复读不等')
   })
 
-  it('pid 复用夹具（自账记的是构建、现进程已是别人，34624 形）→ cmdline 快照不符不杀', () => {
+  it('pid 复用夹具（自账记的是构建、现进程已是别人，34624 形）→ cmdline 快照不符不杀', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'tsc -b tsconfig.client.json', 900, 60_000), metric(104, 'pnpm run build', 400, 60_000)])
     // pid 复用后的现实：cmdline 已是无关进程，creation 却在两次读里一致
     f.live.set(101, { creationFt: FT(101) + 7, cmdline: 'C:\\Windows\\System32\\OpenConsole.exe' })
     armSignal(f)
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, { killPid }))
+    const result = await reclaimKillTick(makeTick(f, { killPid }))
     expect(result.killed).toBe(104)
     expect(killPid).not.toHaveBeenCalledWith(101)
     const skips = readAudit(f).filter((entry) => entry.action === 'skip-mismatch')
@@ -425,12 +425,12 @@ describe('身份闸 kill-pool-identity-1204（creation 同源复读 + cmdline �
     expect(String(skips[0].detail)).toContain('live=C:\\Windows\\System32\\OpenConsole.exe')
   })
 
-  it('identity 读不到 = fail-closed：不杀、不耗预算、留痕 identity-unreadable', () => {
+  it('identity 读不到 = fail-closed：不杀、不耗预算、留痕 identity-unreadable', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     armSignal(f)
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, { killPid, readIdentity: () => null, state: { streak: 2, escalated: false } }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, readIdentity: () => null, state: { streak: 2, escalated: false } }))
     expect(result).toEqual({ state: { streak: 2, escalated: false }, killed: null, escalated: false }) // 预算不动
     expect(killPid).not.toHaveBeenCalled()
     const skips = readAudit(f).filter((entry) => entry.action === 'skip-mismatch')
@@ -438,7 +438,7 @@ describe('身份闸 kill-pool-identity-1204（creation 同源复读 + cmdline �
     expect(String(skips[0].detail)).toContain('creation 读不到')
   })
 
-  it('两读不同源（source 漂）= creation 复读不可信 → 剔池不杀', () => {
+  it('两读不同源（source 漂）= creation 复读不可信 → 剔池不杀', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     armSignal(f)
@@ -450,13 +450,13 @@ describe('身份闸 kill-pool-identity-1204（creation 同源复读 + cmdline �
       if (live === undefined) return null
       return { ...live, source: sources[Math.min(reads++, sources.length - 1)] }
     }
-    const result = reclaimKillTick(makeTick(f, { killPid, readIdentity }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, readIdentity }))
     expect(result.killed).toBeNull()
     expect(killPid).not.toHaveBeenCalled()
     expect(String(readAudit(f).find((entry) => entry.action === 'skip-mismatch')?.detail)).toContain('两读不同源')
   })
 
-  it('池准入面不因身份闸变形：collectKillPool 仍只按自账 + isAlive 出池，身份核在杀前', () => {
+  it('池准入面不因身份闸变形：collectKillPool 仍只按自账 + isAlive 出池，身份核在杀前', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     f.live.set(101, { creationFt: FT(101) + 7, cmdline: 'C:\\Windows\\System32\\OpenConsole.exe' }) // 身份不符
@@ -464,11 +464,11 @@ describe('身份闸 kill-pool-identity-1204（creation 同源复读 + cmdline �
     expect(pool.map((candidate) => candidate.pid)).toEqual([101])
     armSignal(f)
     const killPid = vi.fn(() => true)
-    expect(reclaimKillTick(makeTick(f, { killPid })).killed).toBeNull() // 但杀前被剔
+    expect((await reclaimKillTick(makeTick(f, { killPid }))).killed).toBeNull() // 但杀前被剔
     expect(killPid).not.toHaveBeenCalled()
   })
 
-  it('cmdline 快照核对：节点头匹配放行正常行，无快照/读不到 → 不放行', () => {
+  it('cmdline 快照核对：节点头匹配放行正常行，无快照/读不到 → 不放行', async () => {
     expect(cmdlineSnapshotMatches('tsc -b tsconfig.client.json round 1', 'C:\\node.exe C:\\tsc.js -b tsconfig.client.json')).toBe(true)
     expect(cmdlineSnapshotMatches('pnpm run build', 'C:\\Program Files\\nodejs\\pnpm.CMD run build')).toBe(true)
     expect(cmdlineSnapshotMatches('pnpm run build', 'C:\\Windows\\System32\\OpenConsole.exe')).toBe(false)
@@ -476,8 +476,8 @@ describe('身份闸 kill-pool-identity-1204（creation 同源复读 + cmdline �
     expect(cmdlineSnapshotMatches('pnpm run build', '')).toBe(false) // 读不到 live cmdline
   })
 
-  it('verifyCandidateIdentity 读不到 → identity-unreadable（fail-closed 不杀）', () => {
-    const verdict = verifyCandidateIdentity(
+  it('verifyCandidateIdentity 读不到 → identity-unreadable（fail-closed 不杀）', async () => {
+    const verdict = await verifyCandidateIdentity(
       { pid: 101, sessionId: null, cmd: 'pnpm run build', releaseMB: 100, heldMs: 1000 },
       () => null,
     )
@@ -493,7 +493,7 @@ describe('B 类重定位 reclaim-skipmismatch-1208（重定位后再过同一身
   const TSC_BODY = 'D:\\Programs\\nodejs\\node.exe C:\\node_modules\\typescript\\bin\\tsc -b tsconfig.host.json'
   const INNOCENT = 'C:\\Windows\\System32\\git.exe push fork master:dsh-local'
 
-  it('活着但快照不符（子步骤标签 vs 作业根进程）→ 重定位到树内真身 → 杀自账根，零 skip 留痕', () => {
+  it('活着但快照不符（子步骤标签 vs 作业根进程）→ 重定位到树内真身 → 杀自账根，零 skip 留痕', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'tsc -b tsconfig.host.json', 900, 60_000)])
     f.live.set(101, { creationFt: FT(101), cmdline: ORCHESTRATOR }) // 快照对不上（B 类形态）
@@ -504,7 +504,7 @@ describe('B 类重定位 reclaim-skipmismatch-1208（重定位后再过同一身
       { pid: 101, ppid: 0, cmdline: ORCHESTRATOR },
       { pid: 200, ppid: 101, cmdline: TSC_BODY },
     ])
-    const result = reclaimKillTick(makeTick(f, { killPid, listProcesses }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, listProcesses }))
     // 杀自账 pid（树杀连带 4.3GB 真身），不是只杀子进程、更不是丢弃
     expect(result).toMatchObject({ killed: 101, state: { streak: 1, escalated: false } })
     expect(killPid).toHaveBeenCalledTimes(1)
@@ -514,7 +514,7 @@ describe('B 类重定位 reclaim-skipmismatch-1208（重定位后再过同一身
     expect(String(readAudit(f)[0].detail)).toContain('cmd=tsc -b tsconfig.host.json')
   })
 
-  it('pid 复用 → 按 cmd 找真身：杀被定位的真身，戴着号的无辜进程零接触', () => {
+  it('pid 复用 → 按 cmd 找真身：杀被定位的真身，戴着号的无辜进程零接触', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build:stage-aggregate', 1200, 60_000)])
     f.live.set(101, { creationFt: FT(101) + 7, cmdline: INNOCENT }) // 自账 pid 已换主
@@ -525,7 +525,7 @@ describe('B 类重定位 reclaim-skipmismatch-1208（重定位后再过同一身
       { pid: 101, ppid: 0, cmdline: INNOCENT },
       { pid: 300, ppid: 55, cmdline: 'C:\\Windows\\System32\\cmd.exe /d /s /c "pnpm run build:stage-aggregate"' },
     ])
-    const result = reclaimKillTick(makeTick(f, { killPid, listProcesses }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, listProcesses }))
     expect(result.killed).toBe(300)
     expect(killPid).toHaveBeenCalledTimes(1)
     expect(killPid).toHaveBeenCalledWith(300)
@@ -536,14 +536,14 @@ describe('B 类重定位 reclaim-skipmismatch-1208（重定位后再过同一身
     expect(String(audit[0].detail)).toContain('cmd=pnpm run build:stage-aggregate')
   })
 
-  it('A 类（真身已死）→ 重定位 miss → 仍 skip 不误杀，顺位落到下一候选', () => {
+  it('A 类（真身已死）→ 重定位 miss → 仍 skip 不误杀，顺位落到下一候选', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'tsc -b tsconfig.split.client.18.json', 900, 60_000), metric(104, 'pnpm run build', 400, 60_000)])
     f.live.set(101, { creationFt: FT(101) + 7, cmdline: INNOCENT }) // 12-05 的 tsc 早死，pid 被 git 复用
     armSignal(f)
     const killPid = vi.fn(() => true)
     const listProcesses = vi.fn((): readonly ProcessRow[] => [{ pid: 101, ppid: 0, cmdline: INNOCENT }])
-    const result = reclaimKillTick(makeTick(f, { killPid, listProcesses }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, listProcesses }))
     expect(result.killed).toBe(104)
     expect(killPid).not.toHaveBeenCalledWith(101)
     const skips = readAudit(f).filter((entry) => entry.action === 'skip-mismatch')
@@ -552,7 +552,7 @@ describe('B 类重定位 reclaim-skipmismatch-1208（重定位后再过同一身
     expect(String(skips[0].detail)).toContain('relocate=miss') // 真身不在场 = A 类，skip 正确
   })
 
-  it('安全不回退：重定位到的真身过不了身份闸（creation 两读不等）→ 依旧不杀', () => {
+  it('安全不回退：重定位到的真身过不了身份闸（creation 两读不等）→ 依旧不杀', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'tsc -b tsconfig.host.json', 900, 60_000), metric(104, 'pnpm run build', 400, 60_000)])
     f.live.set(101, { creationFt: FT(101), cmdline: ORCHESTRATOR })
@@ -571,7 +571,7 @@ describe('B 类重定位 reclaim-skipmismatch-1208（重定位后再过同一身
       { pid: 101, ppid: 0, cmdline: ORCHESTRATOR },
       { pid: 200, ppid: 101, cmdline: TSC_BODY },
     ])
-    const result = reclaimKillTick(makeTick(f, { killPid, readIdentity, listProcesses }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, readIdentity, listProcesses }))
     expect(result.killed).toBe(104) // 顺位落到闸外候选，101/200 都不杀
     expect(killPid).not.toHaveBeenCalledWith(101)
     expect(killPid).not.toHaveBeenCalledWith(200)
@@ -580,17 +580,17 @@ describe('B 类重定位 reclaim-skipmismatch-1208（重定位后再过同一身
     expect(String(skips[0].detail)).toContain('relocate=gate-refused(creation-mismatch)')
   })
 
-  it('进程表只在 cmdline-mismatch / identity-unreadable 时才读：正常拍零成本（可用性①②读数）', () => {
+  it('进程表只在 cmdline-mismatch / identity-unreadable 时才读：正常拍零成本（可用性①②读数）', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     armSignal(f)
     const listProcesses = vi.fn((): readonly ProcessRow[] => [])
-    const result = reclaimKillTick(makeTick(f, { killPid: () => true, listProcesses }))
+    const result = await reclaimKillTick(makeTick(f, { killPid: () => true, listProcesses }))
     expect(result.killed).toBe(101)
     expect(listProcesses).not.toHaveBeenCalled()
   })
 
-  it('重定位只认最强腿（全句包含）：head 子串撞车一律拒 → 漏杀不误杀', () => {
+  it('重定位只认最强腿（全句包含）：head 子串撞车一律拒 → 漏杀不误杀', async () => {
     // 身份闸的弱腿会放行（head=node 命中任意 node 行 / head=tsc 命中 tsconfig），
     // 但重定位可能把执行目标换成一个 dsh 账上没有的 pid → 只认全句包含。
     expect(cmdlineSnapshotMatches('node ./node_modules/vitest/vitest.mjs run foo.spec.ts', 'C:\\node.exe server.js --port 3080')).toBe(true)
@@ -610,7 +610,7 @@ describe('B 类重定位 reclaim-skipmismatch-1208（重定位后再过同一身
     )).toMatchObject({ killPid: 9, locatedPid: 9, inTree: false })
   })
 
-  it('relocateRecordedTarget：树内命中优先（杀自账根）、树外命中取真身、无命中返回 null', () => {
+  it('relocateRecordedTarget：树内命中优先（杀自账根）、树外命中取真身、无命中返回 null', async () => {
     const candidate = { pid: 101, sessionId: null, cmd: 'tsc -b tsconfig.host.json', releaseMB: 900, heldMs: 1000 }
     const rows: ProcessRow[] = [
       { pid: 101, ppid: 0, cmdline: ORCHESTRATOR },
@@ -636,7 +636,7 @@ describe('B 类重定位 reclaim-skipmismatch-1208（重定位后再过同一身
  * 事件 = waiting / tier1-hold」的正排队证据；live（正持有）与尾内查无照旧。
  */
 describe('排队中候选不入池（auto-repair linked-build 4b6c0d881 · 2026-12-17）', () => {
-  it('metrics 行 pid 最近事件 = waiting → 不准入池（排队树已解体，陈旧峰值非现值）', () => {
+  it('metrics 行 pid 最近事件 = waiting → 不准入池（排队树已解体，陈旧峰值非现值）', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(5820, 'pnpm run build:stage-packages', 1857.8, 52_684)])
     appendHistory(f, [
@@ -648,7 +648,7 @@ describe('排队中候选不入池（auto-repair linked-build 4b6c0d881 · 2026-
     expect(pool).toEqual([])
   })
 
-  it('最近事件 = tier1-hold（软地板排队信号）→ 同样不准入', () => {
+  it('最近事件 = tier1-hold（软地板排队信号）→ 同样不准入', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(5820, 'pnpm run build:stage-packages', 1857.8, 52_684)])
     appendHistory(f, [
@@ -660,7 +660,7 @@ describe('排队中候选不入池（auto-repair linked-build 4b6c0d881 · 2026-
     expect(pool).toEqual([])
   })
 
-  it('最近事件 = release（无排队证据）→ 照旧准入（谓词只认正证据、不缩面）', () => {
+  it('最近事件 = release（无排队证据）→ 照旧准入（谓词只认正证据、不缩面）', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     appendHistory(f, [acquire(101, 'pnpm run build', 180_000), release(101)])
@@ -669,14 +669,14 @@ describe('排队中候选不入池（auto-repair linked-build 4b6c0d881 · 2026-
     expect(pool.find((c) => c.pid === 101)).toMatchObject({ releaseMB: 500, heldMs: 120_000 })
   })
 
-  it('history 尾查无该 pid（滚出尾）→ 照旧准入（保守，不因缺证据缩面）', () => {
+  it('history 尾查无该 pid（滚出尾）→ 照旧准入（保守，不因缺证据缩面）', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     const pool = collectKillPool({ dshHome: f.dshHome, env: f.env, now: NOW, isAlive: () => true })
     expect(pool.map((c) => c.pid)).toEqual([101])
   })
 
-  it('live 持有者（acquire 未 release）→ 照旧准入（树已装配 = 真回收面）', () => {
+  it('live 持有者（acquire 未 release）→ 照旧准入（树已装配 = 真回收面）', async () => {
     const f = makeFixture()
     appendHistory(f, [acquire(8816, 'scripts/build.ts --scope typecheck', 300_000)])
     const pool = collectKillPool({ dshHome: f.dshHome, env: f.env, now: NOW, isAlive: () => true })
@@ -684,7 +684,7 @@ describe('排队中候选不入池（auto-repair linked-build 4b6c0d881 · 2026-
     expect(pool.find((c) => c.pid === 8816)).toMatchObject({ releaseMB: 0, heldMs: 300_000 }) // 无 metrics 行 → 0 → 垫底（既有 safe direction）
   })
 
-  it('事故形回归：queued 大峰(1857.8) + live 无峰(0) → 杀 live、queued 零接触', () => {
+  it('事故形回归：queued 大峰(1857.8) + live 无峰(0) → 杀 live、queued 零接触', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(5820, 'pnpm run build:stage-packages', 1857.8, 52_684)])
     appendHistory(f, [
@@ -695,7 +695,7 @@ describe('排队中候选不入池（auto-repair linked-build 4b6c0d881 · 2026-
     ])
     armSignal(f)
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, { killPid }))
+    const result = await reclaimKillTick(makeTick(f, { killPid }))
     expect(result.killed).toBe(8816)
     expect(killPid).toHaveBeenCalledTimes(1)
     expect(killPid).toHaveBeenCalledWith(8816)
@@ -722,7 +722,7 @@ describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 
   const ORCHESTRATOR = 'D:\\Programs\\nodejs\\node.exe --require tsx\\dist\\preflight.cjs scripts/build.ts --scope typecheck'
   const TSC_BODY = 'D:\\Programs\\nodejs\\node.exe C:\\node_modules\\typescript\\bin\\tsc -b tsconfig.host.json'
 
-  it('B 类夹具（活着但快照不符 · 整句拼不上）→ 放宽匹配重定位到树内真身 → 杀自账根、零 skip 留痕', () => {
+  it('B 类夹具（活着但快照不符 · 整句拼不上）→ 放宽匹配重定位到树内真身 → 杀自账根、零 skip 留痕', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, REC, 1400, 60_000)])
     f.live.set(101, { creationFt: FT(101), cmdline: ROOT_WRAPPER }) // 包装壳快照对不上（B 类形态）
@@ -733,7 +733,7 @@ describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 
       { pid: 101, ppid: 0, cmdline: ROOT_WRAPPER },
       { pid: 200, ppid: 101, cmdline: VITEST_BODY },
     ])
-    const result = reclaimKillTick(makeTick(f, { killPid, listProcesses }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, listProcesses }))
     expect(result).toMatchObject({ killed: 101, state: { streak: 1, escalated: false } })
     expect(killPid).toHaveBeenCalledTimes(1)
     expect(killPid).toHaveBeenCalledWith(101) // 树杀连带真身
@@ -741,7 +741,7 @@ describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 
     expect(String(readAudit(f)[0]?.detail)).toContain('cmd=vitest run') // 保留：审计仍是自账 cmd
   })
 
-  it('B 放宽不撤闸：放宽定位到的真身过不了身份闸（creation 两读不等）→ 依旧不杀', () => {
+  it('B 放宽不撤闸：放宽定位到的真身过不了身份闸（creation 两读不等）→ 依旧不杀', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, REC, 1400, 60_000)])
     f.live.set(101, { creationFt: FT(101), cmdline: ROOT_WRAPPER })
@@ -761,7 +761,7 @@ describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 
       { pid: 101, ppid: 0, cmdline: ROOT_WRAPPER },
       { pid: 200, ppid: 101, cmdline: VITEST_BODY },
     ])
-    const result = reclaimKillTick(makeTick(f, { killPid, readIdentity, listProcesses }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, readIdentity, listProcesses }))
     expect(result.killed).toBeNull()
     expect(killPid).not.toHaveBeenCalled()
     const skips = readAudit(f).filter((entry) => entry.action === 'skip-mismatch')
@@ -769,7 +769,7 @@ describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 
     expect(String(skips[0].detail)).toContain('relocate=gate-refused(creation-mismatch)')
   })
 
-  it('B 放宽有边界：无路径型参数的标签不放宽（head 撞车仍拒）→ relocate=null 漏杀不误杀', () => {
+  it('B 放宽有边界：无路径型参数的标签不放宽（head 撞车仍拒）→ relocate=null 漏杀不误杀', async () => {
     const candidate = { pid: 101, sessionId: null, cmd: 'pnpm run build', releaseMB: 900, heldMs: 1000 }
     expect(relocateRecordedTarget(
       candidate,
@@ -782,12 +782,12 @@ describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 
     )).toMatchObject({ locatedPid: 9, inTree: false })
   })
 
-  it('C0 遥测夹具：identity 读不到的分桶 cause 进 detail（仍 fail-closed 不杀、预算不动）', () => {
+  it('C0 遥测夹具：identity 读不到的分桶 cause 进 detail（仍 fail-closed 不杀、预算不动）', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'pnpm run build', 500, 120_000)])
     armSignal(f)
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, {
+    const result = await reclaimKillTick(makeTick(f, {
       killPid,
       readIdentity: () => ({ cause: 'timeout' }),
       listProcesses: () => [],
@@ -802,7 +802,7 @@ describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 
     expect(String(skips[0].detail)).toContain('relocate=miss') // 表读不到 = 维持原 skip
   })
 
-  it('interpretIdentitySpawn 分桶（纯函数，零子进程）：五种 null 因各归各桶', () => {
+  it('interpretIdentitySpawn 分桶（纯函数，零子进程）：五种 null 因各归各桶', async () => {
     expect(interpretIdentitySpawn(0, null, '')).toEqual({ cause: 'no-process' })
     expect(interpretIdentitySpawn(0, null, '  \n')).toEqual({ cause: 'no-process' })
     const timedOut = Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' })
@@ -815,7 +815,7 @@ describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 
       .toEqual({ creationFt: 123, cmdline: 'tsc -b x', source: 'win32-cim' })
   })
 
-  it('C1 降级闸：creation 读不到 → cmd 整句最严匹配 ∧ 树内双闸成立 → 杀自账 pid（树杀连带真身）', () => {
+  it('C1 降级闸：creation 读不到 → cmd 整句最严匹配 ∧ 树内双闸成立 → 杀自账 pid（树杀连带真身）', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'tsc -b tsconfig.host.json', 4300, 60_000)])
     armSignal(f)
@@ -824,7 +824,7 @@ describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 
       { pid: 101, ppid: 0, cmdline: ORCHESTRATOR },
       { pid: 200, ppid: 101, cmdline: TSC_BODY },
     ])
-    const result = reclaimKillTick(makeTick(f, {
+    const result = await reclaimKillTick(makeTick(f, {
       killPid,
       readIdentity: () => ({ cause: 'timeout' }), // 身份读全挂（C0 分桶面）
       listProcesses,
@@ -836,12 +836,12 @@ describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 
     expect(String(readAudit(f)[0]?.detail)).toContain('cmd=tsc -b tsconfig.host.json')
   })
 
-  it('C1 fail-closed 保留（A 形）：身份读不到且表里无整句真身 → relocate=miss 仍 skip 不杀', () => {
+  it('C1 fail-closed 保留（A 形）：身份读不到且表里无整句真身 → relocate=miss 仍 skip 不杀', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'tsc -b tsconfig.host.json', 4300, 60_000), metric(104, 'pnpm run build', 400, 60_000)])
     armSignal(f)
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, {
+    const result = await reclaimKillTick(makeTick(f, {
       killPid,
       readIdentity: (pid) => (pid === 101 ? null : (f.live.get(pid) === undefined ? null : { ...f.live.get(pid)!, source: 'fixture' })),
       listProcesses: () => [{ pid: 101, ppid: 0, cmdline: INNOCENT }], // 真身已死、号被 git 复用
@@ -854,12 +854,12 @@ describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 
     expect(String(skips[0].detail)).toContain('relocate=miss')
   })
 
-  it('C1 第二把钥匙：整句命中但在自账 pid 树外（号被复用）→ relocate=out-of-tree 依旧不杀', () => {
+  it('C1 第二把钥匙：整句命中但在自账 pid 树外（号被复用）→ relocate=out-of-tree 依旧不杀', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'tsc -b tsconfig.host.json', 4300, 60_000)])
     armSignal(f)
     const killPid = vi.fn(() => true)
-    const result = reclaimKillTick(makeTick(f, {
+    const result = await reclaimKillTick(makeTick(f, {
       killPid,
       readIdentity: () => ({ cause: 'no-process' }),
       listProcesses: () => [
@@ -874,7 +874,7 @@ describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 
     expect(String(skips[0].detail)).toContain('relocate=out-of-tree')
   })
 
-  it('C 降级不吞 creation-mismatch：pid 换主面照旧 fail-closed，不进降级腿', () => {
+  it('C 降级不吞 creation-mismatch：pid 换主面照旧 fail-closed，不进降级腿', async () => {
     const f = makeFixture()
     writeMetrics(f, [metric(101, 'tsc -b tsconfig.host.json', 900, 60_000)])
     armSignal(f)
@@ -888,7 +888,7 @@ describe('B/C 修 reclaim-skipmismatch-recur-1217（放宽定位 + cause 遥测 
     }
     const killPid = vi.fn(() => true)
     const listProcesses = vi.fn((): readonly ProcessRow[] => [{ pid: 101, ppid: 0, cmdline: TSC_BODY }])
-    const result = reclaimKillTick(makeTick(f, { killPid, readIdentity, listProcesses }))
+    const result = await reclaimKillTick(makeTick(f, { killPid, readIdentity, listProcesses }))
     expect(result.killed).toBeNull()
     expect(killPid).not.toHaveBeenCalled()
     expect(listProcesses).not.toHaveBeenCalled() // creation-mismatch 不碰进程表（不重定位、不降级）
