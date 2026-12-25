@@ -176,8 +176,25 @@ export const REVIVE_CODES: ReadonlySet<string> = new Set([
 export const CONTENT_FILTER_RE = /\bcontent_filter\b/i
 
 /**
+ * Message-level repetition-truncation signature (degrade-expand-1225 分期3
+ * 甲案): the harness folds a provider `repetition_truncation` finish into
+ * `PI_AI_ERROR` exactly like content_filter — the finish_reason only
+ * survives in the message (`Provider finish_reason: repetition_truncation`)
+ * under the catch-all. A match under that catch-all refines the code to
+ * `repetition_truncation` (the finish_reason verbatim, same shape as
+ * content_filter), so the death becomes statable: the coarse bucket is what
+ * selflearn parks out of the statistics (its `NON_STAT_CODES`), which kept
+ * 拍板⑭'s n≥10 ∧ rate≥0.55 auto-admission from ever seeing this cause.
+ * This opens step ① only — classification, the ruled lists, and the
+ * admission ring stay untouched and take over from here.
+ */
+export const REPETITION_TRUNCATION_RE = /\brepetition_truncation\b/i
+
+/**
  * Refine a raw harness failure code with its message (2026-11-08 admission
- * ruling): `PI_AI_ERROR` + a content_filter message → `content_filter`.
+ * ruling): `PI_AI_ERROR` + a content_filter message → `content_filter`;
+ * `PI_AI_ERROR` + a repetition_truncation message → `repetition_truncation`
+ * (degrade-expand-1225 分期3 甲案).
  * Classification stays entirely in the ruled lists — this only decides
  * which code they see.
  * @param code - the harness failure code.
@@ -186,7 +203,9 @@ export const CONTENT_FILTER_RE = /\bcontent_filter\b/i
  */
 export function refineFailureCode(code: string, message: string | undefined): string {
   if (code !== 'PI_AI_ERROR') return code
-  return message !== undefined && CONTENT_FILTER_RE.test(message) ? 'content_filter' : code
+  if (message === undefined) return code
+  if (CONTENT_FILTER_RE.test(message)) return 'content_filter'
+  return REPETITION_TRUNCATION_RE.test(message) ? 'repetition_truncation' : code
 }
 
 /**

@@ -14,6 +14,7 @@ import {
   refineFailureCode,
   resolveConfig,
 } from '../src/config.ts'
+import { SelfLearn } from '../src/selflearn.ts'
 import { HEARTBEAT_DEFAULT_PATH, STALL_HEARTBEAT_GRACE_MS, STALL_TURN_OPEN_MS } from '../src/stall.ts'
 
 /** The stall block an unconfigured resolve lands on (watchdog-parity defaults). */
@@ -219,7 +220,7 @@ describe('classifyFailure', () => {
     // The harness folds a provider content_filter stop into PI_AI_ERROR; the
     // message is the only surviving witness.
     expect(refineFailureCode('PI_AI_ERROR', 'Provider finish_reason: content_filter')).toBe('content_filter')
-    expect(refineFailureCode('PI_AI_ERROR', 'Provider finish_reason: repetition_truncation')).toBe('PI_AI_ERROR')
+    expect(refineFailureCode('PI_AI_ERROR', 'Provider finish_reason: repetition_truncation')).toBe('repetition_truncation')
     expect(refineFailureCode('PI_AI_ERROR', 'pi-ai stream ended pending')).toBe('PI_AI_ERROR')
     expect(refineFailureCode('PI_AI_ERROR', undefined)).toBe('PI_AI_ERROR')
     // Only the catch-all is refined: real codes keep their own classification.
@@ -227,6 +228,26 @@ describe('classifyFailure', () => {
     expect(refineFailureCode('TRANSPORT', 'other side closed content_filter')).toBe('TRANSPORT')
     // The refined code classifies revive through the ruled list.
     expect(classifyFailure(refineFailureCode('PI_AI_ERROR', 'Provider finish_reason: content_filter'))).toBe('revive')
+  })
+
+  it('refines repetition_truncation into a statable fine code the learner can count (degrade-expand-1225 分期3 甲案)', () => {
+    const refined = refineFailureCode('PI_AI_ERROR', 'Provider finish_reason: repetition_truncation')
+    expect(refined).toBe('repetition_truncation')
+    // 细码 → 可统计：feed the refined code through the selflearn public entry
+    // (onFailure/onSuccess) — the sample is recorded and decided, while the
+    // coarse bucket stays parked out of the statistics (NON_STAT_CODES).
+    const T0 = 1_760_000_000_000
+    const learner = new SelfLearn({ classOf: classifyFailure })
+    learner.onFailure(refined, 's1', T0)
+    learner.onSuccess('s1', T0 + 1_000)
+    learner.onFailure('PI_AI_ERROR', 's2', T0)
+    learner.onSuccess('s2', T0 + 1_000)
+    const codes = learner.snapshot(T0 + 2_000).codes
+    expect(codes.find((entry) => entry.code === 'repetition_truncation')).toMatchObject({ n: 1, recovered: 1 })
+    expect(codes.find((entry) => entry.code === 'PI_AI_ERROR')).toBeUndefined()
+    // 零改裁定常量自证：classifyFailure 语义不动 —— 细码不在任何裁定清单里 =
+    // 'other'，正是拍板⑭ 自动准入环（n≥10 ∧ 恢复率≥0.55）接手的入口。
+    expect(classifyFailure('repetition_truncation')).toBe('other')
   })
 
   it('folds the two stop causes into revive class without touching the ruled REVIVE_CODES literal (design §7.2)', () => {
