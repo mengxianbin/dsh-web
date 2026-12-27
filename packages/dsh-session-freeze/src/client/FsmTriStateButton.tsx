@@ -100,7 +100,15 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   // 轴2 归档权限 (row-perm-triaxis-1221): a hook of its own, called
   // unconditionally BEFORE the quiet-absence gates (hooks order) — an
   // unanswered axis renders the neutral light, it never hides the seat.
-  const archivePerm = useManagedMode(sessionId)
+  const archiveFromPost = useManagedMode(sessionId)
+  // 右灯读面换源 (row-meta-atomic-1226 刀②; 双轨核 = managed-inventory-1130
+  // 落点已在快照行 `managed`, managedMode 独立 POST = 残留读面): the snapshot
+  // row's `managed` answers FIRST — it rides the same session/list push as the
+  // 分组章 + 左灯, so the right light lands WITH the row instead of a step
+  // behind it. The batched mount POST stays as the fallback face (rows the
+  // snapshot cannot answer; 判据② 的 N 行 → 1 发挂载批量照旧), fail-silent
+  // exactly as before — ⛔ no default is ever painted by this precedence.
+  const archivePerm = summary?.managed ?? archiveFromPost
 
   useEffect(() => {
     let live = true
@@ -177,7 +185,10 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   // 放行门 (2026-12-05 用户裁定「原地施工修」+「依赖记录 = 旧判据」——四道门
   // 修订, 取代 freeze-reclaim-design-1127 §6.7.1「四道门零改」与 tri-state-
   // button.spec「无记录 → 不渲染」旧判据; L8b 批3d 措辞随读面换源):
-  //   ① 取数在途 (view === undefined) → 仍等首答 (防闪烁乱猜);
+  //   ① 取数在途 (view === undefined) 且 summary 也未答 → 仍等首答 (防闪烁
+  //      乱猜); summary 已答即渲染 (row-meta-atomic-1226 刀①: 分组章与权限
+  //      灯同属行元数据, 座位不再等自己的 view 首答分步到位 — freezePerm 的
+  //      summary ?? view 合并序在下, 渲染门对齐它);
   //   ② 无视图 (view === null, 无原生行) → **不再退场**: 档位三键骑 summary
   //      (B2), 只要 summary 有答就渲染; 仅 summary 也未答 (store 未绑/行无
   //      冻键 = 降级面) 才维持旧静默;
@@ -186,7 +197,7 @@ export function FsmTriStateButton({ sessionId }: FsmTriStateButtonProps) {
   //   ④ 写锚 = **sessionId 会话形直传**（L8b 批3d: 三写面 body `taskRef` 位
   //      传 sessionId —— 服务端裁定 B 双形解析、会话形直判, 且回读 GET
   //      /session 只吃会话 id, 一步到位）。
-  if (view === undefined) return null
+  if (view === undefined && summary === undefined) return null
   if (view === null && summary === undefined) return null
   if ((summary?.freezeEnabled ?? view?.freezeEnabled) === false) return null
 

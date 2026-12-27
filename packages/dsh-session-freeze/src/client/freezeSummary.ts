@@ -10,6 +10,12 @@
  * zero new polls: the list notifies on every projection change, and the
  * snapshot reads below are synchronous cache reads.
  *
+ * row-meta-atomic-1226 刀②: the same row read also extracts the FOURTH key,
+ * `managed` (the archive axis's snapshot answer) — optional like the per-key
+ * freeze dims, so an absent/unreadable value keeps the caller's batched
+ * mount POST as the fail-silent fallback (the right light's read face only
+ * moved earlier, its request shape never changed).
+ *
  * Fail-open contract (§6.7.4): a row carrying NONE of the three keys
  * answers `undefined` — store unbound, row absent, or the plugin not
  * mounted on the host — and the caller falls back to its pre-existing view
@@ -33,6 +39,7 @@
 
 import { useEffect, useState } from 'react'
 import type { FsmSessionView } from './api.ts'
+import type { ManagedMode } from './managedMode.ts'
 
 /** §6.4 control value riding the summary wire (concrete, never null — Q1 裁定). */
 export type SummaryControl = NonNullable<FsmSessionView['freezeControl']>
@@ -52,6 +59,14 @@ export interface FreezeSummary {
   readonly freezeControl?: SummaryControl
   readonly frozen: SummaryFrozen | null
   readonly freezeEnabled?: boolean
+  /**
+   * 归档托管档 riding the SAME row (row-meta-atomic-1226 刀② — the archive
+   * axis's snapshot answer, `managed-projection` 落点 managed-inventory-1130):
+   * the right light reads it FIRST so the whole row's metadata lands with one
+   * push. Per-key absence stays optional → the caller's batched mount POST is
+   * the fallback face (fail-silent, never a painted default).
+   */
+  readonly managed?: ManagedMode
 }
 
 /** One session's projection row as the catalog snapshot carries it. */
@@ -195,6 +210,21 @@ function toFrozen(value: unknown): SummaryFrozen | null {
 }
 
 /**
+ * Normalize the `managed` key (row-meta-atomic-1226 刀②): the wire shape is
+ * `{mode, source, sessionType}`; only the two concrete modes answer, anything
+ * else (absent / unreadable / a future value) answers `undefined` — the
+ * caller then falls back to its batched mount POST (fail-silent, ⛔ this
+ * module never invents an archive default).
+ * @param value - the raw `managed` projection value.
+ * @returns the effective archive mode, or undefined when unreadable.
+ */
+function toManaged(value: unknown): ManagedMode | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const mode = (value as { mode?: unknown }).mode
+  return mode === 'managed' || mode === 'non-managed' ? mode : undefined
+}
+
+/**
  * Read one session's freeze dimensions off the summary row (synchronous
  * cache read — no request, no subscription of its own).
  * @param sessionId - the row's session id.
@@ -214,9 +244,11 @@ export function readFreezeSummary(sessionId: string): FreezeSummary | undefined 
   if (values === undefined) return undefined
   const control = toControl(values.freezeControl)
   const enabled = typeof values.freezeEnabled === 'boolean' ? values.freezeEnabled : undefined
+  const managed = toManaged(values.managed)
   return {
     ...(control === undefined ? {} : { freezeControl: control }),
     ...(enabled === undefined ? {} : { freezeEnabled: enabled }),
+    ...(managed === undefined ? {} : { managed }),
     // Whole-row answer: the row carries no `frozen` key → answered NOT frozen.
     frozen: toFrozen(values.frozen),
   }
@@ -260,6 +292,7 @@ export function frozenOfView(view: FsmSessionView | null | undefined): SummaryFr
 function sameSummary(previous: FreezeSummary, next: FreezeSummary): boolean {
   if (previous.freezeControl !== next.freezeControl) return false
   if (previous.freezeEnabled !== next.freezeEnabled) return false
+  if (previous.managed !== next.managed) return false
   if (previous.frozen === null || next.frozen === null) return previous.frozen === next.frozen
   return previous.frozen.mode === next.frozen.mode && previous.frozen.reason === next.frozen.reason
 }
