@@ -1136,3 +1136,78 @@ describe('8 组合可表达（验收判据①）', () => {
     })
   }
 })
+
+describe('行元数据原子性 (row-meta-atomic-1226 · 分组章与权限双灯同批到位)', () => {
+  it('判据①: summary 已答而 view 仍取数在途 → 座位照常渲染 (反例 = 旧门 return null 整座缺席)', async () => {
+    // The view GET never settles inside the assertion window (view stays
+    // `undefined` = 取数在途) — the pre-fix gate hid the whole seat here.
+    let releaseView: (response: Response) => void = () => {}
+    const pendingView = new Promise<Response>((resolve) => { releaseView = resolve })
+    fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
+      const u = String(url)
+      if (u.startsWith('/api/session-freeze/session')) return await pendingView
+      if (u === MANAGED_URL) return managedResponse(init, 'managed')
+      return jsonOk({ ok: false, error: `unexpected ${u}` })
+    })
+    installSummary({ 'session-1': { freezeControl: 'human', frozen: null, freezeEnabled: true } })
+    const { container } = render(<FsmTriStateButton sessionId="session-1" />)
+    await flush()
+
+    // summary 首答即渲染: 座位在场, 左灯吃 summary, 右灯吃挂载批量 POST 首答.
+    expect(container.querySelectorAll('[data-fsm-tri]')).toHaveLength(1)
+    const root = container.querySelector('[data-fsm-tri]')
+    expect(root?.getAttribute('data-freeze-perm')).toBe('human')
+    expect(root?.getAttribute('data-archive-perm')).toBe('managed')
+    // 判据② 的挂载路径在读面换源后照旧: 1 行 → 恰 1 发 POST managed.
+    expect(urls().filter((u) => u === MANAGED_URL)).toHaveLength(1)
+
+    // Settle the view before teardown — a dangling leg must not outlive the case.
+    await act(async () => {
+      releaseView(jsonOk(viewBody({ control: 'auto' })))
+    })
+    await flush()
+  })
+
+  it('判据②: N 行快照携带 managed → 右灯随行全亮 (读面换源) + 挂载路径恰 1 发批量 POST', async () => {
+    // The managed route answers LOUD 500 (fail-silent read): snapshot-answered
+    // rows must light anyway — proof the right light reads the row, not the POST.
+    fetchMock.mockImplementation(async (url: unknown, init?: RequestInit) => {
+      const u = String(url)
+      if (u.startsWith('/api/session-freeze/session?ids=')) {
+        const ids = decodeURIComponent(u.split('ids=')[1] ?? '').split(',').filter(Boolean)
+        return jsonOk({ ok: true, results: ids.map((id) => ({ id, found: true, view: viewBody({ control: 'auto' }).view })) })
+      }
+      if (u.startsWith('/api/session-freeze/session')) return jsonOk(viewBody({ control: 'auto' }))
+      if (u === MANAGED_URL) return managedResponse(init, 'unanswered')
+      return jsonOk({ ok: false, error: `unexpected ${u}` })
+    })
+    installSummary({
+      'session-a': { freezeControl: 'auto', frozen: null, freezeEnabled: true, managed: { mode: 'managed', source: 'default', sessionType: 'bot-worker' } },
+      'session-b': { freezeControl: 'auto', frozen: null, freezeEnabled: true, managed: { mode: 'non-managed', source: 'override', sessionType: 'human' } },
+      'session-c': { freezeControl: 'human', frozen: null, freezeEnabled: true, managed: { mode: 'managed', source: 'default', sessionType: 'bot-boss' } },
+    })
+    const { container } = render(
+      <div>
+        <FsmTriStateButton sessionId="session-a" />
+        <FsmTriStateButton sessionId="session-b" />
+        <FsmTriStateButton sessionId="session-c" />
+      </div>,
+    )
+    await flush()
+
+    // 三行右灯各自随快照行首答 (POST 500 也不掉中性) — 反例 = 右灯再等一批 POST 分步到位.
+    const roots = container.querySelectorAll('[data-fsm-tri]')
+    expect(roots).toHaveLength(3)
+    expect(roots[0]?.getAttribute('data-archive-perm')).toBe('managed')
+    expect(roots[1]?.getAttribute('data-archive-perm')).toBe('non-managed')
+    expect(roots[2]?.getAttribute('data-archive-perm')).toBe('managed')
+    expect(roots[0]?.getAttribute('data-freeze-perm')).toBe('auto')
+    expect(roots[2]?.getAttribute('data-freeze-perm')).toBe('human')
+
+    // 判据② 批量夹具贴数: 挂载路径 N=3 行 → 恰 1 发 POST api/dsh-session-archive/managed, ids 全量.
+    expect(urls().filter((u) => u === MANAGED_URL)).toHaveLength(1)
+    const bodies = bodiesOf(MANAGED_URL)
+    expect(bodies).toHaveLength(1)
+    expect(bodies[0]?.ids).toEqual(['session-a', 'session-b', 'session-c'])
+  })
+})
