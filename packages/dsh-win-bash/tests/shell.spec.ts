@@ -21,7 +21,7 @@ import type {
   SubprocessSpawnSpec,
   SubprocessRuntime,
 } from '@deepseek-ai/dsh-subprocess'
-import { ShellRegistry } from '../src/shell.ts'
+import { ownerSessionId, ShellRegistry, shellEnvironment } from '../src/shell.ts'
 import { binDir, bashPath } from '../src/runtime.ts'
 
 const RUNNABLE = process.platform === 'win32' && process.arch === 'x64'
@@ -54,9 +54,15 @@ function provider(): SubprocessRuntime {
   let live: ChildProcess | undefined
   return {
     spawn(spec: SubprocessSpawnSpec): SubprocessHandle {
+      // Ambient DSH_* names are scrubbed before the explicit env merges,
+      // mirroring the production subprocess seam (scrubbedParentEnv): a test
+      // shell must never inherit the runner's own session identity.
+      const ambient = Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('DSH_')),
+      )
       const child = spawn(spec.argv[0], spec.argv.slice(1), {
         cwd: spec.cwd,
-        env: { ...process.env, ...spec.env } as NodeJS.ProcessEnv,
+        env: { ...ambient, ...spec.env } as NodeJS.ProcessEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       })
@@ -103,6 +109,54 @@ function tempDir(): string {
 }
 
 const BUDGET = { stdoutBytes: 64 * 1024, stderrBytes: 16 * 1024, timeoutMs: 30_000 }
+
+describe('the shell environment contract', () => {
+  // Given one ambient environment every case builds from,
+  const base: NodeJS.ProcessEnv = { PATH: '/host/bin' }
+
+  it('operator supplying a session id gets it injected verbatim as DSH_SESSION_ID', () => {
+    // Given an ambient environment and one full-form session id,
+    const id = 'session-0f24c1de-aaaa-bbbb-cccc-000000000000'
+    // When the shell environment is built for that session,
+    const env = shellEnvironment({ bin: '/payload/usr/bin' }, '/tmp/shell', id, base)
+    // Then the child reads exactly the payload's full-form id, unmodified,
+    // and the ambient PATH composition is untouched.
+    expect(env.DSH_SESSION_ID).toBe(id)
+    expect(env.PATH).toBe('/payload/usr/bin' + (process.platform === 'win32' ? ';' : ':') + '/host/bin')
+    expect(env.TERM).toBe('dumb')
+  })
+
+  it('operator without a session id gets no DSH_SESSION_ID key at all', () => {
+    // Given an owner whose identity is unknown,
+    // When the shell environment is built for it,
+    const env = shellEnvironment({ bin: '/payload/usr/bin' }, '/tmp/shell', undefined, base)
+    // Then nothing is invented: the key is absent rather than empty, which is
+    // what keeps git hooks fail-open for a session with no readable identity.
+    expect(env).not.toHaveProperty('DSH_SESSION_ID')
+  })
+
+  it('operator passing an empty session id gets no DSH_SESSION_ID either', () => {
+    // Given an identity string that is empty,
+    // When the shell environment is built,
+    const env = shellEnvironment({ bin: '/payload/usr/bin' }, '/tmp/shell', '', base)
+    // Then it is treated as unknown, not injected as a blank value.
+    expect(env).not.toHaveProperty('DSH_SESSION_ID')
+  })
+
+  it('operator reading the owning session gets the payload spelling of its id', () => {
+    // Given owners carrying session identity in each spelling,
+    // When the payload expression (session.header.id) is read,
+    expect(ownerSessionId({ session: { header: { id: 'session-header-form' } } })).toBe('session-header-form')
+    // Then header.id wins over the session.id fallback spelling,
+    expect(ownerSessionId({
+      session: { header: { id: 'session-header-form' }, id: 'session-id-form' },
+    })).toBe('session-header-form')
+    // and an owner without a readable session reports none instead of guessing.
+    expect(ownerSessionId({ session: { id: 'session-id-form' } })).toBe('session-id-form')
+    expect(ownerSessionId({})).toBeUndefined()
+    expect(ownerSessionId(undefined)).toBeUndefined()
+  })
+})
 
 describe.skipIf(!RUNNABLE)('the persistent shell over the real payload', () => {
   it('user running two commands gets the first command\'s directory and variables in the second', async () => {
@@ -309,6 +363,34 @@ describe.skipIf(!RUNNABLE)('the persistent shell over the real payload', () => {
     expect(result.exitCode).toBe(0)
     expect(result.stdout.toLowerCase()).toContain('/etc')
     expect(result.stdout).toContain('fstab')
+    await shells.disposeAll('test teardown')
+  })
+
+  it('user running a command gets its owning session id in every child process', async () => {
+    // Given a shell started for an owner carrying a full-form session id,
+    const shells = new ShellRegistry(provider())
+    const owner = { session: { header: { id: 'session-env-inject-fixture' } } }
+    // When the user runs a command that reads the variable,
+    const result = await shells.run(owner, { bash: bashPath(), bin: binDir() }, process.cwd(),
+      'echo "id=[$DSH_SESSION_ID]"', BUDGET)
+    // Then the child process reads exactly that identity — the same value the
+    // tool-call payload carries, so a git hook can tell this session apart.
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout).toContain('id=[session-env-inject-fixture]')
+    await shells.disposeAll('test teardown')
+  })
+
+  it('user running a command without a session id leaves DSH_SESSION_ID unset', async () => {
+    // Given a shell started for an owner whose session carries no id,
+    const shells = new ShellRegistry(provider())
+    const owner = {}
+    // When the user runs a command that reads the variable,
+    const result = await shells.run(owner, { bash: bashPath(), bin: binDir() }, process.cwd(),
+      'echo "id=[${DSH_SESSION_ID-}]"', BUDGET)
+    // Then no identity is invented for it: the variable is unset, which is
+    // what keeps a non-DSH caller fail-open rather than misidentified.
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout).toContain('id=[]')
     await shells.disposeAll('test teardown')
   })
 })
