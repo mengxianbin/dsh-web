@@ -258,17 +258,17 @@ describe('阈值常量（判据③: git diff 零改的运行时同值）', () =>
   })
 })
 
-describe('freezeOrder / isFreezeEligible 恢复面（豁免矩阵 + §6.6.3 序）', () => {
-  const ctxWith = (over: Partial<FreezeOrderContext>): FreezeOrderContext => ({
-    holderSessionId: null,
-    footprint: new Map(),
-    running: new Set(),
-    grace: new Set(),
-    ...over,
-  })
-  const auto: FreezeOrderContext['sessionControl'] = () => 'auto'
-  const notFrozen: FreezeOrderContext['sessionFrozen'] = () => null
+const ctxWith = (over: Partial<FreezeOrderContext>): FreezeOrderContext => ({
+  holderSessionId: null,
+  footprint: new Map(),
+  running: new Set(),
+  grace: new Set(),
+  ...over,
+})
+const auto: FreezeOrderContext['sessionControl'] = () => 'auto'
+const notFrozen: FreezeOrderContext['sessionFrozen'] = () => null
 
+describe('freezeOrder / isFreezeEligible 恢复面（豁免矩阵 + §6.6.3 序）', () => {
   it('读口缺席 = 不可冻（fail toward 保护, 不自立第二类源）', () => {
     expect(isFreezeEligible({ taskRef: 't-1', sessionId: 's-1' }, ctxWith({ running: new Set(['s-1']) }))).toBe(false)
   })
