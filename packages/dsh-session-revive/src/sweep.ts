@@ -239,6 +239,91 @@ export interface SweepScan {
 }
 
 /**
+ * The fold state behind {@link scanOpenTurn}, extracted as a state machine so
+ * the array path and the lean confirm reader (`sweep-read.ts`, 甲 of
+ * boot-sweep-starve-1228) share ONE implementation: the exactness tests pin
+ * the lean reader's fold identical to `scanOpenTurn` over the same events, so
+ * the two confirm paths can never drift apart.
+ */
+export interface SweepFold {
+  /** Whether a `turn/start` is still open (last-wins against `turn/end`). */
+  open: boolean
+  /** Latest folded usage (inputTokens + cacheReadTokens), when observed. */
+  contextTokens?: number
+  /** The latest `model/selection` not yet retired by a request header. */
+  pending?: { provider: string; model?: string }
+  /** The last `request/header`'s config (the fold's pending-clearing witness). */
+  lastUsed?: { provider: string; model?: string }
+  /** The tail's error identity, set only by an error `turn/end` (last-wins). */
+  lastError?: { code: string; message: string }
+  /** Whether the LAST `turn/end` was the crash `interrupted` marker (last-wins). */
+  interruptedTail: boolean
+}
+
+/** A fresh fold over an empty log: closed tail, nothing observed. */
+export function createSweepFold(): SweepFold {
+  return { open: false, interruptedTail: false }
+}
+
+/**
+ * Fold one stored event into the state — the per-event rules of the original
+ * `scanOpenTurn` loop, moved verbatim (the structural-read comments below
+ * carry the rulings; they are the contract).
+ * @param state - fold state, evolved in event order (seq order).
+ * @param event - one stored event exactly as the persistence seam returns it.
+ */
+export function foldSweepEvent(state: SweepFold, event: SessionEvent): void {
+  if (event.type === 'turn/start') state.open = true
+  else if (event.type === 'turn/end') {
+    state.open = false
+    // Structural read (the wire type promises a reason; fixtures may omit
+    // it): only an explicit error closer stamps the tail identity rule
+    // two's closed-error confirm reads — any other closer clears it, so
+    // the LAST turn/end always wins. The restart-killed flag follows the
+    // same last-wins rule: a later non-interrupted closer clears it.
+    const reason = (event.data as { reason?: { kind?: string; error?: { code: string; message: string } } }).reason
+    state.lastError =
+      reason?.kind === 'error' && reason.error !== undefined
+        ? { code: reason.error.code, message: reason.error.message }
+        : undefined
+    state.interruptedTail = reason?.kind === 'interrupted'
+  } else if (event.type === 'assistant/message') {
+    const usage = event.data.usage
+    if (usage !== undefined) state.contextTokens = usage.inputTokens + (usage.cacheReadTokens ?? 0)
+  } else if (event.type === 'model/selection') {
+    state.pending = { provider: event.data.provider, model: event.data.model }
+  } else if (event.type === 'request/header') {
+    const config = event.data.header.config
+    state.lastUsed = { provider: config.provider, model: config.model }
+    if (
+      state.pending !== undefined &&
+      state.pending.provider === state.lastUsed.provider &&
+      state.pending.model === state.lastUsed.model
+    ) {
+      state.pending = undefined
+    }
+  }
+}
+
+/**
+ * Project a fold state to the scan result: `route = pending ?? lastUsed` (the
+ * selection pending over the request header), optional fields omitted when
+ * unobserved — the exact shape `scanOpenTurn` always returned.
+ * @param state - a fold (after folding every stored event in order).
+ * @returns the balanced tail state.
+ */
+export function sweepFoldScan(state: SweepFold): SweepScan {
+  const route = state.pending ?? state.lastUsed
+  return {
+    open: state.open,
+    ...(state.contextTokens === undefined ? {} : { contextTokens: state.contextTokens }),
+    ...(route === undefined ? {} : { route }),
+    ...(state.lastError === undefined ? {} : { lastError: state.lastError }),
+    ...(state.interruptedTail ? { interruptedTail: true as const } : {}),
+  }
+}
+
+/**
  * Balance a raw (unbalanced) stored event list and report its tail state.
  * @param events - events in seq order exactly as `SessionPersistence` returns
  *   them (no synthetic closers — that is what distinguishes an orphan from a
@@ -251,52 +336,44 @@ export interface SweepScan {
  *   {@link SweepScan.interruptedTail}).
  */
 export function scanOpenTurn(events: readonly SessionEvent[]): SweepScan {
-  let open = false
-  let contextTokens: number | undefined
-  let pending: { provider: string; model?: string } | undefined
-  let lastUsed: { provider: string; model?: string } | undefined
-  let lastError: { code: string; message: string } | undefined
-  let interruptedTail = false
-  for (const event of events) {
-    if (event.type === 'turn/start') open = true
-    else if (event.type === 'turn/end') {
-      open = false
-      // Structural read (the wire type promises a reason; fixtures may omit
-      // it): only an explicit error closer stamps the tail identity rule
-      // two's closed-error confirm reads — any other closer clears it, so
-      // the LAST turn/end always wins. The restart-killed flag follows the
-      // same last-wins rule: a later non-interrupted closer clears it.
-      const reason = (event.data as { reason?: { kind?: string; error?: { code: string; message: string } } }).reason
-      lastError =
-        reason?.kind === 'error' && reason.error !== undefined
-          ? { code: reason.error.code, message: reason.error.message }
-          : undefined
-      interruptedTail = reason?.kind === 'interrupted'
-    } else if (event.type === 'assistant/message') {
-      const usage = event.data.usage
-      if (usage !== undefined) contextTokens = usage.inputTokens + (usage.cacheReadTokens ?? 0)
-    } else if (event.type === 'model/selection') {
-      pending = { provider: event.data.provider, model: event.data.model }
-    } else if (event.type === 'request/header') {
-      const config = event.data.header.config
-      lastUsed = { provider: config.provider, model: config.model }
-      if (
-        pending !== undefined &&
-        pending.provider === lastUsed.provider &&
-        pending.model === lastUsed.model
-      ) {
-        pending = undefined
-      }
-    }
-  }
-  const route = pending ?? lastUsed
-  return {
-    open,
-    ...(contextTokens === undefined ? {} : { contextTokens }),
-    ...(route === undefined ? {} : { route }),
-    ...(lastError === undefined ? {} : { lastError }),
-    ...(interruptedTail ? { interruptedTail: true as const } : {}),
-  }
+  const state = createSweepFold()
+  for (const event of events) foldSweepEvent(state, event)
+  return sweepFoldScan(state)
+}
+
+/**
+ * The confirm-cache face the sweep drives (乙 of boot-sweep-starve-1228): a
+ * scan remembered under the transcript's PRE-read revision, served only while
+ * the revision still matches. Implemented by `sweep-confirm.ts` (a
+ * `<dsh-home>` file); declared here as a structural face so the module graph
+ * stays one-way — sweep-confirm imports this file, never the reverse.
+ */
+export interface SweepConfirmCache {
+  /**
+   * The transcript's current revision (`size:mtimeMs`), captured BEFORE the
+   * confirm read: `remember` stamps exactly this value, so bytes appended
+   * during the read invalidate the record on the next boot instead of
+   * serving a scan computed from older bytes.
+   * @param sessionId - the session whose transcript to stat.
+   * @returns the revision key, or `undefined` when the transcript is gone.
+   */
+  revision(sessionId: string): string | undefined
+  /**
+   * A cached scan while the transcript's revision still matches; any miss
+   * (never seen / grown / shrunk / gone / corrupt record) = fresh read.
+   * @param sessionId - the session to serve.
+   * @returns the remembered scan, or `undefined` to read.
+   */
+  lookup(sessionId: string): SweepScan | undefined
+  /**
+   * Remember a confirm under its pre-read revision (best-effort: a cache
+   * write fault must never break the sweep — the next boot just reads fresh).
+   * @param sessionId - the confirmed session.
+   * @param revision - the pre-read revision key from {@link revision}.
+   * @param scan - the fold result to serve next time.
+   * @param at - wall clock of the confirm (evidence only).
+   */
+  remember(sessionId: string, revision: string, scan: SweepScan, at: number): void
 }
 
 /** Boot-sweep collaboration surface; the plugin shell binds it to the live host services. */
@@ -305,6 +382,25 @@ export interface BootSweepDeps {
   listRows: (signal: AbortSignal) => Promise<readonly SweepRow[]>
   /** Raw stored events for one session; `undefined` when the persistence seam is missing (fail closed). */
   readEvents: ((sessionId: string, signal: AbortSignal) => Promise<readonly SessionEvent[]>) | undefined
+  /**
+   * Lean confirm read (甲 of boot-sweep-starve-1228): balance ONE session's
+   * stored transcript straight into a {@link SweepScan} — walk the multi-frame
+   * zstd, parse and fold, retain NOTHING. The array path's full event
+   * materialisation (decode + vocabulary validate + freeze; the retention
+   * behind a measured 894s single read on a 22k-frame transcript at 1.7GB
+   * free memory) is what starved the post-restart boot sweep. Present in the
+   * plugin shell; absent in older bindings, which keep the `readEvents` path
+   * (the lean read wins whenever both are bound).
+   */
+  readScan?: (sessionId: string, signal: AbortSignal) => Promise<SweepScan>
+  /**
+   * Confirm cache (乙 of boot-sweep-starve-1228): hits replace the read, so a
+   * second restart re-serves the first restart's confirm while the transcript
+   * is untouched. Fail-open by contract (miss/corruption = fresh read, never
+   * a wrong scan): a cache fault can only cost time, never widen what the
+   * sweep decides.
+   */
+  confirmStore?: SweepConfirmCache
   /** Whether a live Agent owns the session right now (re-checked after the raw read, before deciding). */
   isAttached: (sessionId: string) => boolean
   /** Fold the confirmed orphan's usage into the watermark gate, then run the ruled gates (zero quota). */
@@ -432,7 +528,9 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
         if (cls === 'unknown') unknown += 1
       }
     }
-    if (candidates.length > 0 && deps.readEvents === undefined) {
+    const readEvents = deps.readEvents
+    const readScan = deps.readScan
+    if (candidates.length > 0 && readEvents === undefined && readScan === undefined) {
       deps.log({
         kind: 'log',
         at: deps.now(),
@@ -441,8 +539,11 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
       })
       return
     }
-    const readEvents = deps.readEvents
     let reads = 0
+    // 乙: confirms served from the confirm cache instead of a transcript read
+    // (reads still counts them — candidates == reads means "every candidate
+    // confirmed exactly once", hit or fresh).
+    let cacheHits = 0
     let maxReadMs = 0
     let maxReadId: string | undefined
     let revived = 0
@@ -452,7 +553,7 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
     // turn (raw tail open). An attach alone never lands here — see the guard
     // below (revive-attach-sweep-1206).
     let attached = 0
-    if (readEvents !== undefined) {
+    if (readEvents !== undefined || readScan !== undefined) {
       const tick = makeSliceClock()
       for (const row of candidates) {
         if (deps.signal.aborted) break
@@ -462,14 +563,36 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
         await tick()
         let scan: SweepScan
         try {
-          const readStart = deps.now()
-          scan = scanOpenTurn(await readEvents(row.sessionId, deps.signal))
-          const readMs = deps.now() - readStart
-          if (readMs > maxReadMs) {
-            maxReadMs = readMs
-            maxReadId = row.sessionId
+          const store = deps.confirmStore
+          const cached = store?.lookup(row.sessionId)
+          if (cached !== undefined) {
+            // 乙: the transcript is byte-identical to a previous confirm, so
+            // the remembered fold IS this read — a restart re-confirm is free.
+            scan = cached
+            cacheHits += 1
+            reads += 1
+          } else {
+            // Revision BEFORE the read: bytes appended while the confirm reads
+            // must invalidate the record on the next boot (stale-fold guard).
+            const revision = store?.revision(row.sessionId)
+            const readStart = deps.now()
+            if (readScan !== undefined) {
+              // 甲: the lean read — walk, parse, fold, retain nothing.
+              scan = await readScan(row.sessionId, deps.signal)
+            } else if (readEvents !== undefined) {
+              scan = scanOpenTurn(await readEvents(row.sessionId, deps.signal))
+            } else {
+              // Unreachable: the seam guard above returns when both are absent.
+              throw new Error('confirm seam missing')
+            }
+            const readMs = deps.now() - readStart
+            if (readMs > maxReadMs) {
+              maxReadMs = readMs
+              maxReadId = row.sessionId
+            }
+            reads += 1
+            if (revision !== undefined) store?.remember(row.sessionId, revision, scan, deps.now())
           }
-          reads += 1
         } catch (error) {
           deps.log({
             kind: 'log',
@@ -542,6 +665,18 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
         else parked += 1
       }
     }
+    if (deps.signal.aborted && reads < candidates.length) {
+      // 甲/乙 acceptance evidence: a sweep cut between candidates says so
+      // LOUDLY with its processed/remaining counts — the summary line alone
+      // cannot distinguish "every candidate confirmed" from "abandoned
+      // half-way" (the post-restart starvation signature).
+      deps.log({
+        kind: 'log',
+        at: deps.now(),
+        event: 'boot-sweep-interrupted',
+        detail: { processed: reads, remaining: candidates.length - reads, candidates: candidates.length },
+      })
+    }
     deps.log({
       kind: 'log',
       at: deps.now(),
@@ -553,6 +688,7 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
         candidates: candidates.length,
         unknown,
         reads,
+        cacheHits,
         revived,
         parked,
         confirmedClosed,
@@ -563,6 +699,7 @@ export async function runBootSweep(deps: BootSweepDeps): Promise<void> {
       rows: rows.length,
       candidates: candidates.length,
       reads,
+      cacheHits,
       maxReadMs,
       maxReadId,
     })

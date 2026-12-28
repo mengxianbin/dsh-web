@@ -41,6 +41,9 @@ import { mountOnce } from './mount-once.ts'
 import { afterGrace, bootTrace } from './host/boot-slack.ts'
 import { RevivalPolicy, STALL_CODE, type PolicyRecord } from './policy.ts'
 import { makeListRows, runBootSweep, scanOpenTurn, type SweepListApi } from './sweep.ts'
+import { readSweepScan } from './sweep-read.ts'
+import { SweepConfirmStore } from './sweep-confirm.ts'
+import { dshHome } from './dsh-home.ts'
 import { checkReleasePremise, type ReleasePremise, type ScanPremise } from './release-recheck.ts'
 import { planNudgeDelivery, reviveQueuedIds } from './queue-dedupe.ts'
 import { deliverChildPrompt, dispatchNudge, type ChildHeaderFacts } from './delivery.ts'
@@ -1231,6 +1234,15 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
       // One seam shared with the send leg's raw re-read (revive-recheck-1211):
       // same per-read resolution, same fail-closed behaviour.
       readEvents: readStoredEvents,
+      // 甲 (boot-sweep-starve-1228): the lean confirm read — walk the
+      // multi-frame transcript and fold straight into the scan, retaining
+      // nothing (the event-list retention behind a measured 894s single
+      // read on a sick boot). Wins over readEvents whenever both are bound.
+      readScan: (sessionId, signal) => readSweepScan(dshHome(), sessionId, signal),
+      // 乙 (boot-sweep-starve-1228): each confirm remembered under the
+      // transcript's PRE-read revision; an untouched transcript is served
+      // from the cache on the next boot instead of being re-read.
+      confirmStore: new SweepConfirmStore(),
       isAttached,
       seedRoute: (sessionId, route) => machine.seedRoute(sessionId, route),
       // quota-strand-restart-1222: the confirm face asks the policy whether
