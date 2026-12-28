@@ -106,11 +106,12 @@
 
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { fileURLToPath } from 'node:url'
 import type { SealCheckResult, SealRef, SealVerdict } from '../core/types.ts'
+import { boardLines } from './board-text.ts'
 import { latestTranscriptPath } from './seal.ts'
 import { canonicalSessionId } from './session-files.ts'
 
@@ -190,8 +191,13 @@ export type E8StateOutcome =
  * decides whether a session without a record is really non-task).
  */
 export interface VerdictSources {
-  /** Dispatch binding for a session: `null` unreadable, `none` no record. */
-  binding(sessionId: string): Promise<BindingOutcome | null>
+  /**
+   * Dispatch binding for a session: `null` unreadable, `none` no record.
+   * @param memo - optional per-request dedup map; when given, this leg shares
+   *   the `qrow:<id>` row fetch with the handoff-state read (one loopback
+   *   request per seal-check instead of two, archive-verdict-hotspot-1226 ①).
+   */
+  binding(sessionId: string, memo?: VerdictMemo): Promise<BindingOutcome | null>
   /**
    * Workspace id that owns a session (registry `sessionIds` account) — the
    * root key the binding record itself leans on (the native face has no
@@ -215,6 +221,14 @@ export interface VerdictSources {
    * `null` = the transcript could not be read (unreadable → fail-closed).
    */
   transcriptTaskRef(sessionId: string): Promise<TaskRefEvidence | null>
+  /**
+   * Content stamp of the session's latest transcript — `mtimeMs:size`, `''`
+   * when there is no transcript or it cannot be stat'ed (v3 handoff-state 的
+   * `tm` 键, archive-verdict-hotspot-1226 命中率腿: the 可服务三码 serve only
+   * while this stamp equals the one written with the state).
+   * Optional so test doubles that never serve those codes stay source-complete.
+   */
+  transcriptStamp?(sessionId: string): Promise<string>
   /**
    * Third source leg 2: first taskRef in the workspace's git commit messages.
    * `null` = git could not answer (not a repository / spawn failure / timeout)
@@ -305,7 +319,8 @@ export const SRC_SESSION_QUERY = 'GET /api/session.query?ids='
 export const SRC_BOARD = 'board row (taskRef)'
 export const SRC_SAVE = 'scripts/git/save-status.py (repos= cell)'
 export const SRC_DEBT = 'scripts/dsh/debt-scan.py --json'
-const SRC_THIRD = 'transcript+git-log taskRef grep'
+/** Exported since v3: the state read side must stamp the SAME source string the 现算 third-source leg uses (handoff-state `stateFourTuple`, byte-identical rows). */
+export const SRC_THIRD = 'transcript+git-log taskRef grep'
 
 /**
  * A taskRef-shaped reference: a `.md` path immediately followed by
@@ -444,11 +459,25 @@ export interface BoardRow {
  * (merge-check `_mc_row_block` 同型).
  */
 export function locateBoardRow(text: string, taskRef: string): BoardRow | null {
+  return locateBoardRowInLines(text.split(/\r?\n/), taskRef)
+}
+
+/**
+ * The same locator over an ALREADY split board (archive-verdict-hotspot-1226 ①):
+ * the cache-backed callers ({@link boardLines}) hand in the cached lines so a
+ * 1.89MB board is split once per stat instead of once per leg. The scan and
+ * the block rule are byte-identical to the text form — `locateBoardRow` is now
+ * a thin delegate, so every existing caller and parity fixture keeps one
+ * implementation (⛔ never a second dialect).
+ * @param lines - the board's lines (split on `/\r?\n/`).
+ * @param taskRef - `<board path>#<slug>`.
+ * @returns the located row, or `null` (0 / >1 candidates = fail-closed).
+ */
+export function locateBoardRowInLines(lines: readonly string[], taskRef: string): BoardRow | null {
   const at = taskRef.indexOf('#')
   if (at <= 0) return null
   const slug = taskRef.slice(at + 1)
   if (slug === '') return null
-  const lines = text.split(/\r?\n/)
   const anchor = `taskRef 锚 = \`${taskRef}\``
   const anchored: number[] = []
   const bySlug: number[] = []
@@ -601,7 +630,7 @@ export async function computeFourTuple(
   //  L8b 批3b: the FSM binding-authority fallback is gone — `none` walks the
   //  third source directly, which is the net that fallback existed for.)
   let binding: BindingOutcome | null
-  binding = await guarded(() => memoized(memo, `binding:${id}`, () => sources.binding(id)))
+  binding = await guarded(() => memoized(memo, `binding:${id}`, () => sources.binding(id, memo)))
   let contract: DimReading
   let taskRef: string | undefined
   let workspaceId: string | undefined
@@ -995,6 +1024,25 @@ export interface SessionQueryRow {
  * @returns the row, or `null` when the face could not answer for this id.
  */
 export async function fetchSessionQueryRow(origin: string, sessionId: string): Promise<SessionQueryRow | null> {
+  const row = await fetchSessionQueryRowStrict(origin, sessionId)
+  // The loose contract folds 查无 (`undefined`) and 读挂 (`null`) together —
+  // exactly what every caller of this helper wants; the strict face below is
+  // the one that keeps them apart for the binding leg.
+  return row ?? null
+}
+
+/**
+ * {@link fetchSessionQueryRow} with the two failure faces kept apart
+ * (archive-verdict-hotspot-1226 ① 同请求合键): a row / `undefined` = 查无
+ * (read fine, this id has no row) / `null` = 读挂 (transport or shape
+ * failure → fail-closed). Same URL, same row-match rules — only the
+ * distinction differs, so ONE fetch can serve both the binding leg and the
+ * handoff-state row read without re-hitting the loopback face.
+ */
+export async function fetchSessionQueryRowStrict(
+  origin: string,
+  sessionId: string,
+): Promise<SessionQueryRow | undefined | null> {
   const wanted = canonicalSessionId(sessionId)
   const body = await fetchJson(`${origin}/api/session.query?ids=${encodeURIComponent(wanted)}`)
   if (typeof body !== 'object' || body === null) return null
@@ -1014,7 +1062,32 @@ export async function fetchSessionQueryRow(origin: string, sessionId: string): P
       ...(row.archived === true ? { archived: true } : {}),
     }
   }
-  return null
+  return undefined
+}
+
+/**
+ * The ONE shared row read of a request (archive-verdict-hotspot-1226 ①): both
+ * the binding leg ({@link VerdictSources.binding}) and the handoff-state row
+ * read (janitor `sessionQueryRow`) ask the SAME face for the SAME id, so they
+ * now share one memo key `qrow:<id>` — a seal-check request that falls through
+ * to the live compute pays ONE loopback fetch, not two.
+ * @param memo - per-request dedup map; absent memo = no sharing (single ask).
+ * @returns row / `undefined` 查无 / `null` 读挂 (see {@link fetchSessionQueryRowStrict}).
+ */
+export function sessionQueryRowShared(
+  origin: string,
+  sessionId: string,
+  memo?: VerdictMemo,
+): Promise<SessionQueryRow | undefined | null> {
+  const id = canonicalSessionId(sessionId)
+  const load = (): Promise<SessionQueryRow | undefined | null> => fetchSessionQueryRowStrict(origin, id)
+  if (memo === undefined) return load()
+  const key = `qrow:${id}`
+  const hit = memo.get(key)
+  if (hit !== undefined) return hit as Promise<SessionQueryRow | undefined | null>
+  const pending = load()
+  memo.set(key, pending)
+  return pending
 }
 
 /**
@@ -1058,9 +1131,11 @@ export async function handoffFingerprint(parts: {
   try {
     const at = parts.taskRef?.indexOf('#') ?? -1
     if (parts.root !== undefined && parts.taskRef !== undefined && at > 0) {
-      const text = readFileSync(join(parts.root, parts.taskRef.slice(0, at)), 'utf8')
-      const row = locateBoardRow(text, parts.taskRef)
-      if (row !== null) b = createHash('sha1').update(row.block.join('\n')).digest('hex').slice(0, 12)
+      const lines = boardLines(join(parts.root, parts.taskRef.slice(0, at)))
+      if (lines !== null) {
+        const row = locateBoardRowInLines(lines, parts.taskRef)
+        if (row !== null) b = createHash('sha1').update(row.block.join('\n')).digest('hex').slice(0, 12)
+      }
     }
   } catch {
     b = '-'
@@ -1153,6 +1228,84 @@ function transcriptLegsInWorker(file: string): Promise<TranscriptLegs | null> {
     worker.once('error', () => settle(null))
     // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Worker postMessage has no window targetOrigin.
     worker.postMessage({ file })
+  })
+}
+
+/**
+ * Bounded, HEAD-keyed reuse of the full-history taskRef scan (see
+ * {@link createVerdictSources} `commitTaskRef`, archive-verdict-hotspot-1226 ①).
+ */
+const commitTaskRefCache = new Map<string, { readonly head: string; readonly evidence: TaskRefEvidence }>()
+
+/** `git rev-parse HEAD` — `null` when unreadable (never cached, never guessed). */
+async function repoHead(root: string): Promise<string | null> {
+  const result = await runLogged('git', ['-C', root, 'rev-parse', 'HEAD'], root)
+  return result !== null && result.code === 0 && result.out.trim() !== '' ? result.out.trim() : null
+}
+
+/**
+ * Content-stamped reuse of the per-commit debt scan (see
+ * {@link createVerdictSources} `debtScan`, archive-verdict-hotspot-1226 ①): a
+ * commit's diff never changes, so `root|script-mtime|commits` is a safe key —
+ * the staged leg (empty axis) is deliberately OUTSIDE this cache because it
+ * reads the mutable staging area.
+ */
+const debtScanCache = new Map<string, { readonly result: { readonly count: number } | { readonly error: string } }>()
+
+/** Bounded entries for {@link debtScanCache} (FIFO drop on overflow). */
+const DEBT_SCAN_CACHE_MAX = 64
+
+/**
+ * Content-stamped cache of one transcript's decode ({@link transcriptLegsInWorker},
+ * archive-verdict-hotspot-1226 ①): the legs are a pure function of the file's
+ * bytes (zstd decode + first-taskRef / last-endorsement grep), so a stat-keyed
+ * reuse across requests drops the biggest single leg of a cold recompute —
+ * the worker still pays it ONCE per transcript version, then every later
+ * verdict reads the answer here.
+ *
+ * - 键 = `mtimeMs + size` taken BEFORE the decode and re-checked after it: a
+ *   transcript appended mid-decode is not cached under the new stamp (the
+ *   same PRE-read pairing `seal-async.ts` documents), so a hit can never
+ *   answer from older bytes than its key claims.
+ * - `null` (infra failure / unreadable) is NEVER cached — a transient worker
+ *   absence must heal on the next ask, not persist until the file changes.
+ * - ⛔ 门=现算 不变: this caches an INPUT read keyed by its content stamp, not
+ *   a verdict; the four-tuple still folds live on every request.
+ */
+const transcriptLegsCache = new Map<string, { readonly mtimeMs: number; readonly size: number; readonly legs: TranscriptLegs }>()
+
+/** Bounded entries (transcripts in play are session-counted; FIFO drop on overflow). */
+const TRANSCRIPT_LEGS_CACHE_MAX = 64
+
+/** {@link transcriptLegsInWorker} through the content-stamped cache. */
+function transcriptLegsCached(file: string): Promise<TranscriptLegs | null> {
+  let before: { readonly mtimeMs: number; readonly size: number }
+  try {
+    const stat = statSync(file)
+    before = { mtimeMs: stat.mtimeMs, size: stat.size }
+  } catch {
+    return transcriptLegsInWorker(file) // no stat = no key → straight to the worker
+  }
+  const hit = transcriptLegsCache.get(file)
+  if (hit !== undefined && hit.mtimeMs === before.mtimeMs && hit.size === before.size) {
+    return Promise.resolve(hit.legs)
+  }
+  return transcriptLegsInWorker(file).then((legs) => {
+    if (legs === null) return null
+    let after: { readonly mtimeMs: number; readonly size: number }
+    try {
+      const stat = statSync(file)
+      after = { mtimeMs: stat.mtimeMs, size: stat.size }
+    } catch {
+      return legs // vanished after the read: serve the answer, cache nothing
+    }
+    if (after.mtimeMs !== before.mtimeMs || after.size !== before.size) return legs
+    if (transcriptLegsCache.size >= TRANSCRIPT_LEGS_CACHE_MAX) {
+      const oldest = transcriptLegsCache.keys().next().value
+      if (oldest !== undefined) transcriptLegsCache.delete(oldest)
+    }
+    transcriptLegsCache.set(file, { mtimeMs: before.mtimeMs, size: before.size, legs })
+    return legs
   })
 }
 
@@ -1270,26 +1423,18 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, task: (item: T
  */
 export function createVerdictSources(options: VerdictSourceOptions): VerdictSources {
   return {
-    async binding(sessionId: string): Promise<BindingOutcome | null> {
+    async binding(sessionId: string, memo?: VerdictMemo): Promise<BindingOutcome | null> {
       const origin = options.origin()
       if (origin === undefined) return null
       const wanted = canonicalSessionId(sessionId)
-      // Native face mode② (by-id, includes archived): 查无 = 行缺席, 读挂 =
-      // 非 200 — the two failure faces stay orthogonal (#bindings-retire-
-      // consumers-1202 待钉点3; fetchJson folds every transport/shape failure
-      // to `null` = unreadable, fail-closed unchanged).
-      const body = await fetchJson(`${origin}/api/session.query?ids=${encodeURIComponent(wanted)}`)
-      if (typeof body !== 'object' || body === null) return null
-      const record = body as { ok?: unknown; rows?: unknown }
-      if (record.ok !== true || !Array.isArray(record.rows)) return null
-      let row: { id?: unknown; taskRef?: unknown; extensions?: unknown; archived?: unknown } | undefined
-      for (const raw of record.rows) {
-        const entry = raw as { id?: unknown }
-        if (typeof entry.id !== 'string') continue
-        if (canonicalSessionId(entry.id) !== wanted) continue
-        row = entry as { id?: unknown; taskRef?: unknown; extensions?: unknown; archived?: unknown }
-        break
-      }
+      // Native face mode② (by-id, includes archived): 查无 = 行缺席 (`undefined`),
+      // 读挂 = 非 200 (`null`) — the two failure faces stay orthogonal
+      // (#bindings-retire-consumers-1202 待钉点3); every transport/shape failure
+      // folds to `null` = unreadable, fail-closed unchanged. The fetch itself is
+      // SHARED with the handoff-state row read via the same memo key (one
+      // loopback ask per request, archive-verdict-hotspot-1226 ①).
+      const row = await sessionQueryRowShared(origin, wanted, memo)
+      if (row === null) return null
       if (row === undefined) return { kind: 'none' }
       // Row field dual-read (S0 `session-ext-area-design-1217` shape, 2026-12-18
       // 分期4): `extensions.taskRef ?? taskRef` — both row generations agree.
@@ -1343,13 +1488,9 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       if (root === undefined) return null
       const at = taskRef.indexOf('#')
       if (at <= 0) return null
-      let text: string
-      try {
-        text = readFileSync(join(root, taskRef.slice(0, at)), 'utf8')
-      } catch {
-        return null // board unreadable (missing file / bad root) → fail-closed
-      }
-      const row = locateBoardRow(text, taskRef)
+      const lines = boardLines(join(root, taskRef.slice(0, at)))
+      if (lines === null) return null // board unreadable (missing file / bad root) → fail-closed
+      const row = locateBoardRowInLines(lines, taskRef)
       if (row === null) return { kind: 'missing' }
       const status = /^- \[(.)\]/.exec(row.block[0] ?? '')?.[1]
       return status === 'x' ? { kind: 'done' } : { kind: 'not-done' }
@@ -1371,8 +1512,29 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       // never spawn anything); the CPU-heavy read + decode + grep runs on
       // the worker (archive-stall-fix-1209 ②) and answers the same three
       // values the inline `decodeBuffer(file, readFileSync(file))` did.
-      const legs = await transcriptLegsInWorker(file)
+      const legs = await transcriptLegsCached(file)
       return legs === null ? null : legs.taskRef
+    },
+
+    // The freshness stamp behind the v3 handoff-state `tm` key: same
+    // `mtimeMs:size` shape the transcript-leg cache keys on, so both sides of
+    // the contract spell a transcript version the same way.
+    async transcriptStamp(sessionId: string): Promise<string> {
+      let dir: string | undefined | null
+      try {
+        dir = await options.sessionDir(sessionId)
+      } catch {
+        return ''
+      }
+      if (dir === null || dir === undefined) return ''
+      const file = latestTranscriptPath(dir)
+      if (file === undefined) return ''
+      try {
+        const stat = statSync(file)
+        return `${String(stat.mtimeMs)}:${String(stat.size)}`
+      } catch {
+        return ''
+      }
     },
 
     // -- the axis primary source: this session's own save batch ------------
@@ -1390,7 +1552,7 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       // Same decode cell as the taskRef leg: one spawn answers both when both
       // legs run for a session (the third-source path), and this leg's memo
       // key in `computeFourTuple` keeps a bound session to exactly one.
-      const legs = await transcriptLegsInWorker(file)
+      const legs = await transcriptLegsCached(file)
       const declared = legs === null ? null : legs.saveHashes
       if (declared === null || declared.length === 0) return null
       // The endorsement may name commits of ANOTHER repo of the same save
@@ -1401,6 +1563,16 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
 
     // -- third source, leg 2: the workspace's git commit messages (裁定 C) --
     async commitTaskRef(root: string): Promise<TaskRefEvidence | null> {
+      // archive-verdict-hotspot-1226 ①: the full-history `git log --format=%B`
+      // scan answers from COMMIT CONTENT, so it is a pure function of HEAD —
+      // key the reuse on `git rev-parse HEAD` (a HEAD read is one cheap spawn
+      // instead of a whole-history scan). HEAD unreadable → NO cache, straight
+      // to the original scan; a hit never answers from another HEAD.
+      const head = await repoHead(root)
+      if (head !== null) {
+        const hit = commitTaskRefCache.get(root)
+        if (hit !== undefined && hit.head === head) return hit.evidence
+      }
       const result = await runLogged('git', ['-C', root, 'log', '--format=%B'], root)
       if (result === null) return null
       if (result.code !== 0) {
@@ -1410,7 +1582,9 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
         return /does not have any commits/i.test(result.err) ? { kind: 'none' } : null
       }
       const hit = TASK_REF_RE.exec(result.out)
-      return hit === null ? { kind: 'none' } : { kind: 'found', taskRef: hit[0] }
+      const evidence: TaskRefEvidence = hit === null ? { kind: 'none' } : { kind: 'found', taskRef: hit[0] }
+      if (head !== null) commitTaskRefCache.set(root, { head, evidence })
+      return evidence
     },
 
     // -- the task's own save-commit axis (案 B, archive-lamp-head-drift-1212) --
@@ -1419,14 +1593,12 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
     async taskCommits(root: string, taskRef: string): Promise<readonly string[] | null> {
       const at = taskRef.indexOf('#')
       if (at <= 0) return null
-      let text: string
-      try {
-        text = readFileSync(join(root, taskRef.slice(0, at)), 'utf8')
-      } catch {
+      const lines = boardLines(join(root, taskRef.slice(0, at)))
+      if (lines === null) {
         // No board on disk (or unreadable) = 读不到该单提交 → fail-closed.
         return null
       }
-      const row = locateBoardRow(text, taskRef)
+      const row = locateBoardRowInLines(lines, taskRef)
       if (row === null) return null
       return resolveAxisCommits(root, extractRowLatestCommits(row.block))
     },
@@ -1453,6 +1625,11 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       // The staged leg (axis empty) is untouched: the script's own default
       // reads the staging area and answers with its own wording.
       if (commits.length === 0) return runDebtScan(root, script, [])
+      // archive-verdict-hotspot-1226 ①: the per-commit scans answer from
+      // immutable commit content → reuse keyed on root|script-mtime|commits
+      // (`null`/infra failures stay uncached; the staged leg above reads the
+      // mutable staging area and never enters this cache).
+      const scanOwnCommits = async (): Promise<{ readonly count: number } | { readonly error: string } | null> => {
       // A2 逐提交 (方案 A 批次净 diff, seal-axis-marker-absorb-1216): scan each
       // OWN commit separately instead of one `first^..last` range. Two things
       // that buys: a multi-commit axis no longer spans the window BETWEEN its
@@ -1486,6 +1663,26 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       // old single-range read); otherwise the summed own-commit count.
       if (!sawScan && emptyOnly !== undefined) return { error: emptyOnly }
       return { count: total }
+      }
+      let scriptMtime: number | null = null
+      try {
+        scriptMtime = statSync(script).mtimeMs
+      } catch {
+        scriptMtime = null
+      }
+      if (scriptMtime === null) return scanOwnCommits()
+      const key = `${root}|${scriptMtime}|${commits.join(',')}`
+      const cached = debtScanCache.get(key)
+      if (cached !== undefined) return cached.result
+      const result = await scanOwnCommits()
+      if (result !== null) {
+        if (debtScanCache.size >= DEBT_SCAN_CACHE_MAX) {
+          const oldest = debtScanCache.keys().next().value
+          if (oldest !== undefined) debtScanCache.delete(oldest)
+        }
+        debtScanCache.set(key, { result })
+      }
+      return result
     },
   }
 }

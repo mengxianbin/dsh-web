@@ -53,7 +53,7 @@ import { mayArchive, readDutyFlags, readIdentityTable, resolveActorClass, type I
 import { readManaged, resolveManaged, writeManaged, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { createManagedProjection, type ManagedProjection } from './managed-projection.ts'
-import { computeFourTuple, createVerdictSources, fetchSessionQueryRow, fourTupleRefOf, handoffFingerprint, unresolvedReadings, type ArchiveVerdict, type SessionQueryRow, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
+import { computeFourTuple, createVerdictSources, fourTupleRefOf, handoffFingerprint, sessionQueryRowShared, unresolvedReadings, type ArchiveVerdict, type SessionQueryRow, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
 import { buildHandoffState, codesOfReadings, handoffStateOfExtensions, recordMaterializeSkip, verdictRowOfState, writeHandoffState, type HandoffState } from './handoff-state.ts'
 import { HANDOFF_DEFAULT, HANDOFF_ENFORCE_DEFAULT, assembleHandoff, lineRedCountOf, readHandoff, runHandoffReader, sessionVerdictOf, type HandoffRunner } from './handoff.ts'
 import { DirIndexCache } from './dir-index-cache.ts'
@@ -1259,14 +1259,17 @@ export class ArchiveService {
   // ------------------------------------------------------------------
 
   /**
-   * 停轮物化写腿：四元组算完 → §四 十键状态（v2）→ `extensions.handoffState`
+   * 停轮物化写腿：四元组算完 → §四 十一键状态（v3，含 `tm` 转录戳）→ `extensions.handoffState`
    * （载体只经 {@link writeHandoffState} 单一 adapter，判据点③ = 选项 A 事件
    * 载体，G1 在 harness `wt/handoff-archive-unify-1223` 落 `updateExtensions`）。
    *
-   * 两清一留（archive-seal-fastpath-1224，判据源 = 用户「【不可物化】两清 一留」裁定）：
-   * - 任一维 `unreadable` / third-source 命中 → **写 `u` 码**（两清①，尝试在场
-   *   可审计），读者拒 `u` 回落现算（fail-closed 语义与旧跳过一致）+ `dim-u:*`
-   *   响亮计数；
+   * 两清一留（archive-seal-fastpath-1224，判据源 = 用户「【不可物化】两清 一留」裁定；
+   * v3 收窄 = archive-verdict-hotspot-1226 命中率腿）：
+   * - 任一维 `unreadable` / third-source 命中 → **写码**（两清①，尝试在场
+   *   可审计）：`transcript-taskref` → `bind:'t'`、`task-commits-unreadable`
+   *   → `push:'ax'`/`debt.n:-2`（v3 可服务，读者以 `tm` 转录戳把门），其余
+   *   仍写 `u`/`-1`，读者拒 `u` 回落现算（fail-closed 语义与旧跳过一致）
+   *   + `dim-u:*` 响亮计数；
    * - 无四元组 / 行读不到 → **保留旧 state**（留）+ `retain:*` 响亮计数
    *   （{@link recordMaterializeSkip}，⛔ 不再静默 return）；
    * - 旧账行读不到 → **粘性优先**：`debt.adj` 是收口裁决，读不到旧值就绝不
@@ -1306,6 +1309,7 @@ export class ArchiveService {
     const fp = await this.handoffFingerprintOf(id, taskRef)
     const fly = await this.flyCountOf(id)
     const arch = this.archivedBitOf(id) ? 1 : 0
+    const tm = await this.transcriptStampOf(id)
     const state = buildHandoffState({
       fp,
       e8: codes.e8,
@@ -1316,15 +1320,35 @@ export class ArchiveService {
       fly,
       arch,
       ref: taskRef ?? '-',
+      tm,
     })
     await writeHandoffState(this.ctx, id, state)
+  }
+
+  /**
+   * The session's transcript content stamp (`mtimeMs:size`, `''` when the
+   * source seam is absent or the transcript cannot be stat'ed) — the `tm` key
+   * of the v3 state and the serve gate of its 可服务三码
+   * (archive-verdict-hotspot-1226). `''` is fail-closed: a state written
+   * without a readable stamp simply never serves those codes.
+   * @param sessionId - canonical session id.
+   */
+  private async transcriptStampOf(sessionId: string): Promise<string> {
+    const read = this.verdictSources.transcriptStamp
+    if (read === undefined) return ''
+    try {
+      return await read.call(this.verdictSources, sessionId)
+    } catch {
+      return ''
+    }
   }
 
   /**
    * 读面（列表灯 + seal-check 共用，one source both legs）：纯读
    * `row.extensions.handoffState`（O(1)，不再逐行现算）。`null` =
    * 缺字段 / JSON 坏 / 指纹失配 / 归档位漂移 / **ref 锚漂移**（两清② 绑定
-   * 漂移清零）/ **任一带 `u` 码**（两清① 半物化不服务）/ 行读不到 →
+   * 漂移清零）/ **通用 `u` 码**（两清① 半物化不服务；v3 可服务三码改由
+   * transcript stamp 把门）/ 行读不到 →
    * 调用方一律 **回落现算兜底**（fail-closed 方向，⛔ 不许因为读不到就翻绿）。
    * @param sessionId - 会话 id（任意拼写，内部归一）。
    * @param memo - 单次请求去重（行 fetch 与板行指纹各一跳）。
@@ -1344,8 +1368,15 @@ export class ArchiveService {
     const taskRef = this.rowTaskRef(row)
     // 绑定锚漂移防线（两清②）：换绑 / 绑定增删 → ref 对不上 → 现算。
     if (state.ref !== (taskRef ?? '-')) return null
-    // 半物化不服务（两清①）：任一带 u 码 → 现算（= 旧「无定论不物化」语义）。
+    // 半物化不服务（两清①，v3 收窄 = archive-verdict-hotspot-1226 命中率腿）:
+    // 通用 `u`/`-1` 照拒；v3 可服务三码（`bind:'t'` / `push:'ax'` /
+    // `debt.n:-2`）改由 transcript 内容戳把门 —— 写入后转录若被追加/改动，
+    // stamp 对不上 → 现算（⛔ 永不拿旧转录证据当新结论）。
     if (state.e8 === 'u' || state.push === 'u' || state.bind === 'u' || state.debt.n === -1) return null
+    if (state.bind === 't' || state.push === 'ax' || state.debt.n === -2) {
+      const stamp = await this.transcriptStampOf(id)
+      if (stamp === '' || state.tm !== stamp) return null
+    }
     const fp = await this.handoffFingerprintOf(id, taskRef, memo)
     if (fp !== state.fp) return null
     return { state, ...(taskRef === undefined ? {} : { taskRef }) }
@@ -1368,14 +1399,12 @@ export class ArchiveService {
     const origin = this.origin()
     if (origin === undefined) return null
     const id = canonicalSessionId(sessionId)
-    const load = (): Promise<SessionQueryRow | null> => fetchSessionQueryRow(origin, id)
-    if (memo === undefined) return load()
-    const key = `handoff-row:${id}`
-    const hit = memo.get(key)
-    if (hit !== undefined) return hit as Promise<SessionQueryRow | null>
-    const pending = load()
-    memo.set(key, pending)
-    return pending
+    // Shares the ONE per-request row fetch with the binding leg (`qrow:<id>`):
+    // a seal-check that falls through from readHandoffState to sessionVerdict
+    // pays one loopback ask, not two (archive-verdict-hotspot-1226 ①).
+    // 查无 (`undefined`) and 读挂 (`null`) both fold to `null` here — this
+    // caller's contract keeps them together (fail-closed either way).
+    return (await sessionQueryRowShared(origin, id, memo)) ?? null
   }
 
   /** The row's taskRef anchor — the S0 dual-read (`extensions.taskRef ?? taskRef`). */

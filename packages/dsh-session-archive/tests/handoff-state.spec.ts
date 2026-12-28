@@ -2,17 +2,19 @@
 /**
  * handoff-archive-unify-1223 G2 — 停轮写腿 + 读面换源：
  *
- *  ① 写腿正例：停轮四元组算完 → `extensions.handoffState` 值在场、§四十键齐
- *     (`v/at/fp/e8/push/debt/bind/fly/arch/ref`)、≤500 预算；`debt.n` 每轮机械
+ *  ① 写腿正例：停轮四元组算完 → `extensions.handoffState` 值在场、§四十一键齐
+ *     (`v/at/fp/e8/push/debt/bind/fly/arch/ref/tm`)、≤500 预算；`debt.n` 每轮机械
  *     刷新而 `debt.adj`（收口裁决）原样保留；
- *  ② 反例：缺字段 / JSON 坏 / 指纹失配 / ref 锚漂移 / u 半物化 / 归档位漂移
- *     → 读面回落现算兜底（fail-closed，⛔ 不翻绿）；写失败响亮 warn（session id + 原因）；
+ *  ② 反例：缺字段 / JSON 坏 / 指纹失配 / ref 锚漂移 / u 半物化 / 转录戳失配 /
+ *     归档位漂移 → 读面回落现算兜底（fail-closed，⛔ 不翻绿）；写失败响亮 warn（session id + 原因）；
  *  ③ 验收判据②：同一会话「归档灯列表读数」与「seal-check 读数」逐键相等，
  *     两份读数直接打印；
- *  ④ 两清一留（archive-seal-fastpath-1224，判据源 = 用户「【不可物化】两清 一留」裁定）：
- *     维度 unreadable / third-source 命中 → 写 `u` 码 + `dim-u:*` 响亮计数
- *     （读者拒 u → 回落现算）；无四元组 / 旧账行读不到（粘性优先）→ 保留旧账
- *     + `retain:*` 响亮计数 —— ⛔ 不再静默跳过。
+ *  ④ 两清一留（archive-seal-fastpath-1224，判据源 = 用户「【不可物化】两清 一留」裁定；
+ *     v3 收窄 = archive-verdict-hotspot-1226 命中率腿，判据源 = ask 回执选 B）：
+ *     维度 unreadable / third-source 命中 → 写码 + `dim-u:*` 响亮计数
+ *     （`transcript-taskref`→`bind:'t'`、`task-commits-unreadable`→`push:'ax'`/`debt.n:-2`
+ *     为 v3 可服务码，读者以 `tm` 转录戳把门；其余 `u`/`-1` 读者拒 → 回落现算）；
+ *     无四元组 / 旧账行读不到（粘性优先）→ 保留旧账 + `retain:*` 响亮计数 —— ⛔ 不再静默跳过。
  *
  * 载体（判据点③ = ask 回执 id=`q1-write-surface`「A ok」, 2026-12-23）= 选项 A
  * 事件载体：`sessionController.updateExtensions({sessionId, extensions})` 由
@@ -31,7 +33,7 @@ import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { ArchiveService } from '../src/host/janitor.ts'
 import { createSealStateSync } from '../src/host/seal-state.ts'
-import { computeFourTuple, handoffFingerprint, type ArchiveVerdict } from '../src/host/archive-verdict.ts'
+import { computeFourTuple, foldFourTuple, handoffFingerprint, type ArchiveVerdict, type FourTuple } from '../src/host/archive-verdict.ts'
 import {
   HANDOFF_STATE_KEY,
   HANDOFF_STATE_KEYS,
@@ -71,13 +73,14 @@ function sampleState(over: Partial<Parameters<typeof buildHandoffState>[0]> = {}
     fly: 0,
     arch: 0,
     ref: G2_REF,
+    tm: '1700000000000:4096',
     ...over,
   })
 }
 
 describe('§四 handoffState schema', () => {
-  it('operator round-trips the ten keys in §四 order and stays inside the 500-char budget', () => {
-    // Given a built state, When it serializes and parses back, Then the ten
+  it('operator round-trips the eleven keys in §四 order and stays inside the 500-char budget', () => {
+    // Given a built state, When it serializes and parses back, Then the eleven
     // keys come back in §四 order (acceptance① 键齐) and the value ships.
     const state = sampleState({ debtN: 2, adj: ['q-receipt'] })
     const value = serializeHandoffState(state)
@@ -132,7 +135,7 @@ describe('state ↔ four-tuple round-trip', () => {
     } as const
     const codes = codesOfReadings(readings)
     expect(codes).toEqual({ e8: 'x', push: 'ok', debtN: 0, bind: 'alive' })
-    const row = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...codes!, adj: [], fly: 0, arch: 0, ref: G2_REF }), G2_REF)
+    const row = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...codes!, adj: [], fly: 0, arch: 0, ref: G2_REF, tm: '' }), G2_REF)
     expect(row.verdict).toBe('DONE')
     expect(row.detail).toBe('4t-pass')
     expect(row.taskRef).toBe(G2_REF)
@@ -150,7 +153,7 @@ describe('state ↔ four-tuple round-trip', () => {
       debt: { state: 'pass', source: 's', note: 'no-debt-markers' },
     })
     expect(e8Red?.e8).toBe('o')
-    const e8Row = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...e8Red!, adj: [], fly: 0, arch: 0, ref: G2_REF }))
+    const e8Row = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...e8Red!, adj: [], fly: 0, arch: 0, ref: G2_REF, tm: '' }))
     expect([e8Row.verdict, e8Row.detail]).toEqual(['UNSEALED', '4t-red-e8'])
 
     const pushedRed = codesOfReadings({
@@ -160,7 +163,7 @@ describe('state ↔ four-tuple round-trip', () => {
       debt: { state: 'pass', source: 's', note: 'no-debt-markers' },
     })
     expect(pushedRed?.push).toBe('2/3')
-    const pushedRow = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...pushedRed!, adj: [], fly: 0, arch: 0, ref: G2_REF }))
+    const pushedRow = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...pushedRed!, adj: [], fly: 0, arch: 0, ref: G2_REF, tm: '' }))
     expect(pushedRow.readings.pushed).toEqual({ state: 'fail', source: 'scripts/git/save-status.py (repos= cell)', note: 'not-reached-2of3' })
     expect(pushedRow.detail).toBe('4t-red-pushed')
 
@@ -171,7 +174,7 @@ describe('state ↔ four-tuple round-trip', () => {
       debt: { state: 'fail', source: 's', note: 'debt-markers-3' },
     })
     expect(debtRed?.debtN).toBe(3)
-    const debtRow = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...debtRed!, adj: [], fly: 0, arch: 0, ref: G2_REF }))
+    const debtRow = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...debtRed!, adj: [], fly: 0, arch: 0, ref: G2_REF, tm: '' }))
     expect([debtRow.verdict, debtRow.detail]).toEqual(['UNSEALED', '4t-red-debt'])
 
     const nonTask = codesOfReadings({
@@ -181,26 +184,133 @@ describe('state ↔ four-tuple round-trip', () => {
       debt: { state: 'pass', source: 's', note: 'not-applicable' },
     })
     expect(nonTask?.bind).toBe('none')
-    const nonTaskRow = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...nonTask!, adj: [], fly: 0, arch: 0, ref: G2_REF }))
+    const nonTaskRow = verdictRowOfState(ID, buildHandoffState({ fp: 'bdeadbeef0000', ...nonTask!, adj: [], fly: 0, arch: 0, ref: G2_REF, tm: '' }))
     expect([nonTaskRow.verdict, nonTaskRow.detail]).toEqual(['DONE', '4t-non-task'])
   })
 
-  it('operator folds unreadable dims and third-source hits to u codes (readers refuse them)', () => {
-    // Given an unreadable debt dim and a third-source contract hit, Then the
-    // codes carry `u`/`-1` instead of null (两清① 尝试在场可审计) — readers
-    // refuse u-states and fall back to the live recompute, so no mis-serve.
+  it('operator folds unreadable dims to servable v3 codes and keeps the unstamped third-source hit on u', () => {
+    // Given an unreadable debt dim (axis), an unreadable debt dim (git) and a
+    // transcript third-source hit, Then v3 codes carry `ax`/`-2`/`t` — the
+    // SERVED face of the same reading (两清① 收窄, archive-verdict-hotspot-1226)
+    // — while a git-log third-source hit (no freshness stamp) and any other
+    // unreadable note stay `u`/`-1` and are refused by readers.
+    expect(codesOfReadings({
+      contract: { state: 'pass', source: 's', note: 'alive-binding' },
+      e8: { state: 'pass', source: 's', note: 'e8-done' },
+      pushed: { state: 'unreadable', source: 's', note: 'task-commits-unreadable' },
+      debt: { state: 'unreadable', source: 's', note: 'task-commits-unreadable' },
+    })).toEqual({ e8: 'x', push: 'ax', debtN: -2, bind: 'alive' })
+    expect(codesOfReadings({
+      contract: { state: 'pass', source: 's', note: 'transcript-taskref' },
+      e8: { state: 'pass', source: 's', note: 'e8-done' },
+      pushed: { state: 'pass', source: 's', note: 'reached-push-lines' },
+      debt: { state: 'pass', source: 's', note: 'no-debt-markers' },
+    })).toEqual({ e8: 'x', push: 'ok', debtN: 0, bind: 't' })
+    expect(codesOfReadings({
+      contract: { state: 'pass', source: 's', note: 'commit-taskref' },
+      e8: { state: 'pass', source: 's', note: 'e8-done' },
+      pushed: { state: 'pass', source: 's', note: 'reached-push-lines' },
+      debt: { state: 'pass', source: 's', note: 'no-debt-markers' },
+    })).toEqual({ e8: 'x', push: 'ok', debtN: 0, bind: 'u' })
     expect(codesOfReadings({
       contract: { state: 'pass', source: 's', note: 'alive-binding' },
       e8: { state: 'pass', source: 's', note: 'e8-done' },
       pushed: { state: 'pass', source: 's', note: 'reached-push-lines' },
       debt: { state: 'unreadable', source: 's', note: 'git-error' },
     })).toEqual({ e8: 'x', push: 'ok', debtN: -1, bind: 'alive' })
-    expect(codesOfReadings({
-      contract: { state: 'pass', source: 's', note: 'transcript-taskref' },
-      e8: { state: 'pass', source: 's', note: 'e8-done' },
-      pushed: { state: 'pass', source: 's', note: 'reached-push-lines' },
-      debt: { state: 'pass', source: 's', note: 'no-debt-markers' },
-    })).toEqual({ e8: 'x', push: 'ok', debtN: 0, bind: 'u' })
+  })
+
+  it('operator serves the v3 codes back with the byte-identical source+note the 现算 leg stamps (判定等价夹具)', () => {
+    // 判定等价夹具（本单机检③）：同一份四元组读数，新路（codes → state →
+    // verdictRowOfState）与旧路（现算行 = foldFourTuple(readings)）的
+    // verdict / detail / readings 逐键 deep-equal —— 覆盖绿、红三档、非任务
+    // 与 v3 可服务三码（u 码读者拒服、永不服务，不进本表）。
+    const table: ReadonlyArray<{ readonly label: string; readonly readings: FourTuple }> = [
+      {
+        label: '绿',
+        readings: {
+          contract: { state: 'pass', source: 'GET /api/session.query?ids=', note: 'alive-binding' },
+          e8: { state: 'pass', source: 'board row (taskRef)', note: 'e8-done' },
+          pushed: { state: 'pass', source: 'scripts/git/save-status.py (repos= cell)', note: 'reached-push-lines' },
+          debt: { state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'no-debt-markers' },
+        },
+      },
+      {
+        label: '红-e8',
+        readings: {
+          contract: { state: 'pass', source: 'GET /api/session.query?ids=', note: 'alive-binding' },
+          e8: { state: 'fail', source: 'board row (taskRef)', note: 'task-not-done' },
+          pushed: { state: 'pass', source: 'scripts/git/save-status.py (repos= cell)', note: 'no-changed-repos' },
+          debt: { state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'no-debt-markers' },
+        },
+      },
+      {
+        label: '红-pushed',
+        readings: {
+          contract: { state: 'pass', source: 'GET /api/session.query?ids=', note: 'alive-binding' },
+          e8: { state: 'pass', source: 'board row (taskRef)', note: 'e8-done' },
+          pushed: { state: 'fail', source: 'scripts/git/save-status.py (repos= cell)', note: 'not-reached-2of3' },
+          debt: { state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'no-debt-markers' },
+        },
+      },
+      {
+        label: '红-debt',
+        readings: {
+          contract: { state: 'pass', source: 'GET /api/session.query?ids=', note: 'alive-binding' },
+          e8: { state: 'pass', source: 'board row (taskRef)', note: 'e8-done' },
+          pushed: { state: 'pass', source: 'scripts/git/save-status.py (repos= cell)', note: 'reached-push-lines' },
+          debt: { state: 'fail', source: 'scripts/dsh/debt-scan.py --json', note: 'debt-markers-3' },
+        },
+      },
+      {
+        label: '非任务',
+        readings: {
+          contract: { state: 'pass', source: 'GET /api/session.query?ids=', note: 'non-task-session' },
+          e8: { state: 'pass', source: 'board row (taskRef)', note: 'not-applicable' },
+          pushed: { state: 'pass', source: 'scripts/git/save-status.py (repos= cell)', note: 'not-applicable' },
+          debt: { state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'not-applicable' },
+        },
+      },
+      {
+        label: 'v3可服务-轴读不到',
+        readings: {
+          contract: { state: 'pass', source: 'GET /api/session.query?ids=', note: 'alive-binding' },
+          e8: { state: 'pass', source: 'board row (taskRef)', note: 'e8-done' },
+          pushed: { state: 'unreadable', source: 'scripts/git/save-status.py (repos= cell)', note: 'task-commits-unreadable' },
+          debt: { state: 'unreadable', source: 'scripts/dsh/debt-scan.py --json', note: 'task-commits-unreadable' },
+        },
+      },
+      {
+        label: 'v3可服务-转录命中',
+        readings: {
+          contract: { state: 'pass', source: 'transcript+git-log taskRef grep', note: 'transcript-taskref' },
+          e8: { state: 'fail', source: 'board row (taskRef)', note: 'task-missing' },
+          pushed: { state: 'unreadable', source: 'scripts/git/save-status.py (repos= cell)', note: 'task-commits-unreadable' },
+          debt: { state: 'unreadable', source: 'scripts/dsh/debt-scan.py --json', note: 'task-commits-unreadable' },
+        },
+      },
+      // ⛔ 仍拒服的 `u` 码行 deliberately NOT here: a `u` state carries only
+      // 「unreadable」, never the specific note — and readers REFUSE it
+      // (readHandoffState → 现算), so it is never served and cannot drift.
+      // Its refusal is pinned by the `tm 把门` / `u半物化` cases above.
+    ]
+    for (const { label, readings } of table) {
+      // 旧路（现算行）：与 computeFourTuple 出口同一折叠。
+      const live = readings.contract.note === 'non-task-session'
+        ? { id: ID, verdict: 'DONE', detail: '4t-non-task', readings }
+        : { id: ID, ...foldFourTuple(readings), readings, taskRef: G2_REF }
+      // 新路（state-served 行）：同一 readings 物化 → 解析 → 折叠。
+      const codes = codesOfReadings(readings)
+      const state = parseHandoffState(serializeHandoffState(buildHandoffState({
+        fp: 'b0123456789ab', ...codes, adj: [], fly: 0, arch: 0, ref: G2_REF, tm: '1700000000000:4096',
+      })))
+      expect(state, label).not.toBeNull()
+      const served = verdictRowOfState(ID, state as never, G2_REF)
+      expect(served.verdict, label).toBe(live.verdict)
+      expect(served.detail, label).toBe(live.detail)
+      expect(served.readings, label).toEqual(live.readings)
+      expect(served, label).toEqual(live)
+    }
   })
 })
 
@@ -393,11 +503,11 @@ function refresh(fx: G2Fixture, verdict: SealCheckResult): Promise<void> {
 }
 
 describe('stop-turn write leg (refreshHandoffState)', () => {
-  it('operator materializes the ten keys with fly from the activity waterfall and arch from the registry', async () => {
+  it('operator materializes the eleven keys with fly from the activity waterfall and arch from the registry', async () => {
     // Given a green four-tuple and a host seam, When the stop-turn leg runs,
-    // Then updateExtensions receives a §四 state: ten keys present, fp
-    // degrades its missing board to 'b-', fly counts the waterfall's
-    // turn+job entries, arch reads the registry (0 here), value ≤500.
+    // Then updateExtensions receives a §四 state: eleven keys present (v3,
+    // 含 `tm` 转录戳), fp degrades its missing board to 'b-', fly counts the
+    // waterfall's turn+job entries, arch reads the registry (0 here), ≤500.
     const fx = g2Fixture()
     await refresh(fx, await greenVerdict())
     expect(fx.writes).toHaveLength(1)
@@ -407,7 +517,8 @@ describe('stop-turn write leg (refreshHandoffState)', () => {
     const state = parseHandoffState(value)
     expect(state).not.toBeNull()
     expect(Object.keys(state as object)).toEqual([...HANDOFF_STATE_KEYS])
-    expect(state).toMatchObject({ v: 2, e8: 'x', push: 'ok', bind: 'alive', fly: 2, arch: 0, ref: G2_REF })
+    expect(state).toMatchObject({ v: 3, e8: 'x', push: 'ok', bind: 'alive', fly: 2, arch: 0, ref: G2_REF })
+    expect(state?.tm).toBe('')
     expect(state?.debt.n).toBe(0)
     expect(state?.debt.adj).toEqual([])
     expect(state?.fp).toMatch(/^b(-|[0-9a-f]{12})$/)
@@ -419,7 +530,7 @@ describe('stop-turn write leg (refreshHandoffState)', () => {
     // next stop-turn computes debt-markers-3, Then the written state has the
     // NEW n and the OLD adj verbatim — 裁决粘性, ⛔ never refreshed away.
     const sticky = serializeHandoffState(buildHandoffState({
-      fp: 'b0123456789ab', e8: 'x', push: 'ok', debtN: 0, adj: ['q-debt-rule'], bind: 'alive', fly: 0, arch: 0, ref: G2_REF,
+      fp: 'b0123456789ab', e8: 'x', push: 'ok', debtN: 0, adj: ['q-debt-rule'], bind: 'alive', fly: 0, arch: 0, ref: G2_REF, tm: '',
     }))
     const fx = g2Fixture({ rowExtensions: { [HANDOFF_STATE_KEY]: sticky } })
     await refresh(fx, await greenVerdict(fixtureSources({ debt: { count: 3 } })))
@@ -427,12 +538,13 @@ describe('stop-turn write leg (refreshHandoffState)', () => {
     expect(state?.debt).toEqual({ n: 3, adj: ['q-debt-rule'] })
   })
 
-  it('operator writes u codes for unreadable dims/third-source hits and retains loudly for an unreadable row', async () => {
-    // Given (a) an unreadable debt dim, (b) a third-source contract hit and
-    // (c) a host with no session.query origin, When the leg runs, Then (a)(b)
-    // WRITE a u-state + `dim-u:*` counter (两清①, readers refuse → recompute)
-    // while (c) RETAINS the old state + `retain:*` counter (两清②留) —
-    // ⛔ nothing is skipped silently any more.
+  it('operator writes u codes for unreadable dims/git third-source hits and the servable t code for a transcript hit', async () => {
+    // Given (a) an unreadable debt dim, (b) a git-log third-source hit,
+    // (c) a transcript third-source hit and (d) a host with no session.query
+    // origin, When the leg runs, Then (a)(b) WRITE a u-state + `dim-u:*`
+    // counter (两清①, readers refuse → recompute), (c) writes the v3 SERVABLE
+    // `bind:'t'` (stamp gated) and (d) RETAINS the old state + `retain:*`
+    // counter (两清②留) — ⛔ nothing is skipped silently any more.
     const lines: string[] = []
     resetMaterializeSkips()
     try {
@@ -442,12 +554,26 @@ describe('stop-turn write leg (refreshHandoffState)', () => {
       const uState = parseHandoffState(unreadable.writes[0]?.extensions[HANDOFF_STATE_KEY] ?? '')
       expect(uState?.debt).toEqual({ n: -1, adj: [] })
 
-      const thirdSources = fixtureSources({ bindings: { [ID]: undefined }, taskRefEvidence: { transcript: 'content/x.md#found' } })
-      const thirdSource = g2Fixture({ sources: thirdSources })
-      await refresh(thirdSource, await greenVerdict(thirdSources))
-      expect(thirdSource.writes).toHaveLength(1)
-      const uBind = parseHandoffState(thirdSource.writes[0]?.extensions[HANDOFF_STATE_KEY] ?? '')
+      const gitThirdSources = fixtureSources({ bindings: { [ID]: undefined }, taskRefEvidence: { commits: 'content/x.md#found' } })
+      const gitThirdSource = g2Fixture({ sources: gitThirdSources })
+      await refresh(gitThirdSource, await greenVerdict(gitThirdSources))
+      expect(gitThirdSource.writes).toHaveLength(1)
+      const uBind = parseHandoffState(gitThirdSource.writes[0]?.extensions[HANDOFF_STATE_KEY] ?? '')
       expect(uBind?.bind).toBe('u')
+
+      // v3: a TRANSCRIPT hit materializes as the servable `t` code, stamped
+      // with the fixture's transcript stamp (read side gates on it).
+      const transcriptSources = fixtureSources({
+        bindings: { [ID]: undefined },
+        taskRefEvidence: { transcript: 'content/x.md#found' },
+        transcriptStamp: '1700000000000:4096',
+      })
+      const transcriptSource = g2Fixture({ sources: transcriptSources })
+      await refresh(transcriptSource, await greenVerdict(transcriptSources))
+      expect(transcriptSource.writes).toHaveLength(1)
+      const tBind = parseHandoffState(transcriptSource.writes[0]?.extensions[HANDOFF_STATE_KEY] ?? '')
+      expect(tBind?.bind).toBe('t')
+      expect(tBind?.tm).toBe('1700000000000:4096')
 
       const noOrigin = g2Fixture({ withOrigin: false })
       await refresh(noOrigin, await greenVerdict())
@@ -533,6 +659,40 @@ describe('seal-check read face (读面换源)', () => {
       vi.restoreAllMocks()
     }
   })
+
+  it('operator serves the v3 t code only while the transcript stamp still matches (tm 把门)', async () => {
+    // Given a state materialized from a transcript third-source hit with a
+    // matching `tm` stamp (fp/ref/arch all fresh), When seal-check runs, Then
+    // the row is SERVED without touching the four-tuple sources; when only the
+    // stamp is tampered, Then it falls back to the live recompute — the v3
+    // serve gate, ⛔ never a transcript answer from an older transcript.
+    const sources = fixtureSources({
+      bindings: { [ID]: undefined },
+      taskRefEvidence: { transcript: G2_REF },
+      transcriptStamp: '1700000000000:4096',
+    })
+    const binding = vi.spyOn(sources, 'binding')
+    const fx = g2Fixture({ sources })
+    await refresh(fx, await greenVerdict(sources))
+    const seeded = parseHandoffState(fx.writes[0]?.extensions[HANDOFF_STATE_KEY] ?? '')
+    expect(seeded?.bind).toBe('t')
+    expect(seeded?.tm).toBe('1700000000000:4096')
+    binding.mockClear()
+
+    const served = await fx.service.sealCheck([ID])
+    expect(binding).not.toHaveBeenCalled()
+    expect(served).toHaveLength(1)
+
+    const drifted = g2Fixture({
+      sources,
+      rowExtensions: { [HANDOFF_STATE_KEY]: serializeHandoffState({ ...seeded!, tm: '1:1' }) },
+    })
+    const driftedBinding = vi.spyOn(sources, 'binding')
+    const recomputed = await drifted.service.sealCheck([ID])
+    expect(driftedBinding).toHaveBeenCalledTimes(1)
+    expect(recomputed).toHaveLength(1)
+    vi.restoreAllMocks()
+  })
 })
 
 // ── 验收判据②：两份读数逐键相等（直接打印）────────────────────────────
@@ -541,7 +701,7 @@ describe('acceptance ② — 列表读数 vs seal-check 读数逐键相等', () 
   it('operator prints both readings of one session and proves them key-for-key equal', async () => {
     // Given one session with a fresh materialized state, When the list-face
     // reader and the seal-check flow each read it, Then both readings carry
-    // the SAME ten keys with EQUAL values — 两灯同读一账 (打印两份读数).
+    // the SAME keys with EQUAL values — 两灯同读一账 (打印两份读数).
     const fx = g2Fixture()
     await refresh(fx, await greenVerdict())
 

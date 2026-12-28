@@ -455,6 +455,13 @@ export function fixtureSources(spec: {
    * nothing found — mirrors a session with no transcript / no commit hit).
    */
   taskRefEvidence?: { readonly transcript?: string | null; readonly commits?: string | null }
+  /**
+   * Transcript content stamp behind the v3 handoff-state `tm` key
+   * (archive-verdict-hotspot-1226 命中率腿); omitted = `''` — no stamp, so the
+   * 可服务三码 (`bind:'t'` / `push:'ax'` / `debt.n:-2`) never serve, exactly
+   * like a transcript that cannot be stat'ed.
+   */
+  transcriptStamp?: string
   /** workspace root; `null` = unresolvable; omitted = {@link FIXTURE_ROOT}. */
   root?: string | null
   /** Workspace owner of a session (board-row root key); omitted = `ws-fixture`. */
@@ -508,6 +515,9 @@ export function fixtureSources(spec: {
       if (found === undefined) return { kind: 'none' } as const
       if (found === null) return null
       return { kind: 'found', taskRef: found } as const
+    },
+    async transcriptStamp() {
+      return spec.transcriptStamp ?? ''
     },
     async taskCommits() {
       if (spec.commits === undefined) return saveHashesOf(save)

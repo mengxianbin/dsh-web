@@ -1,8 +1,8 @@
 /**
  * The materialized handoff state (handoff-archive-unify-1223 G2): the §四
- * ten-key JSON (v2, archive-seal-fastpath-1224) stored under the session
+ * JSON (v3, archive-verdict-hotspot-1226) stored under the session
  * header extension `handoffState`
- * (键序 = `v/at/fp/e8/push/debt/bind/fly/arch/ref`, 值 ≤500 chars — the S0
+ * (键序 = `v/at/fp/e8/push/debt/bind/fly/arch/ref/tm`, 值 ≤500 chars — the S0
  * extension area shape, `session-ext-area-design-1217`, is harness-managed
  * and untouched here).
  *
@@ -33,6 +33,17 @@
  * written (no readings / row unreadable) the previous state is RETAINED and
  * the skip is counted loudly ({@link recordMaterializeSkip} — 响亮计数,
  * ⛔ never a silent return).
+ *
+ * v3（命中率腿, archive-verdict-hotspot-1226, 判据源 = ask 回执选 B「u 码 state
+ * 可服务、schema v2→v3/跨仓契约/金标向量同批改」）: the two refusals that cost a
+ * full recompute on EVERY request become servable codes —
+ * `bind:'t'`（transcript 第三源命中）、`push:'ax'` / `debt.n:-2`（该单提交轴读不
+ * 到）— each carrying the byte-identical source+note the 现算 leg stamps, plus
+ * the `tm` transcript stamp that gates them (a transcript that changed since the
+ * write → mismatch → 现算, ⛔ never a stale serve). `commit-taskref` and the
+ * generic `u`/`-1` refusals are unchanged (no freshness stamp exists for them).
+ * v2 values answer `null` → one-time recompute wave (documented version-bump
+ * behaviour); m-note `task-status.py _HANDOFF_STATE_V` 同批 = 3.
  * @module @linxin666/dsh-session-archive/host/handoff-state
  */
 
@@ -41,6 +52,7 @@ import {
   SRC_DEBT,
   SRC_SAVE,
   SRC_SESSION_QUERY,
+  SRC_THIRD,
   foldFourTuple,
   type ArchiveVerdict,
   type DimReading,
@@ -50,19 +62,19 @@ import {
 /** The extension key this state lives under (业务键单源在业务层; harness 不见语义). */
 export const HANDOFF_STATE_KEY = 'handoffState'
 
-/** Schema version (§四 `v`): parse refuses anything else → readers recompute. v2 = 行级 fp + `u` unreadable codes + `ref` anchor (archive-seal-fastpath-1224); a v1 value answers null → one-time recompute wave. */
-export const HANDOFF_STATE_VERSION = 2
+/** Schema version (§四 `v`): parse refuses anything else → readers recompute. v3 = 可服务枚举 + `tm` transcript stamp (archive-verdict-hotspot-1226 命中率腿: `bind:'t'` / `push:'ax'` / `debt.n:-2` 从「写 u 拒服」升为可服务, 判据源 = ask 回执选 B「u 码 state 可服务、schema v2→v3/跨仓契约/金标向量同批改」); a v2 value answers null → one-time recompute wave (same documented behaviour as the v1→v2 bump). Cross-repo contract = m-note `scripts/dsh/task-status.py _HANDOFF_STATE_V` 同批改. */
+export const HANDOFF_STATE_VERSION = 3
 
 /** The S0 extension-value budget (≤500 chars, harness-enforced shape). */
 export const HANDOFF_STATE_VALUE_MAX = 500
 
-/** §四 debt block: `n` = mechanical per-turn count (`-1` = unreadable, v2), `adj` = sticky receipts (收口写, never refreshed). */
+/** §四 debt block: `n` = mechanical per-turn count (`-1` = unreadable, `-2` = 轴读不到 task-commits-unreadable, v3 可服务), `adj` = sticky receipts (收口写, never refreshed). */
 export interface HandoffStateDebt {
   readonly n: number
   readonly adj: readonly string[]
 }
 
-/** §四 state schema — the ten keys (v2), verbatim. `u` = unreadable (两清①), `ref` = taskRef anchor (两清②: 绑定漂移清零可见). */
+/** §四 state schema — the eleven keys (v3), verbatim. `u` = unreadable (两清①, 仍拒服), `t`/`ax`/`-2` = 可服务的读不到码 (v3), `ref` = taskRef anchor (两清②: 绑定漂移清零可见), `tm` = transcript content stamp (v3, 可服务三码的服务前提). */
 export interface HandoffState {
   readonly v: number
   readonly at: string
@@ -70,22 +82,41 @@ export interface HandoffState {
   readonly e8: 'x' | 'o' | 'm' | 'u'
   readonly push: string
   readonly debt: HandoffStateDebt
-  readonly bind: 'alive' | 'dead' | 'none' | 'u'
+  readonly bind: 'alive' | 'dead' | 'none' | 'u' | 't'
   readonly fly: number
   readonly arch: 0 | 1
   readonly ref: string
+  /** `mtimeMs:size` of the session's latest transcript at write time; absent on a value that predates v3, `''` when unreadable — either way the 可服务三码 refuse to serve. */
+  readonly tm?: string
 }
 
-/** The ten keys in §四 order (the acceptance① 键齐 check reads this list). */
-export const HANDOFF_STATE_KEYS = ['v', 'at', 'fp', 'e8', 'push', 'debt', 'bind', 'fly', 'arch', 'ref'] as const
+/** The keys in §四 order (the acceptance① 键齐 check reads this list; 11 keys since v3). */
+export const HANDOFF_STATE_KEYS = ['v', 'at', 'fp', 'e8', 'push', 'debt', 'bind', 'fly', 'arch', 'ref', 'tm'] as const
 
 /** `push` value vocabulary: the repos cell when the reading carries it, `ok` for a reached n/n (the exact n lives in no DimReading note). */
 const PUSH_OK = 'ok'
 const PUSH_CELL_RE = /^\d+\/\d+$/
 
 /**
+ * v3 可服务码 (archive-verdict-hotspot-1226 命中率腿): the three readings that
+ * used to fold to `u`/`-1` (→ reader refuses → 现算 every request) and are now
+ * SERVED, each mapped to the byte-identical note the 现算 leg stamps:
+ * - `bind: 't'` = `contract` note `transcript-taskref` (transcript third-source hit)
+ * - `push: 'ax'` / `debt.n: -2` = note `task-commits-unreadable` (该单提交轴读不到)
+ *
+ * `bind: 'c'` (commit-taskref) deliberately STAYS `u`: that evidence comes from
+ * a full-history `git log` scan with no cheap freshness stamp — serving it
+ * could never prove the history is unchanged (⛔ fail-closed kept).
+ */
+const BIND_TRANSCRIPT = 't'
+const PUSH_AXIS = 'ax'
+/** `debt.n` for the servable axis-unreadable reading; `-1` stays the generic unreadable. */
+const DEBT_AXIS = -2
+const DEBT_UNREADABLE = -1
+
+/**
  * Parse one handoffState value (string JSON or already-decoded object) with
- * the full ten-key + shape check. ANY deviation — not JSON, wrong `v`,
+ * the full key + shape check. ANY deviation — not JSON, wrong `v`,
  * missing key, bad enum, bad debt block — answers `null`, and the caller
  * falls back to the live recompute (fail-closed, ⛔ never a partial state).
  * Extra keys are tolerated (forward noise within `v` never breaks a reader).
@@ -108,16 +139,21 @@ export function parseHandoffState(raw: unknown): HandoffState | null {
   if (typeof record.at !== 'string' || record.at === '') return null
   if (typeof record.fp !== 'string' || record.fp === '') return null
   if (record.e8 !== 'x' && record.e8 !== 'o' && record.e8 !== 'm' && record.e8 !== 'u') return null
-  if (typeof record.push !== 'string' || !(record.push === PUSH_OK || PUSH_CELL_RE.test(record.push) || record.push === 'u')) return null
-  if (record.bind !== 'alive' && record.bind !== 'dead' && record.bind !== 'none' && record.bind !== 'u') return null
+  if (typeof record.push !== 'string' || !(record.push === PUSH_OK || PUSH_CELL_RE.test(record.push) || record.push === 'u' || record.push === PUSH_AXIS)) return null
+  if (record.bind !== 'alive' && record.bind !== 'dead' && record.bind !== 'none' && record.bind !== 'u' && record.bind !== BIND_TRANSCRIPT) return null
   if (typeof record.fly !== 'number' || !Number.isInteger(record.fly) || record.fly < 0) return null
   if (record.arch !== 0 && record.arch !== 1) return null
   if (typeof record.ref !== 'string') return null
+  // `tm` (v3): tolerated when absent (a value written before the stamp landed
+  // still parses — the SERVE gate below is what refuses it), rejected outright
+  // when present with a non-string shape (⛔ never a half-parsed state).
+  const tm = record.tm
+  if (tm !== undefined && typeof tm !== 'string') return null
   const debt = record.debt
   if (typeof debt !== 'object' || debt === null || Array.isArray(debt)) return null
   const n = (debt as Record<string, unknown>).n
   const adj = (debt as Record<string, unknown>).adj
-  if (typeof n !== 'number' || !Number.isInteger(n) || n < -1) return null
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < DEBT_AXIS) return null
   if (!Array.isArray(adj) || adj.some((item) => typeof item !== 'string')) return null
   return {
     v: HANDOFF_STATE_VERSION,
@@ -130,6 +166,7 @@ export function parseHandoffState(raw: unknown): HandoffState | null {
     fly: record.fly,
     arch: record.arch,
     ref: record.ref,
+    ...(tm === undefined ? {} : { tm }),
   }
 }
 
@@ -173,10 +210,12 @@ export interface HandoffStateInput {
   readonly push: string
   readonly debtN: number
   readonly adj: readonly string[]
-  readonly bind: 'alive' | 'dead' | 'none' | 'u'
+  readonly bind: 'alive' | 'dead' | 'none' | 'u' | 't'
   readonly fly: number
   readonly arch: 0 | 1
   readonly ref: string
+  /** Transcript content stamp `mtimeMs:size` (v3, always written; `''` = transcript unreadable → the 可服务三码 will not serve). */
+  readonly tm: string
   readonly at?: string
 }
 
@@ -199,27 +238,36 @@ export function buildHandoffState(input: HandoffStateInput): HandoffState {
     fly: input.fly,
     arch: input.arch,
     ref: input.ref,
+    tm: input.tm,
   }
 }
 
-/** The §四 codes folded out of one four-tuple (write side); `u` / `-1` = unreadable dim (v2 两清①). */
+/** The §四 codes folded out of one four-tuple (write side); `u` / `-1` = unreadable dim that still refuses to serve (v2 两清①), `t` / `ax` / `-2` = v3 可服务码 (same reading, byte-identical note on the read side). */
 export interface HandoffStateCodes {
   readonly e8: 'x' | 'o' | 'm' | 'u'
   readonly push: string
   readonly debtN: number
-  readonly bind: 'alive' | 'dead' | 'none' | 'u'
+  readonly bind: 'alive' | 'dead' | 'none' | 'u' | 't'
 }
 
 /**
  * Convert four-tuple readings into §四 codes — v2 NEVER answers `null`: an
  * unreadable dim folds to `u` (`debt.n = -1`) and a third-source contract hit
- * (`transcript-taskref` / `commit-taskref`) folds to `bind: 'u'`, so the
- * write leg records the attempt in-state (两清①, auditable) while readers
- * refuse `u` states and recompute — the SAME fail-closed verdict the old
- * blanket skip produced, minus the silent blind spot. Only a missing
- * four-tuple (the caller's `readings === undefined` check) prevents a write.
+ * (`commit-taskref`) folds to `bind: 'u'`, so the write leg records the
+ * attempt in-state (两清①, auditable) while readers refuse those states and
+ * recompute — the SAME fail-closed verdict the old blanket skip produced,
+ * minus the silent blind spot.
+ *
+ * v3 (archive-verdict-hotspot-1226 命中率腿, ask 回执选 B): TWO of those
+ * refusals become SERVED codes — `transcript-taskref` → `bind: 't'` and
+ * `task-commits-unreadable` → `push: 'ax'` / `debt.n: -2` — each mapped to
+ * the SAME note the live leg stamps, so a state-served row and a 现算 row are
+ * byte-identical ({@link stateFourTuple} is the exact inverse).
+ * `commit-taskref` stays `u`: its `git log` evidence has no freshness stamp.
+ * Only a missing four-tuple (the caller's `readings === undefined` check)
+ * prevents a write.
  * @param readings - the freshly computed four-tuple.
- * @returns the codes, always representable as a v2 state.
+ * @returns the codes, always representable as a v3 state.
  */
 export function codesOfReadings(readings: FourTuple): HandoffStateCodes {
   const contract = readings.contract
@@ -227,6 +275,7 @@ export function codesOfReadings(readings: FourTuple): HandoffStateCodes {
   if (contract.state === 'pass' && contract.note === 'alive-binding') bind = 'alive'
   else if (contract.state === 'fail' && contract.note === 'binding-not-alive') bind = 'dead'
   else if (contract.state === 'pass' && contract.note === 'non-task-session') bind = 'none'
+  else if (contract.state === 'pass' && contract.note === 'transcript-taskref') bind = BIND_TRANSCRIPT
   else bind = 'u'
 
   const e8Reading = readings.e8
@@ -242,15 +291,17 @@ export function codesOfReadings(readings: FourTuple): HandoffStateCodes {
   else if (pushed.state === 'fail') {
     const cell = /^not-reached-(\d+)of(\d+)$/.exec(pushed.note)
     push = cell === null ? 'u' : `${cell[1]}/${cell[2]}`
-  } else push = 'u'
+  } else if (pushed.state === 'unreadable' && pushed.note === 'task-commits-unreadable') push = PUSH_AXIS
+  else push = 'u'
 
   const debt = readings.debt
   let debtN: number
   if (debt.state === 'pass') debtN = 0
   else if (debt.state === 'fail') {
     const count = /^debt-markers-(\d+)$/.exec(debt.note)
-    debtN = count === null ? -1 : Number(count[1])
-  } else debtN = -1
+    debtN = count === null ? DEBT_UNREADABLE : Number(count[1])
+  } else if (debt.state === 'unreadable' && debt.note === 'task-commits-unreadable') debtN = DEBT_AXIS
+  else debtN = DEBT_UNREADABLE
 
   return { e8, push, debtN, bind }
 }
@@ -277,7 +328,11 @@ export function stateFourTuple(state: HandoffState): FourTuple {
     ? { state: 'pass', source: SRC_SESSION_QUERY, note: 'alive-binding' }
     : state.bind === 'dead'
       ? { state: 'fail', source: SRC_SESSION_QUERY, note: 'binding-not-alive' }
-      : { state: 'unreadable', source: SRC_SESSION_QUERY, note: 'state-unreadable' }
+      : state.bind === BIND_TRANSCRIPT
+        // v3 可服务: the transcript third-source hit, stamped with the SAME
+        // source+note the 现算 leg stamps (byte-identical row).
+        ? { state: 'pass', source: SRC_THIRD, note: 'transcript-taskref' }
+        : { state: 'unreadable', source: SRC_SESSION_QUERY, note: 'state-unreadable' }
   const e8: DimReading = state.e8 === 'x'
     ? { state: 'pass', source: SRC_BOARD, note: 'e8-done' }
     : state.e8 === 'o'
@@ -288,6 +343,7 @@ export function stateFourTuple(state: HandoffState): FourTuple {
   let pushed: DimReading
   if (state.push === '0/0') pushed = { state: 'pass', source: SRC_SAVE, note: 'no-changed-repos' }
   else if (state.push === PUSH_OK) pushed = { state: 'pass', source: SRC_SAVE, note: 'reached-push-lines' }
+  else if (state.push === PUSH_AXIS) pushed = { state: 'unreadable', source: SRC_SAVE, note: 'task-commits-unreadable' }
   else if (state.push === 'u') pushed = { state: 'unreadable', source: SRC_SAVE, note: 'state-unreadable' }
   else {
     const [reached, changed] = state.push.split('/').map(Number)
@@ -295,9 +351,11 @@ export function stateFourTuple(state: HandoffState): FourTuple {
   }
   const debt: DimReading = state.debt.n === 0
     ? { state: 'pass', source: SRC_DEBT, note: 'no-debt-markers' }
-    : state.debt.n === -1
-      ? { state: 'unreadable', source: SRC_DEBT, note: 'state-unreadable' }
-      : { state: 'fail', source: SRC_DEBT, note: `debt-markers-${String(state.debt.n)}` }
+    : state.debt.n === DEBT_AXIS
+      ? { state: 'unreadable', source: SRC_DEBT, note: 'task-commits-unreadable' }
+      : state.debt.n === DEBT_UNREADABLE
+        ? { state: 'unreadable', source: SRC_DEBT, note: 'state-unreadable' }
+        : { state: 'fail', source: SRC_DEBT, note: `debt-markers-${String(state.debt.n)}` }
   return { contract, e8, pushed, debt }
 }
 
