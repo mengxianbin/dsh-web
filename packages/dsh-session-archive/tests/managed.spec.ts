@@ -37,7 +37,7 @@ import { makeArchiveRoutes } from '../src/host/routes.ts'
 import { ArchiveService } from '../src/host/janitor.ts'
 import { defaultManagedMode, deserializeManaged, managedPath, readManaged, resolveManaged, writeManaged } from '../src/host/managed-store.ts'
 import { deserializeLedger } from '../src/host/ledger.ts'
-import { createFakeHost, fakeContext, fixtureSources, greenHandoffReader } from './fixtures.ts'
+import { createFakeHost, fakeContext, fixtureSources, greenHandoffReader, identityRowsFor } from './fixtures.ts'
 
 function startServer(routes: WebRoute[]): Promise<{ server: Server; url: string }> {
   return new Promise((resolve) => {
@@ -74,17 +74,24 @@ const REF = 'content/tech/ai/dsh/tasks.md#managed-task'
 
 /** A green four-tuple service over a fake home (so the managed gate is the only refusal left). */
 function greenService(host: ReturnType<typeof createFakeHost>): ArchiveService {
+  const attention = (host as { attentionRecords?: Record<string, string> }).attentionRecords
   return new ArchiveService(fakeContext(host) as never, {
     dshHome: host.home,
     verdictSources: fixtureSources({ bindings: { [SID]: { taskRef: REF, workspaceId: 'ws-1' } } }),
     handoffReader: greenHandoffReader,
+    // session-attention-ext-1228: the type default reads the class off the
+    // session's own extension record (injected here; production fetches
+    // `session.query` rows). The retired account file is never written.
+    ...(attention === undefined ? {} : { identityRows: identityRowsFor(attention) }),
   })
 }
 
 function greenHost(options: { attention?: Record<string, { class: string }> } = {}): ReturnType<typeof createFakeHost> {
   const host = createFakeHost({ feedItems: [{ sessionId: SID, updatedAt: 1 }], persistedIds: [SID] })
   if (options.attention !== undefined) {
-    writeFileSync(join(host.home, 'session-attention.json'), JSON.stringify({ sessions: options.attention }))
+    (host as { attentionRecords?: Record<string, string> }).attentionRecords = Object.fromEntries(
+      Object.entries(options.attention).map(([id, entry]) => [id, entry.class]),
+    )
   }
   return host
 }

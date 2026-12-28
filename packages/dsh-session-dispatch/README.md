@@ -21,9 +21,12 @@ pending inbox survives, so the Session can be woken again through
 session-send. Every
 dispatch also declares a `sessionClass` (`human` by default; `bot-boss` for
 bot duty sessions; `bot-worker` for bot-dispatched task work; the legacy `bot`
-spelling normalizes to `bot-worker`) into the attention ledger
-(`$DSH_HOME/session-attention.json`), which applies each Session's default
-pin state exactly once, and every persisted class is folded into the
+spelling normalizes to `bot-worker`) into the Session's own extension area
+(`extensions.attention`, written through `sessionController.updateExtensions`
+and persisted as the session's sidecar `state.json` — session-attention-ext-
+1228; the device-level `$DSH_HOME/session-attention.json` account is retired
+by a one-time boot migration and no pin is applied anywhere), and every
+persisted class is folded into the
 `sessionClass` Session projection so it rides `SessionSummary
 .projectionValues` — the same list channel the session id comes from.
 Host-only — the package declares no `dsh.client`
@@ -65,7 +68,7 @@ Body (JSON, at most 1 MiB):
 | `mode` | string | no | Agent preset id passed to session create |
 | `permission` | string | no | One of `read-only`, `workspace-write`, `danger-full-access`; pinned with `/permission` before the prompt |
 | `taskRef` | string | no | Opaque caller-chosen task reference (recommended shape `<board path>#<item anchor>`); gates re-dispatch — the live-session check reads the native `GET /api/session.query` live row (fsm-retire L8b 批3a 换源) plus the quick ledger's live-binding regression gate, and writes no ledger row. A `bot-boss` or anchor-less dispatch is exempt from the gate (boss rotation never double-blocks). A `bot-worker` dispatch must carry it (worker bottom line, no-ticket-scan-1203②): missing = `400 TICKET_REQUIRED`, and an anchored ref whose board row does not exist = `400 BOARD_ROW_BLOCKED` (fail-closed, refused before any session work) |
-| `sessionClass` | string | no | `human`, `bot-boss`, or `bot-worker` (default `human` when absent; legacy `bot` accepted as `bot-worker`): the Session's attention class — `human` and `bot-boss` take the default pin (human-dispatched work, bot duty sessions), `bot-worker` stays unpinned (bot-dispatched task work) |
+| `sessionClass` | string | no | `human`, `bot-boss`, or `bot-worker` (default `human` when absent; legacy `bot` accepted as `bot-worker`): the Session's attention class, persisted as the Session's own `extensions.attention` record (session-attention-ext-1228). It feeds the archive identity gate, the managed-mode default and the hover card; the retired default-pin leg applies nothing (user ruling 2026-12-28, "UI pin 已废") |
 
 Responses: `200 { ok, sessionId }`, `400` invalid body, rejected Host
 command, or a refused worker ticket (`TICKET_REQUIRED` / `BOARD_ROW_BLOCKED`),
@@ -83,20 +86,31 @@ and the failed-binding-write branch left with the writer — one `200` shape
 only. A failed attention-ledger write answers `200` with
 `attentionRecorded: false` for the same session-is-live reason.
 
-#### Attention defaults
+#### Attention records (extension carrier)
 
-The attention ledger classifies Sessions and applies a **one-time** default
-pin: the Host startup pass pins every current workspace member that has no
-record yet (undeclared Sessions predate the ledger and count as `human`),
-the dispatch declaration applies at creation, and the first real user
-message covers anything both missed. `human` and `bot-boss` pin, `bot-worker`
-leaves the pin set
-alone. Once a Session's default has been applied (`defaultApplied: true`),
-no later pass ever changes that pin — a manual pin/unpin survives every
-restart, and subagent children, side threads, and forks (never workspace
-members) are never recorded or pinned. A corrupt ledger is quarantined to
-`<path>.corrupt-<epoch>` and rebuilt, degrading to `human` on the next
-startup pass.
+The attention ledger classifies Sessions into their own extension area
+(`extensions.attention`, one string-JSON record per Session):
+the Host startup pass fills a `human` record for every current workspace
+member that has none (undeclared Sessions predate the record and count as
+`human`), the dispatch declaration writes at creation (overwriting a
+differing class — the declaration is the freshest fact), and the first real
+user message covers anything both missed. There is **no pin**: the
+default-pin leg retired with the device-level account (user ruling
+2026-12-28, "UI pin 已废"). Subagent children, side threads, and forks
+(never workspace members) are never recorded. An unreadable row face
+(`session.query` down) skips the pass with a loud warning instead of
+clobbering a stored class, while a dispatch declaration — made against a
+Session this call just created — writes even when the read came back
+empty.
+
+The retired `$DSH_HOME/session-attention.json` account is handled once at
+boot (`src/host/legacy-attention.ts`): current workspace members' records
+are folded into their Sessions through the SAME `updateExtensions` write
+path (fresher Session records win, non-member records are dropped by
+design), then the file is renamed to
+`session-attention.json.retired-<epoch>`; a corrupt document is quarantined
+to `.corrupt-<epoch>` instead. Any unresolved step keeps the file in place
+and warns loudly — the next boot retries (⛔ never a silent partial).
 
 Every class the ledger persists is also folded into the **`sessionClass`
 Session projection** (`src/host/class-projection.ts`, record type
@@ -189,9 +203,15 @@ through `findAlive`).
   session-stop).
 - `src/host/bindings.ts` — the quick ledger: atomic binding persistence under
   `$DSH_HOME`, live-aliveness lookup, fail-open corrupt-ledger rebuild.
-- `src/host/attention.ts` — the attention ledger: sessionClass records under
-  `$DSH_HOME`, the once-per-Session default-pin pass, workspace-membership
-  gating, fail-open corrupt-ledger rebuild.
+- `src/host/attention.ts` — the attention ledger: one `extensions.attention`
+  record per Session, read in batches off `GET /api/session.query?ids=` and
+  written through `sessionController.updateExtensions` (the harness persists
+  it as the session's `state.json`); workspace-membership gating, the
+  startup/declaration/first-message settle paths, fail-open on an unreadable
+  row face.
+- `src/host/legacy-attention.ts` — one-time migration and retirement of the
+  device-level `$DSH_HOME/session-attention.json` account (members-only
+  fold-in, retire/quarantine rename, no silent partial).
 - `src/host/loopback.ts`, `src/host/http.ts`, `src/dsh-home.ts`,
   `src/mount-once.ts` — generated copies of the repository-shared host modules
   (edit `shared/host/*` and run `node scripts/sync-shared.mjs`).
