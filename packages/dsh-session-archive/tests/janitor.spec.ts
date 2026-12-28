@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ArchiveService, BusyError, PlanMismatchError, type ArchiveServiceOptions } from '../src/host/janitor.ts'
 import { writeJsonAtomic } from '../src/host/ledger.ts'
-import { fakeContext, fixtureSources, greenHandoffReader, redHandoffReader, writeProjcache, writeProjcacheSessionFile, type FakeHost } from './fixtures.ts'
+import { fakeContext, fixtureSources, greenHandoffReader, identityRowsFor, redHandoffReader, writeProjcache, writeProjcacheSessionFile, type FakeHost } from './fixtures.ts'
 import { createFakeHost } from './fixtures.ts'
 
 function makeService(host: FakeHost, config: Record<string, unknown> = {}, options: ArchiveServiceOptions = {}): ArchiveService {
@@ -105,28 +105,18 @@ describe('archive / unarchive ledger', () => {
 })
 
 describe('identity gate (triclass decision table)', () => {
-  function writeIdentity(host: FakeHost, sessions: Record<string, string>): void {
-    writeFileSync(
-      join(host.home, 'session-attention.json'),
-      JSON.stringify({
-        version: 1,
-        sessions: Object.fromEntries(Object.entries(sessions).map(([id, cls]) => [id, { class: cls, defaultApplied: true, source: 'dispatch', updatedAt: 't' }])),
-      }),
-      'utf8',
-    )
-  }
-
   it('applies the decision table per id and stamps the actor into the ledger', async () => {
     const host = createFakeHost({
       feedItems: [{ sessionId: 'session-worker', updatedAt: 1 }, { sessionId: 'session-human', updatedAt: 2 }],
       persistedIds: ['session-worker', 'session-human'],
     })
-    writeIdentity(host, {
-      'session-boss': 'bot-boss',
-      'session-worker': 'bot-worker',
-      'session-human': 'human',
+    const service = await settledService(host, {}, {
+      identityRows: identityRowsFor({
+        'session-boss': 'bot-boss',
+        'session-worker': 'bot-worker',
+        'session-human': 'human',
+      }),
     })
-    const service = await settledService(host)
 
     // worker -> boss rules: a bot-boss archives its worker and the actor lands in the ledger.
     const allowed = await service.archive(['session-worker'], 'manual', undefined, 'session-boss')
@@ -166,16 +156,17 @@ describe('identity gate (triclass decision table)', () => {
       feedItems: [{ sessionId: 'session-human', updatedAt: 1 }],
       persistedIds: ['session-human'],
     })
-    writeIdentity(host, {
-      'session-boss': 'bot-boss',
-      'session-human': 'human',
-    })
     writeFileSync(
       join(host.home, 'duty-flags.json'),
       JSON.stringify({ version: 1, flags: { 'session-human': { duty: true, setAt: 't', setBy: 'human' } } }),
       'utf8',
     )
-    const service = await settledService(host)
+    const service = await settledService(host, {}, {
+      identityRows: identityRowsFor({
+        'session-boss': 'bot-boss',
+        'session-human': 'human',
+      }),
+    })
 
     const allowed = await service.archive(['session-human'], 'manual', undefined, 'session-boss')
     expect(allowed.results).toEqual([{ id: 'session-human', status: 'ok' }])
@@ -190,11 +181,12 @@ describe('identity gate (triclass decision table)', () => {
       feedItems: [{ sessionId: 'session-human', updatedAt: 1 }],
       persistedIds: ['session-human'],
     })
-    writeIdentity(host, {
-      'session-boss': 'bot-boss',
-      'session-human': 'human',
+    const service = await settledService(host, {}, {
+      identityRows: identityRowsFor({
+        'session-boss': 'bot-boss',
+        'session-human': 'human',
+      }),
     })
-    const service = await settledService(host)
 
     const denied = await service.archive(['session-human'], 'manual', undefined, 'session-boss')
     expect(denied.results[0]).toMatchObject({ status: 'skipped', reason: 'identity-denied' })

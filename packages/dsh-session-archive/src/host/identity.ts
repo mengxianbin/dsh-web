@@ -2,14 +2,21 @@
  * Archive identity gate: the triclass decision table that every plugin
  * archive passes before touching a session (user ruling, 2026-10-29).
  *
- * The table reads `$DSH_HOME/session-attention.json` — the dispatch
- * plugin's attention ledger — so the archive channel and the pin channel
- * answer "who is this session" from one account. Three classes exist:
+ * The table reads each Session's OWN extension area — the `attention`
+ * record the dispatch plugin writes through `sessionController.updateExtensions`
+ * and harness persists as the session's sidecar `state.json`
+ * (session-attention-ext-1228) — fetched in one batch off the native
+ * `GET /api/session.query?ids=` row face, so the archive channel and the
+ * dispatch channel answer "who is this session" from one per-session
+ * carrier. The device-level account `$DSH_HOME/session-attention.json`
+ * that this gate used to read retired with that task: its live records
+ * were folded into their Sessions and the file renamed out of service,
+ * and nothing here reads it any more. Three classes exist:
  * `human`, `bot-boss` (duty: rotation shifts, watchdog takeovers), and
  * `bot-worker` (bot-dispatched task work); a row with the legacy two-value
  * `bot` class counts as `bot-worker`, and a session with no record at all
  * counts as `human` (the fail-toward-protection default shared with the
- * attention ledger itself).
+ * attention writer itself).
  *
  * The decision table, with no exemptions (worker archived by boss, boss
  * archived by the successor boss, everything else by a human):
@@ -37,16 +44,60 @@
  * actor is self-reported over the loopback REST — a self-reported identity
  * stops honest-but-mistaken automation (the 13:53 R16 misarchive), not a
  * lying caller.
+ *
+ * Failure direction (unchanged from the file era): an unreadable row face
+ * yields an EMPTY table, which the rules above turn into "every target
+ * counts human, every session actor is denied" — fail toward refusing
+ * automation, while channel (`manual`) actors keep human-driven archives
+ * working.
  * @module @linxin666/dsh-session-archive/host/identity
  */
 
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { canonicalSessionId } from './session-files.ts'
 
-/** One session identity class, mirroring the attention ledger's SessionClass. */
+/** One session identity class, mirroring the attention writer's SessionClass. */
 export type IdentityClass = 'human' | 'bot-boss' | 'bot-worker'
 
+/**
+ * The extension key carrying a session's attention record (string JSON).
+ * Business-layer copy of the dispatch plugin's key — both sides own the
+ * spelling themselves, no cross-package import (same convention as
+ * `handoffState`).
+ */
+export const ATTENTION_EXTENSION_KEY = 'attention'
+
 const BARE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** One `session.query` row as the identity reader consumes it. */
+export interface IdentityRow {
+  readonly id: string
+  readonly extensions?: Readonly<Record<string, string>>
+}
+
+/**
+ * The batch row source the identity table reads through: canonical ids in,
+ * rows out. `null` = the face is unreadable (transport / shape failure) —
+ * the caller folds that to an empty table, exactly like the old absent
+ * file. Production defaults to the loopback `session.query` batch fetch;
+ * specs inject an in-memory map (or `null` for the unreadable face).
+ */
+export type IdentityRowsSource = (ids: readonly string[]) => Promise<readonly IdentityRow[] | null>
+
+/**
+ * The canonical id a session-shaped actor spells, or `undefined` for a
+ * channel name / blank / absent actor.
+ * @param actor - caller-declared session id or channel name.
+ * @returns the canonical session id, or undefined when the actor is not session-shaped.
+ */
+export function actorSessionId(actor: string | undefined): string | undefined {
+  if (actor === undefined) return undefined
+  const trimmed = actor.trim()
+  if (trimmed === '') return undefined
+  if (trimmed.startsWith('session-')) return trimmed
+  return BARE_UUID.test(trimmed) ? `session-${trimmed}` : undefined
+}
 
 /**
  * Resolve the acting identity of one archive call against the table.
@@ -58,15 +109,10 @@ const BARE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
  */
 export function resolveActorClass(actor: string | undefined, table: ReadonlyMap<string, IdentityClass>): IdentityClass | undefined {
   if (actor === undefined) return undefined
-  const trimmed = actor.trim()
-  if (trimmed === '') return undefined
-  const canonical = trimmed.startsWith('session-')
-    ? trimmed
-    : BARE_UUID.test(trimmed)
-      ? `session-${trimmed}`
-      : undefined
-  if (canonical === undefined) return 'human' // channel name declared by a human caller
-  return table.get(canonical)
+  if (actor.trim() === '') return undefined
+  const canonical = actorSessionId(actor)
+  // A non-session name is a channel declared by a human caller.
+  return canonical === undefined ? 'human' : table.get(canonical)
 }
 
 /**
@@ -88,36 +134,56 @@ export function mayArchive(actorClass: IdentityClass | undefined, targetClass: I
 }
 
 /**
- * Read the attention ledger as an identity table. Tolerant by construction:
- * an absent, unreadable, or corrupt file yields an empty table, which the
- * rules above turn into "every target counts human, every session actor is
- * denied" — fail toward refusing automation, while channel (`manual`)
- * actors keep human-driven archives working.
- * @param dshHome - resolved DSH home directory.
- * @returns identity classes keyed by canonical session id.
+ * Parse one row's `extensions.attention` value into an identity class.
+ * Tolerant by construction: a malformed or foreign value reads as no
+ * record (the caller counts that session `human`), and the legacy
+ * two-value `bot` spelling normalizes to `bot-worker`.
+ * @param row - one `session.query` row.
+ * @returns the class, or undefined when the row carries no readable record.
  */
-export async function readIdentityTable(dshHome: string): Promise<Map<string, IdentityClass>> {
-  const table = new Map<string, IdentityClass>()
-  let raw: string
-  try {
-    raw = await readFile(join(dshHome, 'session-attention.json'), 'utf8')
-  } catch {
-    return table
-  }
+export function identityClassOfRow(row: IdentityRow): IdentityClass | undefined {
+  const value = row.extensions?.[ATTENTION_EXTENSION_KEY]
+  if (typeof value !== 'string') return undefined
   let parsed: unknown
   try {
-    parsed = JSON.parse(raw)
+    parsed = JSON.parse(value)
+  } catch {
+    return undefined
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+  const cls = (parsed as { class?: unknown }).class
+  if (cls === 'human' || cls === 'bot-boss' || cls === 'bot-worker') return cls
+  if (cls === 'bot') return 'bot-worker' // pre-triclass record
+  return undefined
+}
+
+/**
+ * Read the identity table for a set of sessions through the batch row
+ * source (session-attention-ext-1228: `session.query` rows in, classes
+ * out). Empty table on ANY failure — absent ids, an unreadable face, a
+ * throwing source — which the rules above turn into "every target counts
+ * human, every session actor is denied" (fail toward refusing automation,
+ * while channel actors keep human-driven archives working).
+ * @param source - the batch row face (production = loopback `session.query`).
+ * @param ids - canonical session ids the caller needs classes for (targets
+ * plus the session-shaped actor).
+ * @returns identity classes keyed by canonical session id.
+ */
+export async function readIdentityTable(source: IdentityRowsSource, ids: readonly string[]): Promise<Map<string, IdentityClass>> {
+  const table = new Map<string, IdentityClass>()
+  const wanted = [...new Set(ids.map((id) => canonicalSessionId(id)))]
+  if (wanted.length === 0) return table
+  let rows: readonly IdentityRow[] | null
+  try {
+    rows = await source(wanted)
   } catch {
     return table
   }
-  if (typeof parsed !== 'object' || parsed === null) return table
-  const sessions = (parsed as { sessions?: unknown }).sessions
-  if (typeof sessions !== 'object' || sessions === null) return table
-  for (const [id, value] of Object.entries(sessions as Record<string, unknown>)) {
-    if (id === '' || typeof value !== 'object' || value === null) continue
-    const cls = (value as { class?: unknown }).class
-    if (cls === 'human' || cls === 'bot-boss' || cls === 'bot-worker') table.set(id, cls)
-    else if (cls === 'bot') table.set(id, 'bot-worker') // pre-triclass row
+  if (rows === null) return table
+  for (const row of rows) {
+    if (typeof row?.id !== 'string' || row.id === '') continue
+    const cls = identityClassOfRow(row)
+    if (cls !== undefined) table.set(canonicalSessionId(row.id), cls)
   }
   return table
 }

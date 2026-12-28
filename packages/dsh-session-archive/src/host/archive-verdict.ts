@@ -1066,6 +1066,60 @@ export async function fetchSessionQueryRowStrict(
 }
 
 /**
+ * The `?ids=` entries ONE request may carry (harness `SESSION_QUERY_IDS_MAX`);
+ * {@link fetchSessionQueryRows} chunks its batches to match. A smaller
+ * harness cap answers 400 → the whole batch folds to `null` rather than
+ * silently returning a partial table.
+ */
+const SESSION_QUERY_IDS_MAX = 64
+
+/** Shape one raw `session.query` entry into a row; malformed entries answer undefined. */
+function shapeSessionQueryRow(raw: unknown): SessionQueryRow | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const entry = raw as { id?: unknown; taskRef?: unknown; extensions?: unknown; archived?: unknown }
+  if (typeof entry.id !== 'string' || entry.id === '') return undefined
+  const extensions = typeof entry.extensions === 'object' && entry.extensions !== null && !Array.isArray(entry.extensions)
+    ? entry.extensions as Record<string, unknown>
+    : undefined
+  return {
+    id: entry.id,
+    ...(typeof entry.taskRef === 'string' && entry.taskRef !== '' ? { taskRef: entry.taskRef } : {}),
+    ...(extensions === undefined ? {} : { extensions: extensions as Record<string, string> }),
+    ...(entry.archived === true ? { archived: true } : {}),
+  }
+}
+
+/**
+ * Fetch MANY sessions' rows from the native narrow face
+ * `GET /api/session.query?ids=` (session-attention-ext-1228: the identity
+ * gate's batch read). Same URL, same row-shape rules as
+ * {@link fetchSessionQueryRowStrict} — only the batching differs: ids are
+ * canonicalized, deduped and chunked at the harness cap.
+ * @param origin - loopback origin of this host.
+ * @param ids - session ids in any spelling; rows come back as stored.
+ * @returns the rows of every id that has one, or `null` when ANY chunk
+ *   fails (non-200 / malformed body / transport) — unreadable is the whole
+ *   batch, never a silent partial.
+ */
+export async function fetchSessionQueryRows(origin: string, ids: readonly string[]): Promise<SessionQueryRow[] | null> {
+  const wanted = [...new Set(ids.map((id) => canonicalSessionId(id)))]
+  if (wanted.length === 0) return []
+  const rows: SessionQueryRow[] = []
+  for (let index = 0; index < wanted.length; index += SESSION_QUERY_IDS_MAX) {
+    const chunk = wanted.slice(index, index + SESSION_QUERY_IDS_MAX)
+    const body = await fetchJson(`${origin}/api/session.query?ids=${encodeURIComponent(chunk.join(','))}`)
+    if (typeof body !== 'object' || body === null) return null
+    const record = body as { ok?: unknown; rows?: unknown }
+    if (record.ok !== true || !Array.isArray(record.rows)) return null
+    for (const raw of record.rows) {
+      const row = shapeSessionQueryRow(raw)
+      if (row !== undefined) rows.push(row)
+    }
+  }
+  return rows
+}
+
+/**
  * The ONE shared row read of a request (archive-verdict-hotspot-1226 ①): both
  * the binding leg ({@link VerdictSources.binding}) and the handoff-state row
  * read (janitor `sessionQueryRow`) ask the SAME face for the SAME id, so they

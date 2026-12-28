@@ -10,7 +10,8 @@ import { mountOnce } from './mount-once.ts'
 import { resolveDshHome } from './dsh-home.ts'
 import { afterGrace, bootTrace } from './host/boot-slack.ts'
 import { defaultStorePaths, FileBindingStore } from './host/bindings.ts'
-import { AttentionLedger, defaultAttentionPath, type AttentionRegistry } from './host/attention.ts'
+import { AttentionLedger, createExtensionAttentionStore, type AttentionRegistry } from './host/attention.ts'
+import { defaultLegacyAttentionPath } from './host/legacy-attention.ts'
 import { createClassProjection } from './host/class-projection.ts'
 import { makeDispatchRoutes, makeSessionSendRoute, makeSessionStopRoute, type DispatchSessionApi } from './host/routes.ts'
 import { readNativeLiveGate } from './host/native-live-gate.ts'
@@ -52,11 +53,12 @@ export const Config: z<Config> = z.object({
  * the optional caller-supplied `actor` (audit-only, never steering). Every dispatch also declares its `sessionClass`
  * (`human` default; `bot-boss` for bot duty sessions; `bot-worker` for
  * bot-dispatched task work; the legacy `bot` spelling normalizes to
- * `bot-worker`) into the attention ledger (`$DSH_HOME/session-attention.json`),
- * and the ledger applies each Session's default pin state exactly once —
- * startup pass over workspace members, dispatch declaration at creation,
- * first real user message as the fallback; after that a manual pin/unpin is
- * never overridden. Every persisted class is additionally folded into the
+ * `bot-worker`) into the Session's own extension area (`extensions.attention`,
+ * written through `sessionController.updateExtensions` and persisted as the
+ * session's `state.json` — session-attention-ext-1228; the device-level
+ * account is retired by a one-time boot migration), and no pin default is
+ * applied anywhere (the default-pin leg retired with that account, user
+ * ruling 2026-12-28: "UI pin 已废"). Every persisted class is additionally folded into the
  * `sessionClass` Session projection (live appends through the ledger seam, a
  * boot backfill for Sessions that predate the record), so the value rides
  * `SessionSummary.projectionValues` — the list channel the hover card reads. Routes are loopback-fenced; the browser roster is
@@ -75,19 +77,47 @@ export const apply = mountOnce('dsh-session-dispatch', (ctx: Context, config?: C
     // Mount first: the backfill below must see the unit registered, or a
     // cold refold would write a checkpoint without the `sessionClass` row.
     const projectionMounted = classProjection.mount()
+    // The extension-area store (session-attention-ext-1228): batch reads over
+    // the loopback `session.query` row face (S0 normalized `row.extensions`),
+    // writes through the Host's `sessionController.updateExtensions` merge
+    // port — the same port the handoff state rides; harness
+    // `commands.ts updateExtensions` persists it as the session's sidecar
+    // `state.json` through the single-writer `persistence.writeState`.
+    const sessionFace = ctx.sessionController as unknown as {
+      updateExtensions?: (request: { readonly sessionId: string; readonly extensions: Record<string, string> }) => unknown | Promise<unknown>
+    }
+    const attentionStore = createExtensionAttentionStore({
+      getOrigin: () => {
+        try {
+          const webServer = ctx.webServer as unknown as { getOrigin?: () => string }
+          return typeof webServer.getOrigin === 'function' ? webServer.getOrigin() : undefined
+        } catch {
+          return undefined
+        }
+      },
+      updateExtensions: (request) => {
+        if (typeof sessionFace.updateExtensions !== 'function') {
+          // Loud at the write, never a silent skip: a record the read face
+          // could never see would be worthless (same stance as handoff-state).
+          throw new Error('dsh-session-dispatch: host exposes no sessionController.updateExtensions (attention record cannot be persisted)')
+        }
+        return sessionFace.updateExtensions(request)
+      },
+    })
     const attention = new AttentionLedger({
       // Structural view of the Host registry: the real registry brands its
       // SessionId, which the ledger accepts as plain strings (same cast
       // convention as the session controller below).
       registry: ctx.workspaceRegistry as unknown as AttentionRegistry,
-      attentionPath: defaultAttentionPath(dshHome),
+      store: attentionStore,
       onClassSettled: (sessionId, sessionClass) => classProjection.syncById(sessionId, sessionClass),
     })
-    // Startup pass enqueues first, so every later trigger serializes behind
-    // it: current workspace members without a record get the human default
-    // once, pending defaults are retried. Fail-open — the per-session
-    // triggers below still cover anything this pass could not settle.
-    // The backfill rides the same chain: after the pass settles the ledger
+    // Boot order on the grace window: 存量迁移 first (the retired account's
+    // live-member records land in their Sessions, then the file is renamed
+    // out of service), THEN the startup pass — so the pass never
+    // re-classifies a migrated member as human. Fail-open: the per-session
+    // triggers below still cover anything the pass could not settle.
+    // The backfill rides the same chain: after the pass settles the records
     // and the fold is mounted, mirror every recorded class into its Session
     // log (fast-path skip per Session; per-Session fail-open; quiet when the
     // profile serves no persistence/cache services).
@@ -95,6 +125,13 @@ export const apply = mountOnce('dsh-session-dispatch', (ctx: Context, config?: C
     // and the first user queries are served before the cold-read storm runs.
     void afterGrace(async () => {
       const startedAt = Date.now()
+      await attention.migrateLegacy(defaultLegacyAttentionPath(dshHome))
+        .then((result) => {
+          if (result.kind !== 'absent') {
+            console.log(`[session-attention] legacy account ${result.kind}: migrated=${String(result.migrated)} kept=${String(result.kept)} dropped=${String(result.dropped)} unresolved=${String(result.unresolved)}`)
+          }
+        })
+        .catch(() => {})
       await attention.startupPass().catch(() => {})
       await projectionMounted
       const classes = await attention.classes().catch(() => undefined)
@@ -117,7 +154,7 @@ export const apply = mountOnce('dsh-session-dispatch', (ctx: Context, config?: C
         commands: ctx.get('commands'),
         // The quick ledger: taskRef bindings + the 409 dedupe gate.
         bindings: store,
-        // The attention ledger: sessionClass records + default-pin application.
+        // The attention records: sessionClass into each Session's extension area.
         attention,
         // Boss gate + halt wake (dispatch-gate-halt-wake-1121): reads the
         // taskbot checkpoint ($DSH_HOME/taskbot-state.json — same file the
@@ -144,7 +181,7 @@ export const apply = mountOnce('dsh-session-dispatch', (ctx: Context, config?: C
     // First real user message is the classification fallback: a Session the
     // startup pass and its dispatch never covered (created in the UI mid-run)
     // gets the human default here. The membership gate lives in the ledger,
-    // so subagent children, side threads, and forks are never pinned.
+    // so subagent children, side threads, and forks are never recorded.
     const disposeEvents = ctx.on('session/event', (session, event) => {
       // ACK pairing runs first and is fail-open inside the tracker; it must
       // not be skipped by the attention gate below.

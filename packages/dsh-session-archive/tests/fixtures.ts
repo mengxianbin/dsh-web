@@ -15,6 +15,7 @@ import type { InventorySources } from '../src/host/inventory.ts'
 import type { AliveBinding, BindingOutcome, VerdictSources } from '../src/host/archive-verdict.ts'
 import { saveHashesOf } from '../src/host/archive-verdict.ts'
 import type { HandoffRunner } from '../src/host/handoff.ts'
+import type { IdentityRowsSource } from '../src/host/identity.ts'
 
 /**
  * The handoff reader's GREEN answer for a fixture session (archive-abort-save-1202
@@ -52,6 +53,26 @@ export const redHandoffReader: HandoffRunner = async (sessionId) =>
       { id: 'transcript-readable', layer: 'session', name: 'S4 转录可读', expected: '转录可读', actual: '夹具：可读', state: 'pass' },
     ],
   })
+
+/**
+ * An in-memory `identityRows` source over the extension carrier
+ * (session-attention-ext-1228): canonical id → class records served as
+ * `session.query`-shaped rows carrying `extensions.attention`. Specs that
+ * need the triclass gate inject this instead of writing the retired
+ * device-level account file; ids without a record simply come back without
+ * a row (the gate counts them `human`).
+ * @param records - canonical session id → class spelling.
+ * @returns the source `ArchiveServiceOptions.identityRows` takes.
+ */
+export function identityRowsFor(records: Record<string, string>): IdentityRowsSource {
+  return async (ids) =>
+    ids
+      .filter((id) => records[id] !== undefined)
+      .map((id) => ({
+        id,
+        extensions: { attention: JSON.stringify({ class: records[id], source: 'dispatch', updatedAt: 't' }) },
+      }))
+}
 
 export interface FeedItem {
   sessionId: string

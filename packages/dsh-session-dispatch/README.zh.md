@@ -11,10 +11,12 @@ DSH Web 的纯 REST 会话派发：`POST /api/session-dispatch` 通过 Host 自�
 读方改走原生面 `GET /api/session.query`。
 `POST /api/session-send` 向既有会话投递一条提示词（默认 queue；可选 `mode`
 字段可 steer 注入运行中 turn 的下一步边界）。`POST /api/session-stop` 取消既有会话的当前 turn——排队
-输入保留，会话可再经 session-send 唤醒。每次派发还会向注意力账本（`$DSH_HOME/session-attention.json`）
+输入保留，会话可再经 session-send 唤醒。每次派发还会向会话自身的扩展区
+（`extensions.attention`，经 `sessionController.updateExtensions` 写入、由 harness
+持久化为该会话的 `state.json`——session-attention-ext-1228；设备级
+`$DSH_HOME/session-attention.json` 账本由一次性启动迁移退役，置顶腿全废）
 声明一个 `sessionClass`（默认 `human`；bot 值班会话为 `bot-boss`；bot 派发的任务
-工作为 `bot-worker`；旧字面 `bot` 归一为 `bot-worker`），账本对每个
-会话只应用一次默认置顶，且每条落账的分类都会折入 `sessionClass` 会话投影，
+工作为 `bot-worker`；旧字面 `bot` 归一为 `bot-worker`），且每条落账的分类都会折入 `sessionClass` 会话投影，
 使该值随 `SessionSummary.projectionValues` 走——与会话 id 同一条列表通道。
 仅 Host 侧——本包不声明 `dsh.client` 面，浏览器花名册中
 不出现任何条目。
@@ -54,7 +56,7 @@ socket 一律 `403`。
 | `mode` | string | 否 | 传给会话创建的 agent 预设 id |
 | `permission` | string | 否 | `read-only`、`workspace-write`、`danger-full-access` 三者之一；提示词前用 `/permission` 钉定 |
 | `taskRef` | string | 否 | 调用方自选的不透明任务引用（推荐形如 `<板路径>#<条目锚>`）；拦截重派——活会话判定读原生 `GET /api/session.query` 活行（fsm-retire L8b 批3a 换源）+ 快账活绑定回归门，不再写快账；`bot-boss` 或无锚派发豁免不进闸（boss 轮换不被双跑拦）。`bot-worker` 派发必须携带（worker 有单底线，no-ticket-scan-1203②）：缺失 = `400 TICKET_REQUIRED`，带锚但板行不存在 = `400 BOARD_ROW_BLOCKED`（fail-closed，拒在任何会话动作之前） |
-| `sessionClass` | string | 否 | `human`、`bot-boss`、`bot-worker` 三者之一（缺省 = `human`；旧字面 `bot` 按 `bot-worker` 接受）：会话的注意力分类——`human` 与 `bot-boss` 取默认置顶（人工派发的工作、bot 值班会话），`bot-worker` 不置顶（bot 派发的任务工作） |
+| `sessionClass` | string | 否 | `human`、`bot-boss`、`bot-worker` 三者之一（缺省 = `human`；旧字面 `bot` 按 `bot-worker` 接受）：会话的注意力分类，落为该会话自身的 `extensions.attention` 记录（session-attention-ext-1228），供归档身份门、托管档缺省与悬停卡读用；已退役的默认置顶腿不再应用任何置顶（用户裁定 2026-12-28「UI pin 已废」） |
 
 响应：`200 { ok, sessionId }`、`400` 请求体非法、Host 命令被拒、或 worker 单
 被拒（`TICKET_REQUIRED` / `BOARD_ROW_BLOCKED`）、`403` 非回
@@ -67,16 +69,23 @@ socket 一律 `403`。
 `bindingRecorded` / `bindingError`，绑定写失败分支随写者一并退役，派发只有
 一种 `200` 形状。注意力账本写入失败响应 `200` 附 `attentionRecorded: false`。
 
-#### 默认置顶（注意力账本）
+#### 注意力记录（扩展区载体）
 
-注意力账本给会话分类并**一次性**套用默认置顶：宿主启动 pass 对所有尚无记录的
-当期工作区成员补记录并置顶（无出身声明的存量会话按 `human` 计），派发声明在会话
-创建时当场套用，首条真人用户消息兜底前两者漏掉的会话。`human` 与 `bot-boss`
-置顶，`bot-worker` 不动
-置顶集。一旦某会话的默认已套用（`defaultApplied: true`），后续任何 pass 都不
-再改它的置顶——人工置顶/取消置顶跨重启永久有效；子代理子会话、侧线程与分叉
-（从不入工作区成员表）既不记录也不置顶。账本损坏时隔离为
-`<path>.corrupt-<epoch>` 并重建，下一次启动 pass 降级按 `human` 处理。
+注意力账本把会话分类写进各自的扩展区（`extensions.attention`，每会话一条
+string-JSON 记录）：宿主启动 pass 给所有尚无记录的当期工作区成员补 `human`
+记录（无出身声明的存量会话按 `human` 计），派发声明在会话创建时当场落账
+（记录不同时覆盖——声明是最新的事实），首条真人用户消息兜底前两者漏掉的
+会话。**无置顶**：默认置顶腿随设备级账本一并退役（用户裁定 2026-12-28
+「UI pin 已废」）。子代理子会话、侧线程与分叉（从不入工作区成员表）既不
+记录。行面读不到（`session.query` 挂）时 pass 响亮跳过、绝不覆盖已存分类；
+而派发声明——针对本次调用刚创建的会话——即使读回空也照写。
+
+设备级 `$DSH_HOME/session-attention.json` 账本在启动时一次性处理
+（`src/host/legacy-attention.ts`）：当期工作区成员的记录经同一条
+`updateExtensions` 写路折入各自会话（会话侧较新记录优先，非成员记录按设计
+丢弃），随后文件改名为
+`session-attention.json.retired-<epoch>`；损坏文档则隔离为 `.corrupt-<epoch>`。
+任何一步未落定都保留文件并响亮告警——下次启动重试（⛔ 绝不静默半迁移）。
 
 账本落账的每个分类还会折入 **`sessionClass` 会话投影**
 （`src/host/class-projection.ts`，记录类型 `plugin:session-dispatch/attention`）：
@@ -151,8 +160,13 @@ Host 拒绝（目标不在 attach = `session/not-found`、subagent 归属拒绝�
   健康、绑定、session-send、session-stop）。
 - `src/host/bindings.ts`——快账：`$DSH_HOME` 下的原子绑定持久化、实时活性查
   询、损坏账本 fail-open 重建。
-- `src/host/attention.ts`——注意力账本：`$DSH_HOME` 下的 sessionClass 记录、
-  每会话一次的默认置顶 pass、工作区成员门、损坏账本 fail-open 重建。
+- `src/host/attention.ts`——注意力账本：每会话一条 `extensions.attention`
+  记录，批量读自 `GET /api/session.query?ids=`、经
+  `sessionController.updateExtensions` 写入（harness 持久化为该会话的
+  `state.json`）；工作区成员门、启动/声明/首条消息三条落账路径，行面读
+  不到时 fail-open。
+- `src/host/legacy-attention.ts`——设备级 `$DSH_HOME/session-attention.json`
+  账本的一次性迁移与退役（成员范围折入、退役/隔离改名、绝不静默半迁移）。
 - `src/host/loopback.ts`、`src/host/http.ts`、`src/dsh-home.ts`、
   `src/mount-once.ts`——仓内共享 host 模块的生成副本（改 `shared/host/*` 后运行
   `node scripts/sync-shared.mjs`）。
