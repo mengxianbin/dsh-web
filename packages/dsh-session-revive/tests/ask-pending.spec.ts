@@ -75,7 +75,9 @@ function greenPath(m: ReviveV2Machine): void {
 
 /**
  * A machine wired to the reader under test, on one injected clock so the
- * reader's TTL and the machine's re-check cycles move together.
+ * reader's TTL and the machine's re-check cycles move together. The
+ * workspace store seam points INSIDE the scratch dir (absent unless a test
+ * writes it) so no fixture can ever read the real machine's archived set.
  * @param dir - the projection-cache directory the reader reads.
  * @returns the machine and the shared clock.
  */
@@ -85,7 +87,7 @@ function harness(dir: string): { m: ReviveV2Machine; clock: { value: number } } 
     gate: GATE,
     resolveBaseURL: (route) => `https://api.example.com/${route.provider}`,
     now: () => clock.value,
-    askPending: makeAskPendingReader({ dir, now: () => clock.value }),
+    askPending: makeAskPendingReader({ dir, workspaceFile: join(dir, 'workspace.json'), now: () => clock.value }),
   })
   greenPath(m)
   return { m, clock }
@@ -368,6 +370,182 @@ describe('ask-pending reader — sync fail-closed view of the projection cache',
       // Past the TTL the next gate call re-reads.
       clock.value = 1_000
       expect(read(SESSION)).toBe('clear')
+    } finally {
+      cleanup()
+    }
+  })
+})
+
+describe('stale-askcard-park-1228 — archived axis: the reader answers archived, the gates dispose', () => {
+  /** Workspace-store fixture: the durable `global.archivedSessionIds` set. */
+  function writeWorkspace(dir: string, ids: readonly string[]): void {
+    writeFileSync(join(dir, 'workspace.json'), JSON.stringify({ global: { archivedSessionIds: [...ids] } }), 'utf8')
+  }
+
+  it('reader: a proven member reads archived — it wins over an active card', () => {
+    const { dir, cleanup } = scratch()
+    try {
+      writeCache(dir, SESSION, projectionFile(ACTIVE_CARD))
+      writeWorkspace(dir, [SESSION])
+      const read = makeAskPendingReader({ dir, workspaceFile: join(dir, 'workspace.json') })
+      expect(read(SESSION)).toBe('archived')
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('reader: a member with no projection cache at all still reads archived (out of scope needs no card read)', () => {
+    const { dir, cleanup } = scratch()
+    try {
+      writeWorkspace(dir, ['session-ghost'])
+      const read = makeAskPendingReader({ dir, workspaceFile: join(dir, 'workspace.json') })
+      expect(read('session-ghost')).toBe('archived')
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('reader: membership matches across both id spellings, canonicalised on both sides', () => {
+    const { dir, cleanup } = scratch()
+    try {
+      // Store holds the BARE uuid, the gate asks with the canonical form…
+      writeWorkspace(dir, ['aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'])
+      // …and a second store entry holds the PREFIXED form for a bare query.
+      writeFileSync(
+        join(dir, 'workspace.json'),
+        JSON.stringify({
+          global: { archivedSessionIds: ['aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'session-11111111-2222-3333-4444-555555555555'] },
+        }),
+        'utf8',
+      )
+      const read = makeAskPendingReader({ dir, workspaceFile: join(dir, 'workspace.json') })
+      expect(read('session-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')).toBe('archived')
+      expect(read('11111111-2222-3333-4444-555555555555')).toBe('archived')
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('reader: a non-member (online session) keeps the ask semantics untouched', () => {
+    const { dir, cleanup } = scratch()
+    try {
+      writeCache(dir, SESSION, projectionFile(ACTIVE_CARD))
+      writeWorkspace(dir, ['session-someone-else'])
+      const read = makeAskPendingReader({ dir, workspaceFile: join(dir, 'workspace.json') })
+      expect(read(SESSION)).toBe('pending')
+      writeCache(dir, SESSION, projectionFile([]))
+      const reread = makeAskPendingReader({ dir, workspaceFile: join(dir, 'workspace.json') })
+      expect(reread(SESSION)).toBe('clear')
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('reader: an absent or corrupt store makes NO archived claim (fail-open on this axis only)', () => {
+    const { dir, cleanup } = scratch()
+    try {
+      writeCache(dir, SESSION, projectionFile(ACTIVE_CARD))
+      // Absent: falls through to the card predicate.
+      expect(makeAskPendingReader({ dir, workspaceFile: join(dir, 'workspace.json') })(SESSION)).toBe('pending')
+      // Corrupt: same fall-through, never a false archived.
+      writeFileSync(join(dir, 'workspace.json'), '{not json', 'utf8')
+      expect(makeAskPendingReader({ dir, workspaceFile: join(dir, 'workspace.json') })(SESSION)).toBe('pending')
+      // Corrupt with no readable projection either: the fail-closed ask side still owns the answer.
+      writeCache(dir, SESSION, '{also not json')
+      expect(makeAskPendingReader({ dir, workspaceFile: join(dir, 'workspace.json') })(SESSION)).toBe('unknown')
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('reader: the archived set is TTL-cached like every other gate read', () => {
+    const { dir, cleanup } = scratch()
+    try {
+      writeCache(dir, SESSION, projectionFile(ACTIVE_CARD))
+      writeWorkspace(dir, [SESSION])
+      const clock = { value: 0 }
+      const read = makeAskPendingReader({ dir, workspaceFile: join(dir, 'workspace.json'), now: () => clock.value })
+      expect(read(SESSION)).toBe('archived')
+      // Removal stays invisible inside the 5s window…
+      writeWorkspace(dir, [])
+      clock.value = 4_999
+      expect(read(SESSION)).toBe('archived')
+      // …and lands on the next read past it.
+      clock.value = 5_000
+      expect(read(SESSION)).toBe('pending')
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('gate: onReviveDecision denies an archived session and parks nothing', () => {
+    const { dir, cleanup } = scratch()
+    try {
+      writeCache(dir, SESSION, projectionFile(ACTIVE_CARD))
+      writeWorkspace(dir, [SESSION])
+      const { m } = harness(dir)
+      const records = m.onReviveDecision({ sessionId: SESSION, at: T0, plannedAt: T0 })
+      expect(records).toEqual([{ kind: 'v2-gate', at: T0, sessionId: SESSION, verdict: 'deny', why: 'archived' }])
+      expect(m.hasPending(SESSION)).toBe(false)
+      expect(kinds(records)).not.toContain('v2-attempt')
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('releaseDue: the parked defer loop ends on the first cycle after archiving — deny once, then silence', () => {
+    const { dir, cleanup } = scratch()
+    try {
+      writeCache(dir, SESSION, projectionFile(ACTIVE_CARD))
+      const { m, clock } = harness(dir)
+      // Parked the ordinary way: card open → gate defers, releaseDue re-parks.
+      m.onReviveDecision({ sessionId: SESSION, at: T0, plannedAt: T0 })
+      expect(m.releaseDue(clock.value)).toEqual([
+        { kind: 'v2-gate', at: T0, sessionId: SESSION, verdict: 'defer', why: 'ask-pending' },
+      ])
+      // The session gets archived while its decision is parked.
+      writeWorkspace(dir, [SESSION])
+      clock.value = T0 + RECHECK
+      const escape = m.releaseDue(clock.value)
+      expect(escape).toEqual([{ kind: 'v2-gate', at: T0 + RECHECK, sessionId: SESSION, verdict: 'deny', why: 'archived' }])
+      expect(m.hasPending(SESSION)).toBe(false)
+      // Every later wake is silent: no re-park, no attempt — the loop is gone.
+      clock.value = T0 + 2 * RECHECK
+      expect(m.releaseDue(clock.value)).toEqual([])
+      clock.value = T0 + 10 * MIN
+      expect(m.releaseDue(clock.value)).toEqual([])
+      expect(kinds(escape)).not.toContain('v2-attempt')
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('releaseDue: archived short-circuits FIRST — even a frozen archived entry dies on one deny, not a frozen defer', () => {
+    const { dir, cleanup } = scratch()
+    try {
+      writeCache(dir, SESSION, projectionFile(ACTIVE_CARD))
+      writeWorkspace(dir, [SESSION])
+      const clock = { value: T0 }
+      const m = new ReviveV2Machine({
+        gate: GATE,
+        resolveBaseURL: (route) => `https://api.example.com/${route.provider}`,
+        now: () => clock.value,
+        askPending: makeAskPendingReader({ dir, workspaceFile: join(dir, 'workspace.json'), now: () => clock.value }),
+        // Frozen wins at the GATE (ask/frozen order there) — the park happens…
+        frozenSet: () => new Set([SESSION]),
+      })
+      greenPath(m)
+      expect(m.onReviveDecision({ sessionId: SESSION, at: T0, plannedAt: T0 })).toEqual([
+        { kind: 'v2-gate', at: T0, sessionId: SESSION, verdict: 'defer', why: 'frozen' },
+      ])
+      // …but at release the archived short-circuit runs before the frozen
+      // branch, so an out-of-scope entry can never spin under someone else's
+      // defer reason.
+      clock.value = T0 + RECHECK
+      expect(m.releaseDue(clock.value)).toEqual([
+        { kind: 'v2-gate', at: T0 + RECHECK, sessionId: SESSION, verdict: 'deny', why: 'archived' },
+      ])
+      expect(m.hasPending(SESSION)).toBe(false)
     } finally {
       cleanup()
     }

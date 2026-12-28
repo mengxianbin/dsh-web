@@ -28,6 +28,17 @@
  *     disposal), so a card opened inside that window may not be on disk yet
  *     and reads `clear`. A miss falls back to the host-side A+ gate (board
  *     note: 漏拦 → 退回 A+ 闸兜底不劣化); a hit is always honoured here.
+ *   - archived axis (stale-askcard-park-1228): the SAME reader also answers
+ *     `'archived'` when `<dsh-home>/storages/workspace.json`
+ *     (`global.archivedSessionIds`, the durable registry state the native
+ *     `session.query` header reads) proves the session archived — an
+ *     archived session is out of revive scope entirely, so the four gates
+ *     treat it terminally (deny/dispose) instead of re-parking it every
+ *     re-check. This axis fails the OPPOSITE way on purpose: an unreadable
+ *     / shapeless workspace store does NOT claim archived (a false claim
+ *     would void a live revive decision; a miss just keeps today's parked
+ *     behaviour until the store reads again). Both id spellings are
+ *     canonicalised on both sides, mirroring `spellings` below.
  * @module dsh-session-revive/ask-pending
  */
 
@@ -38,6 +49,13 @@ import { dshHome } from './dsh-home.ts'
 /** Gate-time re-read ceiling: a burst of gate calls shares one file read. */
 const TTL_MS = 1_000
 
+/**
+ * Re-read ceiling for the workspace store's archived set (the file is ~120KB
+ * and archived state flips on human timescales, so it may lag a little —
+ * the gates that consume it re-check on the 60s cadence anyway).
+ */
+const ARCHIVED_TTL_MS = 5_000
+
 /** What the reader could prove about one session's ask-card tail. */
 export type AskPendingState =
   /** An unsettled card (`active` non-empty): the session waits for a human. */
@@ -46,6 +64,17 @@ export type AskPendingState =
   | 'clear'
   /** The projection could not be read: fail-closed, treated as `pending`. */
   | 'unknown'
+  /**
+   * The workspace store proves the session archived (stale-askcard-park-1228):
+   * out of revive scope — the gates dispose/deny instead of parking. Only
+   * ever returned on positive proof; an unreadable store falls through.
+   */
+  | 'archived'
+
+/** Structural view of `storages/workspace.json` (only the archived axis). */
+interface WorkspaceStoreDoc {
+  readonly global?: { readonly archivedSessionIds?: unknown }
+}
 
 /** Structural view of one projection-cache file (version and shape drift tolerated). */
 interface ProjectionCacheFile {
@@ -71,6 +100,38 @@ function spellings(id: string): readonly string[] {
   const canonical = id.startsWith('session-') ? id : `session-${id}`
   const bare = canonical.slice('session-'.length)
   return bare === canonical ? [canonical] : [canonical, bare]
+}
+
+/**
+ * The canonical `session-<uuid>` spelling of either id form — the workspace
+ * store mixes both (571 prefixed / 161 bare at the 2026-12-29 reading), so
+ * membership is decided on canonical forms on BOTH sides.
+ * @param id - a session id in either spelling.
+ * @returns the canonical spelling.
+ */
+function canonicalOf(id: string): string {
+  return id.startsWith('session-') ? id : `session-${id}`
+}
+
+/**
+ * Read the durable archived set out of `storages/workspace.json`.
+ * @param file - the workspace store path.
+ * @returns the canonical-id set, or `undefined` when unreadable/shapeless
+ *   (the caller then simply does not claim archived — fail-open on THIS
+ *   axis only, see the module header).
+ */
+function readArchivedSet(file: string): ReadonlySet<string> | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return undefined
+  }
+  const ids = (parsed as WorkspaceStoreDoc).global?.archivedSessionIds
+  if (!Array.isArray(ids)) return undefined
+  const set = new Set<string>()
+  for (const id of ids) set.add(canonicalOf(String(id)))
+  return set
 }
 
 /**
@@ -103,19 +164,32 @@ function readState(dir: string, sessionId: string): AskPendingState {
 
 /**
  * Build the ask-card reader the machine gates call.
- * @param options - test seams: explicit cache directory and clock.
+ * @param options - test seams: explicit cache directory, workspace store
+ *   path, and clock.
  * @returns a sync source of one session's ask-card state.
  */
 export function makeAskPendingReader(
-  options: { dir?: string; now?: () => number } = {},
+  options: { dir?: string; workspaceFile?: string; now?: () => number } = {},
 ): (sessionId: string) => AskPendingState {
   const dir = options.dir ?? join(dshHome(), 'storages', 'session_projcache', 'sessions')
+  const workspaceFile = options.workspaceFile ?? join(dshHome(), 'storages', 'workspace.json')
   const now = options.now ?? (() => Date.now())
   const cache = new Map<string, { at: number; state: AskPendingState }>()
+  let archivedAt = -Infinity
+  let archivedSet: ReadonlySet<string> | undefined
   return (sessionId: string): AskPendingState => {
     // No id to resolve a cache file from: fail closed, never "no card".
     if (typeof sessionId !== 'string' || sessionId === '') return 'unknown'
     const at = now()
+    // Archived axis first (stale-askcard-park-1228): positive proof from the
+    // workspace store ends the question — the session is out of revive scope
+    // whether or not its card tail is readable. Unreadable store = no claim,
+    // fall through to the ask logic below.
+    if (at - archivedAt >= ARCHIVED_TTL_MS) {
+      archivedAt = at
+      archivedSet = readArchivedSet(workspaceFile)
+    }
+    if (archivedSet?.has(canonicalOf(sessionId)) === true) return 'archived'
     const hit = cache.get(sessionId)
     if (hit !== undefined && at - hit.at < TTL_MS) return hit.state
     const state = readState(dir, sessionId)

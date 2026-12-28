@@ -131,6 +131,13 @@ export type V2GateWhy =
   | 'stall-cleared'
   /** ④ ask-settled: the human's answer is driving the session, the decision is void. */
   | 'ask-settled'
+  /**
+   * stale-askcard-park-1228: the workspace store proves the session archived —
+   * out of revive scope, so the parked decision is disposed here instead of
+   * re-parked every re-check (the loop this used to spin: 143–145 defer lines
+   * per archived session per boot). Evidence line, no send, no card touched.
+   */
+  | 'archived'
 
 /**
  * §6.3 frozen re-check cadence (freeze-reclaim-design-1127 Phase 1): a
@@ -438,6 +445,14 @@ export class ReviveV2Machine {
     // fail-closed — an unreadable projection is not "no card" — so `unknown`
     // parks on the same evidence line as `pending`, with its own reason.
     const askState = this.askPending?.(input.sessionId)
+    // stale-askcard-park-1228: an ARCHIVED session never parks a decision at
+    // all — the sweep already keeps archived rows out of new entries, and
+    // this deny is what stops a restored/legacy pending from spinning the
+    // re-check loop forever (terminal, evidence line, no card touched).
+    if (askState === 'archived') {
+      state.pending = undefined
+      return [{ kind: 'v2-gate', at: input.at, sessionId: input.sessionId, verdict: 'deny', why: 'archived' }]
+    }
     if (askState !== undefined && askState !== 'clear') {
       state.pending = {
         plannedAt: input.plannedAt,
@@ -714,9 +729,10 @@ export class ReviveV2Machine {
   /**
    * Release every deferred decision whose deadline passed on a green path;
    * red or unprobed routes keep their sessions parked (no attempt, no
-   * transcript event), and a frozen or unsettled-ask-card session re-parks
-   * for one more re-check cycle. Called by the shell's wake timer and after
-   * probe results.
+   * transcript event), a frozen or unsettled-ask-card session re-parks
+   * for one more re-check cycle, and an archived session's decision is
+   * disposed outright (stale-askcard-park-1228 — out of revive scope).
+   * Called by the shell's wake timer and after probe results.
    * @param at - the firing time.
    * @returns attempt records for due, probe-green sessions.
    */
@@ -726,6 +742,18 @@ export class ReviveV2Machine {
     for (const [sessionId, state] of this.sessions) {
       const pending = state.pending
       if (pending === undefined) continue
+      // stale-askcard-park-1228: archived is terminal and reads FIRST — before
+      // stopped/route/frozen — so no sub-branch can keep an out-of-scope
+      // session spinning its re-check (a routeless or frozen archived entry
+      // used to defer under ITS reason forever; now every one of them ends on
+      // this single deny line). One reader call serves both this branch and
+      // the ask gate further down.
+      const askState = this.askPending?.(sessionId)
+      if (askState === 'archived') {
+        state.pending = undefined
+        records.push({ kind: 'v2-gate', at, sessionId, verdict: 'deny', why: 'archived' })
+        continue
+      }
       if (state.stopped !== null || state.relaying || state.attempt !== undefined) continue
       const route = state.route ?? this.currentRoute
       if (route === undefined) {
@@ -758,7 +786,8 @@ export class ReviveV2Machine {
       // tail still holds an unsettled ask card — same one-cycle push, same
       // parked decision; the reader's fail-closed `unknown` parks with its own
       // reason so an unreadable projection is never mistaken for "no card".
-      const askState = this.askPending?.(sessionId)
+      // (`askState` was read at the loop top for the archived short-circuit;
+      // `archived` already continued there and never reaches this gate.)
       if (askState !== undefined && askState !== 'clear') {
         state.pending = { ...pending, plannedAt: at + FSM_RECHECK_MS }
         records.push({

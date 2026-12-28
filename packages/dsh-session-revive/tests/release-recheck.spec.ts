@@ -461,6 +461,8 @@ describe('checkReleasePremise — 纯判定的层序与放行面', () => {
       why: 'stall-premise-lost',
     })
     expect(checkReleasePremise({ ask: 'unknown' }, T0)).toEqual({ ok: false, why: 'ask-unknown' })
+    // stale-askcard-park-1228: archived is its own terminal veto, never ask-unknown.
+    expect(checkReleasePremise({ ask: 'archived' }, T0)).toEqual({ ok: false, why: 'archived' })
   })
 
   it('缺层不断言、全绿放行（每层可选，注入什么查什么）', () => {

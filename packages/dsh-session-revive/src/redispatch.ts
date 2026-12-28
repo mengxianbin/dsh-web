@@ -203,6 +203,10 @@ export function createRedispatchLeg(ports: RedispatchPorts, options: RedispatchO
   const waitingGate = (sessionId: string): string | undefined => {
     if (options.frozenSet?.().has(sessionId)) return 'frozen'
     const ask = options.askPending?.(sessionId)
+    // stale-askcard-park-1228: an archived session holds with its own gate
+    // name (terminal, never `ask-pending` mislabelled — dispatch's 409 活行闸
+    // already blocks archived downstream; this just names the hold earlier).
+    if (ask === 'archived') return 'archived'
     if (ask !== undefined && ask !== 'clear') return 'ask-pending'
     if (goalBlocked.has(sessionId)) return 'goal-blocked'
     return undefined

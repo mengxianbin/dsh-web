@@ -54,7 +54,7 @@ function makeHarness(
     workspace?: boolean
     enabled?: boolean
     /** §3.2 否决闸读面夹具（缺省不注入 = 该闸不检，老夹具零扰动）。 */
-    askPending?: (sessionId: string) => 'pending' | 'clear' | 'unknown'
+    askPending?: (sessionId: string) => 'pending' | 'clear' | 'unknown' | 'archived'
     frozenSet?: () => ReadonlySet<string>
   } = {},
 ): Harness {
@@ -302,6 +302,19 @@ describe('「救不活」判据（redispatch-liveness-criteria-1211 §3.1/§3.2/
       })
     })
   }
+
+  // stale-askcard-park-1228: archived holds with its own gate name — terminal,
+  // never the `ask-pending` mislabel (dispatch's 409 活行闸 blocks downstream anyway).
+  it('①a′ ask 闸读作 archived（归档出 revive 面）→ tick 零发射 + waiting-not-dead gate=archived', async () => {
+    const h = harness({}, { askPending: () => 'archived' })
+    await armSoftEvidence(h)
+    await h.leg.tick(1_000 + TURN_OPEN_MS)
+    expect(posts(h)).toHaveLength(0)
+    expect(h.logs.at(-1)).toMatchObject({
+      event: 'redispatch-hold',
+      detail: { why: 'waiting-not-dead', gate: 'archived' },
+    })
+  })
 
   it('①b frozen 闸命中 → tick 零发射 + waiting-not-dead', async () => {
     const h = harness({}, { frozenSet: () => new Set([DEAD]) })

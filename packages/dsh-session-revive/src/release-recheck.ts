@@ -50,6 +50,8 @@ export type ReleaseVetoWhy =
   /** 第 16 条 (send leg): an ask card is unsettled / unreadable. */
   | 'ask-pending'
   | 'ask-unknown'
+  /** stale-askcard-park-1228 (send leg): the session archived — out of scope. */
+  | 'archived'
 
 /** Verdict of one release-time recheck. */
 export type ReleaseVerdict = { readonly ok: true } | { readonly ok: false; readonly why: ReleaseVetoWhy }
@@ -119,6 +121,9 @@ export function checkReleasePremise(premise: ReleasePremise, at: number): Releas
   }
   // 第 16 条: the stall premise (only asserted for stall-originated decisions).
   if (stall !== undefined && stall.cleared) return { ok: false, why: 'stall-premise-lost' }
+  // stale-askcard-park-1228: archived is a positive proof and a terminal
+  // veto (its own why, never mislabelled as ask-unknown).
+  if (ask === 'archived') return { ok: false, why: 'archived' }
   if (ask !== undefined && ask !== 'clear') return { ok: false, why: ask === 'pending' ? 'ask-pending' : 'ask-unknown' }
   return { ok: true }
 }
