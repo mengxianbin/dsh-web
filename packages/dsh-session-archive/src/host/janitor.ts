@@ -49,11 +49,11 @@ import {
   type LedgerSource,
 } from './ledger.ts'
 import { analyzeSeal, isGreenSeal, isStaleSeal, sealMarker, type AnalyzeSealOptions } from './seal.ts'
-import { mayArchive, readDutyFlags, readIdentityTable, resolveActorClass, type IdentityClass } from './identity.ts'
+import { actorSessionId, mayArchive, readDutyFlags, readIdentityTable, resolveActorClass, type IdentityClass, type IdentityRowsSource } from './identity.ts'
 import { readManaged, resolveManaged, writeManaged, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { createManagedProjection, type ManagedProjection } from './managed-projection.ts'
-import { computeFourTuple, createVerdictSources, fourTupleRefOf, handoffFingerprint, sessionQueryRowShared, unresolvedReadings, type ArchiveVerdict, type SessionQueryRow, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
+import { computeFourTuple, createVerdictSources, fetchSessionQueryRows, fourTupleRefOf, handoffFingerprint, sessionQueryRowShared, unresolvedReadings, type ArchiveVerdict, type SessionQueryRow, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
 import { buildHandoffState, codesOfReadings, handoffStateOfExtensions, recordMaterializeSkip, verdictRowOfState, writeHandoffState, type HandoffState } from './handoff-state.ts'
 import { HANDOFF_DEFAULT, HANDOFF_ENFORCE_DEFAULT, assembleHandoff, lineRedCountOf, readHandoff, runHandoffReader, sessionVerdictOf, type HandoffRunner } from './handoff.ts'
 import { DirIndexCache } from './dir-index-cache.ts'
@@ -108,6 +108,13 @@ export interface ArchiveServiceOptions {
    * bounded spawn of `scripts/dsh/handoff-check.py` in the workspace root.
    */
   handoffReader?: HandoffRunner
+  /**
+   * The identity-gate row source (session-attention-ext-1228): canonical ids
+   * → `session.query` rows carrying `extensions.attention`. Specs inject an
+   * in-memory map (or `null` for the unreadable face); production defaults
+   * to the loopback batch fetch of `GET /api/session.query?ids=`.
+   */
+  identityRows?: IdentityRowsSource
 }
 
 /**
@@ -177,7 +184,7 @@ const HANDOFF_REMEDY = '交接会话级读数红（S1–S4 五清/ctx/交接块/
 
 /**
  * 串行放行的 actor（archive-abort-save-1202 ①）：`serial-release` 是渠道名
- * （identity.ts:60 渠道名分支 → `human` 级授权），与 archive-leg 的 `fsm-host` 同款。
+ * （identity.ts 渠道名分支 → `human` 级授权），与 archive-leg 的 `fsm-host` 同款。
  * 只在 deferred 重放的原 actor 缺席、或 FSM 终态网底补归时使用。
  */
 const SERIAL_ACTOR = 'serial-release'
@@ -473,12 +480,15 @@ export class ArchiveService {
   private readonly verdictSources: VerdictSources
   /** The 批2 handoff reader spawn seam (specs inject fakes; production spawns python). */
   private readonly handoffReader: HandoffRunner
+  /** The identity-gate row source (specs inject; production = loopback batch fetch). */
+  private readonly identityRows: IdentityRowsSource | undefined
 
   constructor(ctx: Context, options: ArchiveServiceOptions = {}) {
     this.ctx = ctx
     this.dshHome = options.dshHome ?? resolveDshHome()
     this.sealCompute = options.sealCompute
     this.handoffReader = options.handoffReader ?? runHandoffReader
+    this.identityRows = options.identityRows
     this.verdictSources = options.verdictSources ?? createVerdictSources({
       origin: () => this.origin(),
       workspacePath: (workspaceId) => this.workspacePath(workspaceId),
@@ -1774,6 +1784,28 @@ export class ArchiveService {
   }
 
   /**
+   * The identity table for a set of ids (session-attention-ext-1228): one
+   * batch read off the native `session.query` row face — `extensions.attention`
+   * carries the class the dispatch plugin wrote into each Session's own
+   * extension area. The device-level account file is gone from this path;
+   * an unreadable face (no origin, non-200, malformed body) reads as an
+   * EMPTY table — every target counts `human`, every session actor is
+   * denied (fail toward refusing automation, same direction the absent file
+   * had). `identityRows` is the spec seam; production resolves the loopback
+   * origin at call time.
+   * @param ids - canonical ids the caller needs (targets plus the session-shaped actor).
+   * @returns identity classes keyed by canonical session id.
+   */
+  private async identityTable(ids: readonly string[]): Promise<Map<string, IdentityClass>> {
+    const source: IdentityRowsSource = this.identityRows ?? (async (want) => {
+      const origin = this.origin()
+      if (origin === undefined || origin.trim() === '') return null
+      return fetchSessionQueryRows(origin, want)
+    })
+    return readIdentityTable(source, ids)
+  }
+
+  /**
    * 托管档 query (2026-11-28, B-⑦ read face): the effective mode of each id —
    * override when set, else the 类型缺省 (row-perm-triaxis-1221: 冻结档位推导
    * 层已切除, 归档轴与冻结轴独立, 缺省 = 类型二分 human→非托管 / bot-*→托管).
@@ -1784,7 +1816,7 @@ export class ArchiveService {
   async managedState(ids: readonly string[]): Promise<ManagedStateRow[]> {
     const doc = await readManaged(this.dshHome)
     if (doc === null) throw new Error('managed mode store unreadable')
-    const identity = await readIdentityTable(this.dshHome)
+    const identity = await this.identityTable(ids)
     return ids.map((id) => {
       const reading = resolveManaged(doc, id, identity.get(id))
       return { id, mode: reading.mode, source: reading.source, sessionType: identity.get(id) ?? 'human' }
@@ -1924,9 +1956,14 @@ export class ArchiveService {
       const journalAt = this.nextBatchAt()
       const now = Date.now()
       const states = built === undefined ? await this.targetStates(ids) : this.statesFromBuilt(built, ids)
-      // Identity gate, resolved once per batch from the dispatch plugin's
-      // attention ledger ($DSH_HOME/session-attention.json).
-      const identity = await readIdentityTable(this.dshHome)
+      // Identity gate, resolved once per batch from each Session's own
+      // `extensions.attention` record (session-attention-ext-1228: batch read
+      // over `GET /api/session.query?ids=`). The session-shaped actor joins
+      // the batch — it is the decider, not a target, so it would otherwise
+      // never be asked for — and an unrecorded actor must still resolve to
+      // "denied".
+      const actorId = actorSessionId(actor)
+      const identity = await this.identityTable(actorId === undefined ? ids : [...ids, actorId])
       const actorClass = resolveActorClass(actor, identity)
       // Scoped duty exemption (duty-flag-guard-1121, ruling 2026-12-14): a
       // target with `duty: true` in $DSH_HOME/duty-flags.json may be

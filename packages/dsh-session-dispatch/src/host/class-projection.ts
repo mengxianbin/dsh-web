@@ -10,9 +10,11 @@
  * beside it, carried by the summary, was there at once. The endpoint stays
  * as the diagnostic read face; the line now reads the list snapshot.
  *
- * Two writers feed the fold, both mirroring the ledger file as the single
- * source of truth: {@link ClassProjection.syncById} appends onto a live
- * Session whenever a ledger write lands (the ledger's `onClassSettled`
+ * Two writers feed the fold, both mirroring the attention records (each
+ * Session's own `extensions.attention` area — session-attention-ext-1228)
+ * as the single source of truth: {@link ClassProjection.syncById} appends
+ * onto a live
+ * Session whenever a record settles (the ledger's `onClassSettled`
  * seam), and {@link ClassProjection.backfill} runs once per boot over every
  * recorded Session — a fast zero-I/O skip when the checkpoint already
  * carries the class, otherwise one write-open append (only when the record

@@ -27,7 +27,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JobRegistryLike } from './background.ts'
 import { BACKGROUND_STDERR_BYTES, BACKGROUND_STDOUT_BYTES, startBackgroundJob } from './background.ts'
 import type { WinBashConfig } from './config.ts'
-import { shellArgv, shellEnvironment, shellTempDir, type ShellRegistry } from './shell.ts'
+import { ownerSessionId, shellArgv, shellEnvironment, shellTempDir, type ShellRegistry } from './shell.ts'
 
 /** The registered tool name: `bash` since the 2026-12-05 rename (toolname-normalize-1205). */
 export const WIN_BASH_TOOL = 'bash'
@@ -444,7 +444,7 @@ export function buildWinBashTool(
           script: command,
           argv: shellArgv(runtime),
           cwd,
-          env: shellEnvironment(runtime, shellTempDir()),
+          env: shellEnvironment(runtime, shellTempDir(), ownerSessionId(agent)),
           label: args.command,
           stdoutBytes: BACKGROUND_STDOUT_BYTES,
           stderrBytes: BACKGROUND_STDERR_BYTES,

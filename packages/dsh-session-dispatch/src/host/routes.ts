@@ -43,14 +43,17 @@ export const DISPATCH_PERMISSIONS = ['read-only', 'workspace-write', 'danger-ful
 
 /**
  * The attention class of a dispatched Session (triclass, user ruling
- * 2026-10-29): `human` sessions take the default pin (human-dispatched
- * work), `bot-boss` sessions take it as well (bot duty: rotation shifts,
- * watchdog takeovers), and `bot-worker` sessions stay unpinned
- * (bot-dispatched task work). Absent on the wire means `human` — a caller
- * that forgets the field fails toward attention, not toward burying the
- * session. The pre-triclass value `bot` is still accepted on the wire and
- * normalizes to `bot-worker`, so in-flight callers dispatching under the
- * old two-value SKILL text keep working across the restart window.
+ * 2026-10-29): `human` sessions record human-dispatched work, `bot-boss`
+ * sessions record bot duty (rotation shifts, watchdog takeovers), and
+ * `bot-worker` sessions record bot-dispatched task work. Absent on the wire
+ * means `human` — a caller that forgets the field fails toward attention,
+ * not toward burying the session. The pre-triclass value `bot` is still
+ * accepted on the wire and normalizes to `bot-worker`, so in-flight callers
+ * dispatching under the old two-value SKILL text keep working across the
+ * restart window. The class persists as the Session's own
+ * `extensions.attention` record (session-attention-ext-1228); the
+ * device-level default-pin leg retired with the old account (user ruling
+ * 2026-12-28, "UI pin 已废").
  */
 export type SessionClass = 'human' | 'bot-boss' | 'bot-worker'
 
@@ -139,9 +142,9 @@ export interface DispatchAgentRegistry {
 /** Neutral attention-classification surface consumed by the dispatch route. */
 export interface DispatchAttentionApi {
   /**
-   * Record the declared class for a freshly created Session and apply its
-   * default pin state; a rejection is reported as `attentionRecorded: false`
-   * and never fails the dispatch itself.
+   * Record the declared class for a freshly created Session (persisted into
+   * the Session's `extensions.attention` area); a rejection is reported as
+   * `attentionRecorded: false` and never fails the dispatch itself.
    * @param sessionId - id returned by the session create call.
    * @param sessionClass - declared class (wire default applied by the route).
    */
@@ -149,8 +152,8 @@ export interface DispatchAttentionApi {
   /**
    * Read face for `GET /api/session-dispatch/attention` (hover-sessionclass-1121):
    * canonical session id → class for every recorded Session, straight from the
-   * same ledger `declare` writes. Read-only — it never touches pin state, and
-   * the attention route is mounted only while this face is composed.
+   * same records `declare` writes. Read-only — the attention route is mounted
+   * only while this face is composed.
    */
   classes(): Promise<Record<string, SessionClass>>
 }
@@ -172,7 +175,7 @@ export interface DispatchServices {
    * history since bindings-writer-drop-1203, read face kept.
    */
   readonly bindings?: DispatchBindingStore
-  /** Attention ledger; when absent, dispatches record no class and apply no pin default. */
+  /** Attention records; when absent, dispatches record no class. */
   readonly attention?: DispatchAttentionApi
   /**
    * Boss-presence gate + halt wake (dispatch-gate-halt-wake-1121). When

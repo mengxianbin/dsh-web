@@ -1,79 +1,90 @@
 /**
  * Session attention classification (triclass origin: "human", "bot-boss",
- * "bot-worker") plus the once-per-Session default-pin pass that consumes it.
+ * "bot-worker") — session-side carrier (session-attention-ext-1228).
  *
  * The class answers what shape a Session is, not who typed first (rulings:
  * 2026-11-21 form criterion, superseding the 2026-10-29 origin criterion
  * and the earlier two-value human|bot split): long-running task-book
  * Sessions are `bot-worker` whoever initiated them, duty Sessions
  * (rotation shifts, watchdog takeovers) are `bot-boss`, conversational
- * Sessions are `human`. Callers
- * declare the class on `POST /api/session-dispatch`; anything undeclared —
- * a Session created in the UI, or a Session that predates this ledger — is
- * classified `human`, which fails toward attention: an unwanted pin is one
- * click away, while a buried human Session is the problem this ledger exists
- * to solve. Pin default: `human` and `bot-boss` pin, `bot-worker` unpins.
+ * Sessions are `human`. Callers declare the class on
+ * `POST /api/session-dispatch`; anything undeclared — a Session created in
+ * the UI, or a Session that predates this record — is classified `human`,
+ * which fails toward protection: an unclassified session actor archives
+ * nothing and an unrecorded target counts human.
  *
- * The default applies at most once per Session (`defaultApplied`). Three
- * triggers race for that single application — the startup pass over every
- * current workspace member, the dispatch declaration at creation, and the
- * first real user message on anything the first two missed — and once any of
- * them records `defaultApplied: true`, no later pass ever touches that pin
- * again. There is deliberately no re-pin sweep and no manual-override side
- * channel: the default is a one-time nudge, not a standing policy (user
- * ruling, 2026-10-29: "every session once; manual changes survive every
- * restart").
+ * Carrier (session-attention-ext-1228, superseding the device-level
+ * account that used to live at the DSH home root): one Session's record lives in
+ * ITS OWN extension area as `extensions.attention` (string JSON), written
+ * through the in-process `sessionController.updateExtensions` merge port —
+ * the same port `handoffState` rides — which harness `commands.ts
+ * updateExtensions` persists as the session's sidecar `state.json` through
+ * the single-writer `persistence.writeState`. Reads come back through the
+ * native narrow face `GET /api/session.query?ids=` and its S0 normalized
+ * `row.extensions`, so the archive channel and the dispatch channel answer
+ * "who is this session" from one per-session carrier with no second,
+ * device-level source of truth: a dead Session's record dies with its
+ * directory and the account cannot grow again. The old account's live
+ * records are folded into their Sessions once at boot and the file is
+ * renamed out of service by `./legacy-attention.ts` — this module never
+ * writes it.
  *
- * State lives at `$DSH_HOME/session-attention.json`, written atomically
- * (temp + fsync + rename, the bindings ledger's writer) and loaded once per
- * process; a corrupt file is quarantined to `<path>.corrupt-<epoch>` and
- * rebuilt empty — the fail-open shape of the bindings ledger beside it.
- * Losing records degrades to `human` on the next startup pass (fail toward
- * pinning), never to a crash, and a rejected pin keeps
- * `defaultApplied: false` so the next trigger retries instead of pretending
- * the default landed. The same file is the archive channel's identity
- * table: the dsh-session-archive plugin reads it to apply the archive
- * decision table (worker archived by boss, boss by successor boss, human
- * by a human).
+ * The default-pin leg retired with the account (user ruling 2026-12-28,
+ * "UI pin 已废"): `applyDefault`, the `pinSession`/`unpinSession` registry
+ * calls and the `defaultApplied` field are gone. What remains is the
+ * classification itself, consumed by the archive identity gate, the managed
+ * mode default and the hover card — recorded once per Session
+ * (`startup` pass over members that predate the record, `dispatch`
+ * declaration at creation, `first-message` as the fallback), never
+ * re-swept.
+ *
+ * Failure directions: an unreadable row face never clobbers a stored
+ * record (the pass skips and warns instead of re-classifying `human`),
+ * while a dispatch declaration — made against a Session this call just
+ * created — writes even when the read came back empty. A rejected write
+ * propagates so the route reports `attentionRecorded: false`; the
+ * projection seam after a landed write runs fail-open.
  * @module dsh-session-dispatch/host/attention
  */
 
-import { readFile, rename } from 'node:fs/promises'
-import { join } from 'node:path'
-import { canonicalSessionId, writeJsonAtomic } from './bindings.ts'
+import { canonicalSessionId } from './bindings.ts'
+import { migrateLegacyAttention, type LegacyMigrationResult } from './legacy-attention.ts'
 import type { SessionClass } from './routes.ts'
 
-/** Where a Session's class (and its default) first came from. */
+/** Where a Session's attention record first came from. */
 export type AttentionSource = 'startup' | 'dispatch' | 'first-message'
 
-/** One Session's attention record. */
+/** One Session's attention record, persisted as `extensions.attention`. */
 export interface AttentionRecord {
   readonly class: SessionClass
-  /** True once this Session's default pin state has been applied successfully. */
-  readonly defaultApplied: boolean
   readonly source: AttentionSource
   readonly updatedAt: string
 }
 
-/** Persisted ledger document. Full rewrite per write, like the bindings ledger. */
-export interface AttentionDocument {
-  readonly version: 1
-  readonly sessions: Record<string, AttentionRecord>
-}
+/**
+ * The extension key carrying the record (string JSON). The same key the
+ * archive channel's identity table reads off `session.query` rows — the
+ * business layer owns the key name on both sides (no cross-package import).
+ */
+export const ATTENTION_EXTENSION_KEY = 'attention'
 
-export function createAttentionDocument(): AttentionDocument {
-  return { version: 1, sessions: {} }
+/** Sources that count as written by this plugin; anything else reads back as `startup`. */
+const ATTENTION_SOURCES: readonly AttentionSource[] = ['startup', 'dispatch', 'first-message']
+
+/** Serialize one record into its extension value. */
+export function serializeAttentionRecord(record: AttentionRecord): string {
+  return JSON.stringify({ class: record.class, source: record.source, updatedAt: record.updatedAt })
 }
 
 /**
- * Tolerant deserialize: a foreign document yields `undefined` so the caller
- * can quarantine the file and rebuild; individual malformed rows are dropped
- * (they re-declare as `human` on the next startup pass — fail toward
- * pinning).
- * @param raw - file contents.
- * @returns the parsed document, or undefined when the file itself is corrupt.
+ * Tolerant deserialize of one `extensions.attention` value: a malformed or
+ * foreign value reads as `undefined` (no record), so the caller re-declares
+ * the Session under the fail-toward-protection default — the same per-row
+ * stance the old ledger document had for malformed rows.
+ * @param raw - the extension value.
+ * @returns the record, or undefined when the value is not one.
  */
-export function deserializeAttention(raw: string): AttentionDocument | undefined {
+export function deserializeAttentionRecord(raw: string): AttentionRecord | undefined {
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
@@ -81,36 +92,20 @@ export function deserializeAttention(raw: string): AttentionDocument | undefined
     return undefined
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
-  const doc = parsed as { version?: unknown; sessions?: unknown }
-  if (doc.version !== 1 || typeof doc.sessions !== 'object' || doc.sessions === null || Array.isArray(doc.sessions)) {
-    return undefined
+  const row = parsed as { class?: unknown; source?: unknown; updatedAt?: unknown }
+  // The legacy two-value `bot` spelling normalizes to `bot-worker` (the
+  // migration writes normalized rows, but a hand-written value may not).
+  const rowClass: SessionClass | 'bot' | undefined =
+    row.class === 'human' || row.class === 'bot-boss' || row.class === 'bot-worker' || row.class === 'bot' ? row.class : undefined
+  if (rowClass === undefined) return undefined
+  const source: AttentionSource = ATTENTION_SOURCES.includes(row.source as AttentionSource)
+    ? row.source as AttentionSource
+    : 'startup'
+  return {
+    class: rowClass === 'bot' ? 'bot-worker' : rowClass,
+    source,
+    updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : '',
   }
-  const sessions: Record<string, AttentionRecord> = {}
-  for (const [id, value] of Object.entries(doc.sessions as Record<string, unknown>)) {
-    if (id === '') continue
-    if (typeof value !== 'object' || value === null) continue
-    const row = value as { class?: unknown; defaultApplied?: unknown; source?: unknown; updatedAt?: unknown }
-    // Legacy two-value rows (`bot`) normalize to `bot-worker`; anything else
-    // is dropped (it re-declares as `human` on the next startup pass — fail
-    // toward pinning).
-    const rowClass: SessionClass | 'bot' | undefined =
-      row.class === 'human' || row.class === 'bot-boss' || row.class === 'bot-worker' || row.class === 'bot' ? row.class : undefined
-    if (rowClass === undefined) continue
-    if (typeof row.defaultApplied !== 'boolean') continue
-    const source: AttentionSource = row.source === 'dispatch' || row.source === 'first-message' ? row.source : 'startup'
-    sessions[id] = {
-      class: rowClass === 'bot' ? 'bot-worker' : rowClass,
-      defaultApplied: row.defaultApplied,
-      source,
-      updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : '',
-    }
-  }
-  return { version: 1, sessions }
-}
-
-/** Resolve the attention ledger path under a DSH home directory. */
-export function defaultAttentionPath(dshHome: string): string {
-  return join(dshHome, 'session-attention.json')
 }
 
 /**
@@ -118,54 +113,161 @@ export function defaultAttentionPath(dshHome: string): string {
  * stays decoupled from the registry package's version (same convention as
  * `DispatchSessionApi`). Ids are plain strings here; the real registry's
  * branded `SessionId` satisfies every member bivariantly.
+ *
+ * Only membership is read: the pin verbs left with the retired default-pin
+ * leg (session-attention-ext-1228).
  */
 export interface AttentionRegistry {
   /** All active Workspaces (only `sessionIds` is read). */
   list(): readonly { readonly sessionIds: readonly string[] }[]
-  /** Registry-global archive set (pinning an archived Session throws). */
+  /** Registry-global archive set (an archived Session is never re-classified). */
   readonly archivedSessionIds: readonly string[]
-  pinSession(sessionId: string): Promise<void>
-  unpinSession(sessionId: string): Promise<void>
+}
+
+/**
+ * The per-Session storage port the ledger reads and writes through.
+ * Production = {@link createExtensionAttentionStore} (session.query rows in,
+ * `sessionController.updateExtensions` out); tests inject an in-memory map.
+ */
+export interface AttentionStore {
+  /**
+   * Read the records of the requested ids in one batch.
+   * @param ids - canonical session ids.
+   * @returns id → record for every requested id that carries one (a missing
+   *   entry = no record), or `null` when the face is unreadable — the
+   *   caller must NOT treat that as "no records" and re-classify.
+   */
+  read(ids: readonly string[]): Promise<ReadonlyMap<string, AttentionRecord> | null>
+  /**
+   * Persist one Session's record (merge-write of the `attention` key only).
+   * @throws when the host port is absent or the write rejects.
+   */
+  write(sessionId: string, record: AttentionRecord): Promise<void>
+}
+
+/** The host faces the production store consumes (structural, like `DispatchSessionApi`). */
+export interface AttentionStoreFaces {
+  /** Loopback origin of this host; `undefined`/blank before listen = reads unavailable. */
+  getOrigin(): string | undefined
+  /** The harness merge-write port (`sessionController.updateExtensions`). */
+  updateExtensions(request: {
+    readonly sessionId: string
+    readonly extensions: Record<string, string>
+  }): unknown | Promise<unknown>
+}
+
+/**
+ * `?ids=` accepts at most this many entries per request (harness
+ * `SESSION_QUERY_IDS_MAX`); the store chunks its batches to match. A
+ * smaller harness cap would answer 400 → the read folds to `null`
+ * (unreadable) rather than silently returning a partial table.
+ */
+const SESSION_QUERY_IDS_MAX = 64
+
+/** Options for {@link createExtensionAttentionStore}. */
+export interface AttentionStoreOptions {
+  /** Fetch seam for the row reads (test injection). */
+  readonly fetchImpl?: typeof fetch
+  readonly timeoutMs?: number
+}
+
+/**
+ * The production store: batch row reads over the loopback
+ * `session.query` face, writes through `sessionController.updateExtensions`.
+ * @param faces - host faces resolved once at construction.
+ * @param options - test seams.
+ * @returns the store the AttentionLedger runs on.
+ */
+export function createExtensionAttentionStore(
+  faces: AttentionStoreFaces,
+  options: AttentionStoreOptions = {},
+): AttentionStore {
+  const fetchImpl = options.fetchImpl ?? fetch
+  const timeoutMs = options.timeoutMs ?? 5_000
+  return {
+    async read(ids: readonly string[]): Promise<ReadonlyMap<string, AttentionRecord> | null> {
+      const wanted = [...new Set(ids.map((id) => canonicalSessionId(id)))]
+      if (wanted.length === 0) return new Map()
+      const origin = faces.getOrigin()
+      if (origin === undefined || origin.trim() === '') return null
+      const out = new Map<string, AttentionRecord>()
+      for (let index = 0; index < wanted.length; index += SESSION_QUERY_IDS_MAX) {
+        const chunk = wanted.slice(index, index + SESSION_QUERY_IDS_MAX)
+        let response: Response
+        try {
+          response = await fetchImpl(
+            `${origin}/api/session.query?ids=${encodeURIComponent(chunk.join(','))}`,
+            { signal: AbortSignal.timeout(timeoutMs) },
+          )
+        } catch {
+          return null
+        }
+        if (!response.ok) return null
+        const body = await response.json().catch(() => undefined) as { ok?: unknown; rows?: unknown } | undefined
+        if (body === undefined || body.ok !== true || !Array.isArray(body.rows)) return null
+        for (const raw of body.rows) {
+          if (typeof raw !== 'object' || raw === null) continue
+          const row = raw as { id?: unknown; extensions?: unknown }
+          if (typeof row.id !== 'string' || row.id === '') continue
+          if (typeof row.extensions !== 'object' || row.extensions === null || Array.isArray(row.extensions)) continue
+          const value = (row.extensions as Record<string, unknown>)[ATTENTION_EXTENSION_KEY]
+          if (typeof value !== 'string') continue
+          const record = deserializeAttentionRecord(value)
+          if (record !== undefined) out.set(canonicalSessionId(row.id), record)
+        }
+      }
+      return out
+    },
+
+    async write(sessionId: string, record: AttentionRecord): Promise<void> {
+      const updateExtensions = faces.updateExtensions
+      if (typeof updateExtensions !== 'function') {
+        throw new Error('attention: host exposes no sessionController.updateExtensions (the extension write port)')
+      }
+      await updateExtensions({
+        sessionId,
+        extensions: { [ATTENTION_EXTENSION_KEY]: serializeAttentionRecord(record) },
+      })
+    },
+  }
 }
 
 /** Options for the ledger. */
 export interface AttentionLedgerOptions {
   readonly registry: AttentionRegistry
-  /** Ledger document path, typically `$DSH_HOME/session-attention.json`. */
-  readonly attentionPath: string
+  /** Per-Session storage (extension area in production). */
+  readonly store: AttentionStore
   /** Clock seam for `updatedAt` (test injection). */
   readonly now?: () => string
   /**
-   * Fires after a class write lands (sessionclass-summary-channel-1127): the
+   * Fires after a record write lands (sessionclass-summary-channel-1127): the
    * projection seam that mirrors the persisted class onto the Session's own
-   * log. Called only when the ledger file actually changed, with the id the
-   * workspace lists and the class just written; the callback runs
-   * fail-open — a throwing seam never fails the ledger write that preceded it.
+   * log. Called only when a write actually happened, with the id the
+   * workspace lists and the class just written; the callback runs fail-open —
+   * a throwing seam never fails the write that preceded it.
    */
   readonly onClassSettled?: (sessionId: string, sessionClass: SessionClass) => void
 }
 
 /**
- * File-backed attention ledger. Every operation runs on one internal chain
- * (load first, then mutate + persist), so the startup pass, dispatch
- * declarations, and first-message hooks can all fire without interleaving a
- * read-modify-write. Membership is re-read from the registry on every
- * operation: only Sessions listed in some workspace and not archived are
- * ever classified or pinned — subagent children, side threads, and forks
- * never join a workspace list, so they stay out of the pin set by
- * construction.
+ * Per-Session attention ledger. Every operation runs on one internal chain
+ * (read, then write), so the startup pass, dispatch declarations, and
+ * first-message hooks can all fire without interleaving a read-modify-write.
+ * Membership is re-read from the registry on every operation: only Sessions
+ * listed in some workspace and not archived are ever classified — subagent
+ * children, side threads, and forks never join a workspace list, so they
+ * stay out of the record set by construction.
  */
 export class AttentionLedger {
   private readonly registry: AttentionRegistry
-  private readonly attentionPath: string
+  private readonly store: AttentionStore
   private readonly now: () => string
   private readonly onClassSettled: ((sessionId: string, sessionClass: SessionClass) => void) | undefined
-  private table: AttentionDocument | undefined
   private chain: Promise<unknown> = Promise.resolve()
 
   constructor(options: AttentionLedgerOptions) {
     this.registry = options.registry
-    this.attentionPath = options.attentionPath
+    this.store = options.store
     this.now = options.now ?? (() => new Date().toISOString())
     this.onClassSettled = options.onClassSettled
   }
@@ -175,7 +277,7 @@ export class AttentionLedger {
     try {
       this.onClassSettled?.(sessionId, sessionClass)
     } catch {
-      // The ledger write already landed; a broken seam must not fail it.
+      // The write already landed; a broken seam must not fail it.
     }
   }
 
@@ -189,32 +291,11 @@ export class AttentionLedger {
     return run
   }
 
-  private async load(): Promise<AttentionDocument> {
-    if (this.table !== undefined) return this.table
-    let raw: string
-    try {
-      raw = await readFile(this.attentionPath, 'utf8')
-    } catch {
-      this.table = createAttentionDocument()
-      return this.table
-    }
-    const doc = deserializeAttention(raw)
-    if (doc !== undefined) {
-      this.table = doc
-      return doc
-    }
-    // Corrupt ledger: quarantine it as evidence, then start fresh.
-    const quarantine = `${this.attentionPath}.corrupt-${Date.now()}`
-    await rename(this.attentionPath, quarantine).catch(() => {})
-    this.table = createAttentionDocument()
-    return this.table
-  }
-
   /**
    * Canonical id -> the id as the workspace lists it, for every current,
-   * non-archived member. Pinning uses the listed spelling because that is
-   * the row id the client matches against `pinnedSessionIds`; the canonical
-   * key keeps one record per Session across either spelling.
+   * non-archived member. Writes use the listed spelling (the row id the
+   * workspace and the client match on); reads and record keys stay
+   * canonical, so either spelling resolves to one record.
    */
   private members(): Map<string, string> {
     const archived = new Set(this.registry.archivedSessionIds.map(canonicalSessionId))
@@ -230,121 +311,129 @@ export class AttentionLedger {
   }
 
   /**
-   * Apply one Session's default pin state: `human` and `bot-boss` pin,
-   * `bot-worker` unpins.
-   * @returns false when the registry refused (session unknown right now, or
-   * archived mid-race) so the caller keeps `defaultApplied` false and the
-   * next trigger retries.
+   * 存量腿 (session-attention-ext-1228): fold the retired device-level
+   * account's live-member records into their Sessions' extension area, then
+   * rename the file out of service — see `./legacy-attention.ts` for the
+   * exact contract (members only, fresher records win, no silent partial).
+   * Runs ON the ledger chain, so it never races a declare/first-message
+   * settle for the same Session.
+   * @param legacyPath - the retired account's path (`defaultLegacyAttentionPath`).
+   * @returns the migration outcome for logging and tests.
    */
-  private async applyDefault(sessionClass: SessionClass, sessionId: string): Promise<boolean> {
-    try {
-      if (sessionClass === 'bot-worker') await this.registry.unpinSession(sessionId)
-      else await this.registry.pinSession(sessionId)
-      return true
-    } catch {
-      return false
-    }
+  migrateLegacy(legacyPath: string): Promise<LegacyMigrationResult> {
+    return this.tx(() => migrateLegacyAttention({
+      legacyPath,
+      store: this.store,
+      members: this.members(),
+    }))
   }
 
-  /** Record a fresh classification, apply its default, and persist. */
-  private async settle(table: AttentionDocument, canonical: string, sessionId: string, sessionClass: SessionClass, source: AttentionSource): Promise<void> {
-    const applied = await this.applyDefault(sessionClass, sessionId)
-    table.sessions[canonical] = { class: sessionClass, defaultApplied: applied, source, updatedAt: this.now() }
-    await writeJsonAtomic(this.attentionPath, table)
-    this.settled(sessionId, sessionClass)
-  }
-
-  /** Retry a record whose default never landed; no write when nothing changed. */
-  private async applyPending(table: AttentionDocument, canonical: string, pinTarget: string, record: AttentionRecord): Promise<void> {
-    const applied = await this.applyDefault(record.class, pinTarget)
-    if (applied === record.defaultApplied) return
-    table.sessions[canonical] = { ...record, defaultApplied: applied, updatedAt: this.now() }
-    await writeJsonAtomic(this.attentionPath, table)
-    // The record's class is what landed (declare's pending branch may carry a fresher one).
-    this.settled(pinTarget, table.sessions[canonical].class)
+  /**
+   * Persist one classification and push it at the projection seam.
+   * @param listed - the id spelling the workspace lists (write target).
+   */
+  private async settle(listed: string, sessionClass: SessionClass, source: AttentionSource): Promise<void> {
+    const record: AttentionRecord = { class: sessionClass, source, updatedAt: this.now() }
+    await this.store.write(listed, record)
+    this.settled(listed, sessionClass)
   }
 
   /**
    * Startup pass: classify every current workspace member that predates the
-   * ledger as `human` (one default pin), and retry any record whose default
-   * has not landed. Sessions already marked applied are untouched — that is
-   * the ruling's "once per Session" guarantee.
-   * @returns resolution after the pass (rejections surface store failures; callers fail open).
+   * record as `human` (one write each). Members already carrying a record
+   * are untouched. An unreadable row face skips the whole pass with a loud
+   * warning instead of re-classifying — a transient read failure must never
+   * clobber a stored `bot-worker` into `human` (fail toward the record).
+   * @returns resolution after the pass (a write failure rejects; callers fail open).
    */
   startupPass(): Promise<void> {
     return this.tx(async () => {
-      const table = await this.load()
-      for (const [canonical, sessionId] of this.members()) {
-        const record = table.sessions[canonical]
-        if (record === undefined) await this.settle(table, canonical, sessionId, 'human', 'startup')
-        else if (!record.defaultApplied) await this.applyPending(table, canonical, sessionId, record)
+      const members = this.members()
+      if (members.size === 0) return
+      const table = await this.store.read([...members.keys()])
+      if (table === null) {
+        console.warn(`[session-attention] startup pass skipped: extension face unreadable (${String(members.size)} members)`)
+        return
+      }
+      for (const [canonical, listed] of members) {
+        if (table.has(canonical)) continue
+        // oxlint-disable-next-line eslint/no-await-in-loop -- the chain serializes the pass: one Session's write at a time.
+        await this.settle(listed, 'human', 'startup')
       }
     })
   }
 
   /**
    * Dispatch declaration: record the declared class for a freshly created
-   * Session and apply its default at once. Always called (with the wire
-   * default `human` when the field is absent) before the first prompt is
-   * queued, so a bot-declared Session can never win a first-message race
-   * against its own classification.
+   * Session. Always called before the first prompt is queued, so a
+   * bot-declared Session can never lose a first-message race against its
+   * own classification: a missing record is written, a record carrying a
+   * different class is overwritten by the declaration (the declaration is
+   * the freshest fact), and an identical record costs no write.
    * @param sessionId - id as created by the Host session service.
    * @param sessionClass - the dispatcher's declared class.
    * @returns resolution after the record is persisted (a store failure rejects).
    */
   declare(sessionId: string, sessionClass: SessionClass): Promise<void> {
     return this.tx(async () => {
-      const table = await this.load()
       const canonical = canonicalSessionId(sessionId)
       const listed = this.members().get(canonical) ?? sessionId
-      const record = table.sessions[canonical]
-      if (record === undefined) {
-        await this.settle(table, canonical, listed, sessionClass, 'dispatch')
-        return
-      }
-      // A pre-existing record keeps its applied state; only a pending default
-      // is retried, under the freshest declared class.
-      if (!record.defaultApplied) await this.applyPending(table, canonical, listed, { ...record, class: sessionClass, source: 'dispatch' })
+      const table = await this.store.read([canonical])
+      // A declaration targets the Session this call just created: an
+      // unreadable read still writes (the old file ledger behaved the same
+      // way — an unreadable document read as an empty table).
+      const current = table?.get(canonical)
+      if (current !== undefined && current.class === sessionClass) return
+      await this.settle(listed, sessionClass, 'dispatch')
     })
   }
 
   /**
    * Read face for `GET /api/session-dispatch/attention` (hover-sessionclass-1121):
-   * the canonical id → class map for every recorded Session, served through the
-   * same load chain (a startup pass still in flight answers after it settles).
-   * Read-only: pin state is never touched, and the map is exactly what the
-   * archive channel's identity table already reads from this ledger's file.
-   * @returns resolution after the table is loaded (a store failure rejects).
+   * the canonical id → class map for every current member that carries a
+   * record, served through the same chain (a startup pass still in flight
+   * answers after it settles). Read-only, one batch row read per call; an
+   * unreadable face answers an empty map (the projection fold already
+   * carries every settled class, so the diagnostic face degrades instead of
+   * failing).
+   * @returns resolution after the table is read.
    */
   classes(): Promise<Record<string, SessionClass>> {
     return this.tx(async () => {
-      const table = await this.load()
+      const members = this.members()
+      if (members.size === 0) return {}
+      const table = await this.store.read([...members.keys()])
+      if (table === null) {
+        console.warn('[session-attention] classes read skipped: extension face unreadable')
+        return {}
+      }
       const classes: Record<string, SessionClass> = {}
-      for (const [id, record] of Object.entries(table.sessions)) classes[id] = record.class
+      for (const [id, record] of table) classes[id] = record.class
       return classes
     })
   }
 
   /**
-   * First real user message: give an undeclared Session the `human` default
-   * (and retry a pending record). Workspace membership gates this path —
-   * subagent children emit user messages too but are not workspace members,
-   * so they are never recorded or pinned.
+   * First real user message: give an undeclared workspace member the
+   * `human` default. Membership gates this path — subagent children emit
+   * user messages too but are not workspace members, so they are never
+   * recorded. A member that already carries a record keeps it, and an
+   * unreadable read skips with a warning rather than clobbering.
    * @param sessionId - id as reported by the session event stream.
    * @returns resolution after the check (rejections surface store failures; callers fail open).
    */
   ensureFirstMessage(sessionId: string): Promise<void> {
     return this.tx(async () => {
-      const table = await this.load()
       const canonical = canonicalSessionId(sessionId)
       const listed = this.members().get(canonical)
       if (listed === undefined) return
-      const record = table.sessions[canonical]
-      if (record === undefined) {
-        await this.settle(table, canonical, listed, 'human', 'first-message')
+      const table = await this.store.read([canonical])
+      if (table === null) {
+        console.warn(`[session-attention] first-message classification skipped: extension face unreadable session=${canonical}`)
         return
       }
-      if (!record.defaultApplied) await this.applyPending(table, canonical, listed, record)
+      if (table.has(canonical)) return
+      await this.settle(listed, 'human', 'first-message')
     })
   }
 }

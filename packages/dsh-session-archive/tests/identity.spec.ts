@@ -3,10 +3,37 @@ import { describe, expect, it } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { mayArchive, readDutyFlags, readIdentityTable, resolveActorClass } from '../src/host/identity.ts'
+import {
+  actorSessionId,
+  mayArchive,
+  readDutyFlags,
+  readIdentityTable,
+  resolveActorClass,
+  type IdentityRow,
+  type IdentityRowsSource,
+} from '../src/host/identity.ts'
 
 function tempHome(): string {
   return mkdtempSync(join(tmpdir(), 'dsh-identity-'))
+}
+
+/** In-memory row source over the extension carrier (session-attention-ext-1228). */
+function rowsFor(records: Record<string, string>, options: { fail?: boolean } = {}): IdentityRowsSource & { calls: number } {
+  const source: IdentityRowsSource & { calls: number } = Object.assign(
+    async (ids: readonly string[]): Promise<IdentityRow[] | null> => {
+      source.calls += 1
+      if (options.fail) return null
+      const rows: IdentityRow[] = []
+      for (const id of ids) {
+        const cls = records[id]
+        if (cls === undefined) continue
+        rows.push({ id, extensions: { attention: JSON.stringify({ class: cls, source: 'dispatch', updatedAt: 't' }) } })
+      }
+      return rows
+    },
+    { calls: 0 },
+  )
+  return source
 }
 
 describe('mayArchive (triclass decision table)', () => {
@@ -31,6 +58,16 @@ describe('mayArchive (triclass decision table)', () => {
   it('denies an unclassified actor', () => {
     expect(mayArchive(undefined, 'human')).toBe(false)
     expect(mayArchive(undefined, 'bot-worker')).toBe(false)
+  })
+})
+
+describe('actorSessionId', () => {
+  it('canonicalizes both session spellings and rejects channel names', () => {
+    expect(actorSessionId('session-boss')).toBe('session-boss')
+    expect(actorSessionId('550e8400-e29b-41d4-a716-446655440000')).toBe('session-550e8400-e29b-41d4-a716-446655440000')
+    expect(actorSessionId('manual')).toBeUndefined()
+    expect(actorSessionId('')).toBeUndefined()
+    expect(actorSessionId(undefined)).toBeUndefined()
   })
 })
 
@@ -68,41 +105,56 @@ describe('resolveActorClass', () => {
   })
 })
 
-describe('readIdentityTable', () => {
-  it('reads classes, normalizes the legacy bot row, and drops unknown classes', async () => {
-    const home = tempHome()
-    try {
-      writeFileSync(join(home, 'session-attention.json'), JSON.stringify({
-        version: 1,
-        sessions: {
-          'session-h': { class: 'human', defaultApplied: true, source: 'startup', updatedAt: 't' },
-          'session-b': { class: 'bot-boss', defaultApplied: true, source: 'dispatch', updatedAt: 't' },
-          'session-w': { class: 'bot-worker', defaultApplied: true, source: 'dispatch', updatedAt: 't' },
-          'session-legacy': { class: 'bot', defaultApplied: true, source: 'dispatch', updatedAt: 't' },
-          'session-junk': { class: 'machine', defaultApplied: true, source: 'dispatch', updatedAt: 't' },
-        },
-      }), 'utf8')
+describe('readIdentityTable (extension carrier, session-attention-ext-1228)', () => {
+  it('reads classes off the batch rows, normalizes the legacy bot record, drops junk', async () => {
+    const source = rowsFor({
+      'session-h': 'human',
+      'session-b': 'bot-boss',
+      'session-w': 'bot-worker',
+      'session-legacy': 'bot',
+      'session-junk': 'machine',
+    })
 
-      const table = await readIdentityTable(home)
-      expect(table.get('session-h')).toBe('human')
-      expect(table.get('session-b')).toBe('bot-boss')
-      expect(table.get('session-w')).toBe('bot-worker')
-      expect(table.get('session-legacy')).toBe('bot-worker')
-      expect(table.has('session-junk')).toBe(false)
-    } finally {
-      rmSync(home, { recursive: true, force: true })
-    }
+    const table = await readIdentityTable(source, ['session-h', 'session-b', 'session-w', 'session-legacy', 'session-junk'])
+
+    expect(table.get('session-h')).toBe('human')
+    expect(table.get('session-b')).toBe('bot-boss')
+    expect(table.get('session-w')).toBe('bot-worker')
+    // The pre-triclass `bot` record counts as bot-worker (same as the file reader).
+    expect(table.get('session-legacy')).toBe('bot-worker')
+    expect(table.has('session-junk')).toBe(false)
+    expect(source.calls).toBe(1)
   })
 
-  it('answers an empty table for an absent or corrupt ledger (automation denied by the rules)', async () => {
-    const home = tempHome()
-    try {
-      expect((await readIdentityTable(home)).size).toBe(0)
-      writeFileSync(join(home, 'session-attention.json'), '{not json', 'utf8')
-      expect((await readIdentityTable(home)).size).toBe(0)
-    } finally {
-      rmSync(home, { recursive: true, force: true })
+  it('keys rows canonically and asks the source exactly once for the deduped ids', async () => {
+    const source = rowsFor({ 'session-a': 'bot-worker' })
+
+    const table = await readIdentityTable(source, ['session-a', 'bare-a', 'session-a'])
+
+    expect(table.get('session-a')).toBe('bot-worker')
+    expect(table.size).toBe(1)
+    expect(source.calls).toBe(1)
+  })
+
+  it('answers an empty table for an unreadable face or a throwing source (automation denied)', async () => {
+    const failing = rowsFor({ 'session-h': 'human' }, { fail: true })
+    expect((await readIdentityTable(failing, ['session-h'])).size).toBe(0)
+
+    const throwing: IdentityRowsSource = async () => {
+      throw new Error('face down')
     }
+    expect((await readIdentityTable(throwing, ['session-h'])).size).toBe(0)
+  })
+
+  it('answers an empty table without touching the source when no id is asked for', async () => {
+    const source = rowsFor({ 'session-h': 'human' })
+    expect((await readIdentityTable(source, [])).size).toBe(0)
+    expect(source.calls).toBe(0)
+  })
+
+  it('reads a malformed attention value as no record (the session counts human)', async () => {
+    const malformed: IdentityRowsSource = async (ids) => ids.map((id) => ({ id, extensions: { attention: '{broken' } }))
+    expect((await readIdentityTable(malformed, ['session-x'])).size).toBe(0)
   })
 })
 
