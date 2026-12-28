@@ -63,7 +63,7 @@ dsh plugin --profile web add link:/path/to/dsh-web/packages/dsh-session-archive
 - **归档时间由宿主记录。** 工作区注册表在写归档集的同一次持久化写入里记录归档时刻（`archivedAtById`），插件优先读该时间戳；归档台账（`$DSH_HOME/dsh-session-archive/archive-ledger.json`）继续作为「该字段出现之前归档的会话」的兜底，并始终是归因记录（source/actor/reason/seal）的载体。绝不从文件时间推断。既无宿主时间戳又无台账条目的会话显示"归档时间未知"，在人工删除或取消归档后重新归档（重新计算保留期）之前不会进入自动删除范围。
 - **补记已退役、历史保留。** 上游 #1908 的可选补记开关 `recordManualArchive` 已于 2026-11-14 退役（archive-at-host-time-1114）：归档时间改由宿主在归档同刻记录，不再有任何观测时刻被虚构。既有 `observed` 台账条目原样保留——它们的时间、列表上的"（补记）"标注与已启动的保留期倒计时都继续从台账读取。
 - **受保护会话无论手动还是自动都不会被删除**：运行中的会话、当前正在查看的会话、有运行中子会话的会话，以及正在执行其他归档操作的会话。绝不会通过强制停止会话来完成删除。
-- **归档按身份裁决（三值裁决表）。** `POST /archive` 必须带 `actor`——裁决会话 id 或 `manual` 这类人工通道名——缺失即 400。宿主拿它对照 dispatch 插件的注意力账本（`$DSH_HOME/session-attention.json`）逐 id 裁决，批内不连坐：`bot-boss` 可归 `bot-worker` 与 `bot-boss` 会话但绝不归 `human`，`bot-worker` 什么都不归，查无记录的会话 actor 什么都不归，查无记录的**目标**按 `human` 计。放行归档的 `actor` 会写进对应台账条目，"谁归的档"从台账对账即可，不再需要转录考古。
+- **归档按身份裁决（三值裁决表）。** `POST /archive` 必须带 `actor`——裁决会话 id 或 `manual` 这类人工通道名——缺失即 400。宿主拿它对照各会话自身的 `extensions.attention` 记录逐 id 裁决（一次批量读，走原生 `GET /api/session.query?ids=` 行面；session-attention-ext-1228，已退役的 `$DSH_HOME/session-attention.json` 账本不再被这里读取），批内不连坐：`bot-boss` 可归 `bot-worker` 与 `bot-boss` 会话但绝不归 `human`，`bot-worker` 什么都不归，查无记录的会话 actor 什么都不归，查无记录的**目标**按 `human` 计。行面读不到 = 空表——会话 actor 一律拒、目标一律按 `human` 计（fail toward refusing automation），通道 actor 的人工归档照常可用。放行归档的 `actor` 会写进对应台账条目，"谁归的档"从台账对账即可，不再需要转录考古。
 
 - **轮 end 补归的 FSM 网底已退役（L8b 批3b，dsh-task-fsm 下线）。** 归档 POST 押后本身保留：E8 落 `done` 而 save 未背书（E17 缺席）时 POST 仍押后到 E17 转移那一笔（`ARCHIVE-HELD` 留痕，不静默丢）。退役的是持久化押后意图（`heldArchive`，archive-held-race-1214）与轮 end 读它的补归网底——读者随 FSM 状态文件死，存量核销审计（2026-12-21）证实每条既有意图都已归档（57/57），写侧同批停笔零损失。幂等、身份闸、托管档闸、收口闸在其余路径上一律照旧。
 

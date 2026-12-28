@@ -80,18 +80,39 @@ export function shellArgv(runtime: { bash: string }): string[] {
 }
 
 /**
+ * The owning session's id in the spelling the tool-call payload carries
+ * (`session.header.id` — the same expression the hook payload's `session_id`
+ * reads), so shell children inherit the identity the tool layer already sees.
+ * Read structurally: an owner without a readable session reports none and the
+ * caller simply injects nothing, which keeps the fail-open contract for
+ * sessions whose identity is unknown.
+ * @param owner - the calling agent (the shell lifetime key).
+ * @returns the full-form session id, or undefined when unreadable.
+ */
+export function ownerSessionId(owner: unknown): string | undefined {
+  const session = (owner as { session?: { header?: { id?: unknown }, id?: unknown } } | undefined)?.session
+  const id = session?.header?.id ?? session?.id
+  return typeof id === 'string' && id !== '' ? id : undefined
+}
+
+/**
  * The environment contract every pinned shell starts with.
  * @param runtime - the verified payload paths.
  * @param temp - the private temp directory that shell owns.
+ * @param sessionId - the owning session id in its full payload spelling;
+ *   injected as `DSH_SESSION_ID` so descendants (git hooks included) read the
+ *   same identity the PreToolUse payload carries. Absent/empty injects
+ *   nothing: an unknown identity stays unknown instead of being invented.
  * @param base - the ambient environment the PATH is appended to.
  * @returns the entries this tool sets explicitly.
  */
 export function shellEnvironment(
   runtime: { bin: string },
   temp: string,
+  sessionId?: string,
   base: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  return {
+  const env: NodeJS.ProcessEnv = {
     // The vendored usr/bin goes FIRST on PATH: the payload's own userland
     // is what commands resolve to, and no host Git for Windows, WSL or
     // per-user shim later in the inherited PATH can shadow it.
@@ -110,6 +131,11 @@ export function shellEnvironment(
     // and pad it into columns based on an inherited TERM guess.
     TERM: 'dumb',
   }
+  // Session identity for shell children: git hooks read this to tell a DSH
+  // session's commit from a human terminal's, and the subprocess seam
+  // scrubs ambient DSH_* names, so it must be injected explicitly here.
+  if (sessionId !== undefined && sessionId !== '') env.DSH_SESSION_ID = sessionId
+  return env
 }
 
 /**
@@ -714,7 +740,7 @@ export class ShellRegistry {
           stderr: { maxBytes: SHELL_STDERR_CAPTURE_BYTES, spill: { maxBytes: DEFAULT_SPILL_BYTES } },
         },
         graceMs: GRACE_MS,
-        env: shellEnvironment(runtime, shellTempDir()),
+        env: shellEnvironment(runtime, shellTempDir(), ownerSessionId(owner)),
       })
       const shell: LiveShell = { handle, born: this.now(), shellPid: -1, exited: false, cursor: { stdout: 0, stderr: 0 }, exitCode: null }
       const markExited = (outcome: { exitCode: number | null }): void => {

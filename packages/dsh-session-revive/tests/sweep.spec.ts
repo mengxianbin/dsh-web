@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { LogRecord, PolicyRecord } from '../src/policy.ts'
-import { classifySweepRow, makeListRows, openBgJobsOpen, runBootSweep, scanOpenTurn, type BootSweepDeps, type SweepListApi, type SweepRow } from '../src/sweep.ts'
+import { classifySweepRow, makeListRows, openBgJobsOpen, runBootSweep, scanOpenTurn, type BootSweepDeps, type SweepListApi, type SweepRow, type SweepScan } from '../src/sweep.ts'
 
 function row(sessionId: string, extra: Partial<SweepRow> = {}): SweepRow {
   return { sessionId, running: false, agentAvailable: false, ...extra }
@@ -249,6 +249,7 @@ describe('boot sweep orchestration', () => {
       candidates: 2,
       unknown: 1,
       reads: 2,
+      cacheHits: 0,
       revived: 1,
       parked: 0,
       confirmedClosed: 1,
@@ -749,5 +750,134 @@ describe('QUOTA tail confirm admission — only while no wall holds (quota-stran
     await runBootSweep(deps)
     expect(sinks.decided).toHaveLength(1)
     expect(summary(sinks)?.detail).toMatchObject({ reads: 1, revived: 1, confirmedClosed: 0 })
+  })
+})
+
+describe('lean read + confirm cache legs (boot-sweep-starve-1228 甲/乙)', () => {
+  it('operator binds only the lean seam and the candidate still confirms and decides', async () => {
+    // Given a sweep whose deps carry readScan but no readEvents, When the sweep runs over one open-tail candidate, Then the lean read supplies the scan, the candidate decides with its contextTokens, and no failure line lands.
+    const { deps, sinks } = makeDeps(async () => [row('cand', { projections: TB_OPEN })], { readEvents: undefined })
+    deps.readScan = async (sessionId) => {
+      sinks.reads.push(`scan:${sessionId}`)
+      return { open: true, contextTokens: 150 }
+    }
+    await runBootSweep(deps)
+    expect(sinks.reads).toEqual(['scan:cand'])
+    expect(sinks.decided).toEqual([{ sessionId: 'cand', at: 1000, contextTokens: 150 }])
+    expect(summary(sinks)?.detail).toMatchObject({ reads: 1, cacheHits: 0 })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
+  it('operator binds both seams and only the lean read is driven', async () => {
+    // Given a sweep whose deps carry readScan and readEvents together, When the sweep runs over one candidate, Then only the lean read is called and no failure line lands.
+    const { deps, sinks } = makeDeps(async () => [row('cand', { projections: TB_OPEN })])
+    deps.readEvents = async () => {
+      sinks.reads.push('array')
+      return []
+    }
+    deps.readScan = async () => {
+      sinks.reads.push('lean')
+      return { open: true }
+    }
+    await runBootSweep(deps)
+    expect(sinks.reads).toEqual(['lean'])
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
+  it('operator restarts on an untouched transcript and the second sweep serves from cache', async () => {
+    // Given a first sweep that remembered one confirm under revision r1, When a second sweep runs while the revision still matches, Then no second read happens, the decide chain still runs, and the summary reports cacheHits 1.
+    const { deps, sinks } = makeDeps(async () => [row('cand', { projections: TB_OPEN })], { readEvents: undefined })
+    let reads = 0
+    deps.readScan = async () => {
+      reads += 1
+      return { open: true, contextTokens: 42 }
+    }
+    const cache = new Map<string, { rev: string; scan: SweepScan }>()
+    deps.confirmStore = {
+      revision: () => 'r1',
+      lookup: (id) => (cache.get(id)?.rev === 'r1' ? cache.get(id)?.scan : undefined),
+      remember: (id, rev, scan) => {
+        cache.set(id, { rev, scan })
+      },
+    }
+    await runBootSweep(deps)
+    expect(reads).toBe(1)
+    expect(sinks.decided).toHaveLength(1)
+    const first = sinks.logged.filter((record) => record.event === 'boot-sweep').at(-1)
+    expect(first?.detail).toMatchObject({ reads: 1, cacheHits: 0 })
+    // Second boot: the transcript is untouched, so the confirm is served
+    // from the cache — but the DECIDE still runs (the cache replaces only
+    // the read, never the decision chain).
+    await runBootSweep(deps)
+    expect(reads).toBe(1)
+    expect(sinks.decided).toHaveLength(2)
+    const second = sinks.logged.filter((record) => record.event === 'boot-sweep').at(-1)
+    expect(second?.detail).toMatchObject({ reads: 1, cacheHits: 1 })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
+  it('operator grows the transcript between boots and the sweep falls back to a fresh read', async () => {
+    // Given a cache whose revision moves from r1 to r2 between boots, When the second sweep runs, Then the stale record misses, a second read happens, and the summary still reports cacheHits 0.
+    const { deps, sinks } = makeDeps(async () => [row('cand', { projections: TB_OPEN })], { readEvents: undefined })
+    let reads = 0
+    let rev = 'r1'
+    deps.readScan = async () => {
+      reads += 1
+      return { open: true }
+    }
+    const cache = new Map<string, { rev: string; scan: SweepScan }>()
+    deps.confirmStore = {
+      revision: () => rev,
+      lookup: (id) => (cache.get(id)?.rev === rev ? cache.get(id)?.scan : undefined),
+      remember: (id, key, scan) => {
+        cache.set(id, { rev: key, scan })
+      },
+    }
+    await runBootSweep(deps)
+    expect(reads).toBe(1)
+    rev = 'r2' // the transcript grew between boots
+    await runBootSweep(deps)
+    expect(reads).toBe(2)
+    const second = sinks.logged.filter((record) => record.event === 'boot-sweep').at(-1)
+    expect(second?.detail).toMatchObject({ reads: 1, cacheHits: 0 })
+    expect(failures(sinks)).toHaveLength(0)
+  })
+
+  it('operator aborts mid-loop and the sweep logs the interrupted processed/remaining counts', async () => {
+    // Given two candidates and a signal that aborts during the first confirm, When the sweep runs, Then one candidate decides, the summary still lands, and boot-sweep-interrupted reports processed 1 of 2.
+    const controller = new AbortController()
+    const { deps, sinks } = makeDeps(
+      async () => [row('a', { projections: TB_OPEN }), row('b', { projections: TB_OPEN })],
+      { readEvents: undefined },
+    )
+    deps.signal = controller.signal
+    deps.readScan = async () => {
+      controller.abort()
+      return { open: true }
+    }
+    await runBootSweep(deps)
+    const interrupted = sinks.logged.find((record) => record.event === 'boot-sweep-interrupted')
+    expect(interrupted?.detail).toMatchObject({ processed: 1, remaining: 1, candidates: 2 })
+    expect(summary(sinks)?.detail).toMatchObject({ candidates: 2, reads: 1 })
+    expect(sinks.decided.map((entry) => entry.sessionId)).toEqual(['a'])
+  })
+
+  it('operator serves the second sweep entirely from cache and candidates still equal reads', async () => {
+    // Given a closed-tail candidate confirmed and remembered on the first boot, When the second boot serves it from cache, Then the summary reports candidates 1, reads 1 and cacheHits 1 with no failure line.
+    const { deps, sinks } = makeDeps(async () => [row('cand', { projections: TB_OPEN })], { readEvents: undefined })
+    deps.readScan = async () => ({ open: false })
+    const cache = new Map<string, { rev: string; scan: SweepScan }>()
+    deps.confirmStore = {
+      revision: () => 'r1',
+      lookup: (id) => (cache.get(id)?.rev === 'r1' ? cache.get(id)?.scan : undefined),
+      remember: (id, rev, scan) => {
+        cache.set(id, { rev, scan })
+      },
+    }
+    await runBootSweep(deps)
+    await runBootSweep(deps)
+    const second = sinks.logged.filter((record) => record.event === 'boot-sweep').at(-1)
+    expect(second?.detail).toMatchObject({ candidates: 1, reads: 1, cacheHits: 1 })
+    expect(failures(sinks)).toHaveLength(0)
   })
 })

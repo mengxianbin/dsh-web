@@ -17,6 +17,7 @@ DeepSeek 模型的后训练以 bash 工具面为主，Windows 会话只有 pwsh 
 - 帧协议：nonce 标记的引用 heredoc 经 `.` 源入——brace 组遇语法错误会吞掉结束标记永久卡壳，heredoc 则作为单个解析单元报错后继续，实测未闭合引号的下一次调用在同一进程正常返回。stdout 取自解析后的帧而非原始流，分帧标记永不到达模型。
 - 权限：策略经 `sandboxPolicy` 服务解析，受限模式经 `sandbox.confine()` 派生；受限而无 confinement provider 的部署直接拒绝，绝不裸跑。该契约钉了两次：`tests/confinement.spec.ts` 结构性钉住（注入 provider 的 argv 才是被派生的那个，前台后台皆是），`tests/confinement-live.spec.ts` 则对**真实** ACL restricted-token runner 再钉一次——该 runner 随 DSH 宿主分发而不在本仓依赖树里，故由两个 `DSH_WIN_BASH_ACL_*` 环境变量指路；不给变量时那些测试如实 skip，绝不静默通过。**这次真跑查出本注此前只能回避的一条边界**：受限令牌下随包 MSYS 载荷根本起不来——`bash.exe`/`sh.exe`/`dash.exe`/`echo.exe` 都在 main 之前死亡，报 `NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0S5-<hash>): 0xC0000022`（退出码 3221225794），系统 Git for Windows 同样失败（`couldn't create signal pipe, Win32 error 5`），故这是 MSYS/Cygwin 运行时对受限令牌的要求，不是本包裁剪所致。同一宿主上 `cmd.exe`/`node.exe`/`powershell.exe` 均能受限运行，所以 runner 与本包的 argv 接线是好的；**未证的仍是受限模式下任何 bash 命令**。第二条实测缺口：该 rung 的 denial 签名是英文的，非英文主机上被真实拒绝的 `cmd.exe` 越界写入会被归类成普通非零退出——同一条 live spec 把这条缺口钉住而非粉饰。
 - 恢复对外可见：shell 退出、超时、中止都会销毁该 shell 并在下一次调用里说明状态已丢失，绝不静默换壳；shell 随 agent disposed 与插件卸载回收。
+- **会话身份抵达 shell 子进程。** `shellEnvironment` 在两处 spawn 点（会话常驻 shell 与每个后台任务）注入 `DSH_SESSION_ID`——属主会话的 `session.header.id`，与 tool-call 载荷 `session_id` 完全同形——使 git hook 等后代进程读到与工具层相同的身份，分辨得出「DSH 会话的提交」与「人终端的提交」。subprocess seam 会 scrub 环境里的 `DSH_*` 名，故该值在 spawn 时显式注入；属主读不到会话 id 时不注入任何东西，保住 fail-open 契约——身份未知就保持未知、绝不凭空捏造，非 DSH 调用方读到的仍是未设置的变量。该契约由单元用例钉住（原样注入 / 未知即缺席 / 空串视为未知 / 载荷拼写），并对真实 payload 实测。
 
 ## Alternatives considered
 

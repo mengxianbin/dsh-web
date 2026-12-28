@@ -6,12 +6,15 @@
  * One low-frequency tick reads system free memory with `os.freemem()` — a
  * cheap synchronous syscall, **no child process is ever started** (reading
  * memory by spawning a subprocess is the availability gate's anti-pattern):
- *   · free < 进场线 800M, held ≥ 时间轴 30s  →  the kill leg (档2 kill via
- *     the `killTick` seam, budget inside reclaim-kill.ts). The AUTO-FREEZE
- *     leg that once lived here is RETIRED (ask-l8b-1 甲, 批4 = FSM 整包下线):
- *     本拍永不自动冻 — 冻结权威 = freezeControl 三态 + 会话侧写面 (human
+ *   · free < 进场线 800M, held ≥ 时间轴 30s  →  the AUTO-FREEZE leg
+ *     (restored by auto-freeze-restore-1228 — 原语义 = 批4 退役前 freeze
+ *     pass, session-side write via `freezeSide.freeze`, D4 每拍取头 1,
+ *     running-only 选池 = #freeze-running-only-1216 甲案, 豁免 = 已冻 /
+ *     `control='human'` / 写入·git grace; 深线阀 D5 <400M 时间轴旁路当拍全冻)
+ *     then the kill leg (档2 kill via the `killTick` seam, budget inside
+ *     reclaim-kill.ts). 冻结权威仍是 freezeControl 二值 + 会话侧写面 (human
  *     freeze walks the freeze-control route, never this watcher);
- *     record-face mirror was already removed Phase A = freeze-out-fsm-1216);
+ *     record-face mirror stays removed Phase A = freeze-out-fsm-1216);
  *   · 800M–1600M 中带 (dead band)  →  no action at all (新照常、旧排队);
  *   · free ≥ 唤醒线 1600M, held ≥ 30s  →  the wake leg, written session-side
  *     ONLY by `freezeSide.setFrozen(id, null)` since 分期 3 (E4 零发射).
@@ -59,10 +62,16 @@
  * backstopped this retired with it, m-note #heavyio-floor-retire-1207).
  *
  * Two Phase-1 seams (freeze-reclaim-design-1127 分期4):
- *   · **§6.2 权限表** — RETIRED with the freeze pass (ask-l8b-1 甲, 批4):
- *     the class predicate / attention ledger no longer gate anything here;
- *     the wake pass stays ungated by class (解冻永可用, §6.2 防自锁) and is
- *     gated only by the 三态 read above.
+ *   · **§6.2 权限表** — restored with the freeze pass (auto-freeze-restore-1228),
+ *     in its CURRENT single-source form: the class gate rides the 二值 control
+ *     read (`controlOf` mirrors the attention record through the freezeControl
+ *     projection, row-perm-triaxis-1221 — human/undeclared class reads
+ *     `human` and never enters the auto list; ⛔ no second class source is
+ *     reintroduced here). The FSM scope half of the old gate
+ *     (`declaredScopes.has(record.scope)`) has no post-FSM input — recorded
+ *     deviation in the restore header, not silently dropped: 无后继 scope 源,
+ *     class 半闸保留 = 缩窄方向仍成立. The wake pass stays ungated by class
+ *     (解冻永可用, §6.2 防自锁) and is gated only by the 二值 read above.
  *   · **三信号只读接入** — every tick carries the 伤害 (event-loop lamp) and
  *     竞争 (IO-gate queue depth) readings through `readSignals`; they are
  *     observability only (E event set diff = 0, verdict unchanged).
@@ -70,15 +79,18 @@
  * Phase-3 细化批 seams (freeze-reclaim-design-1127 §6.6, 施工序 step 2–4):
  *   · **拍频 10s（D1, 回执「10s 拍频 ok」）** — default and floor both 10_000;
  *     时间轴维持 30s（D2 不动）.
- *   · **醒每拍 1（D3）+ kill 每拍至多 1 杀（D7 预算在 reclaim-kill.ts）** —
- *     the freeze-side D4 (每拍冻 1) retired with the auto-freeze leg.
- *   · **400M 深线全冻阀（D5）** — RETIRED with the auto-freeze leg
- *     (ask-l8b-1 甲): `free < 400M` no longer bypasses anything; the plain
- *     时间轴 gate below is the only hold (kill arming re-checks the axis in
- *     reclaim-kill.ts, so behavior did not move).
- *   · **§6.6.3 醒序（D14 冻结序随冻腿退役；醒序 = 同一 §6.6.3 键）** —
- *     持闸者 → 运行中（足迹降序）; inputs arrive through the injected
- *     order context (default = the file-backed reader in `freeze-order.ts`).
+ *   · **醒每拍 1（D3）+ 冻每拍 1（D4）+ kill 每拍至多 1 杀（D7 预算在
+ *     reclaim-kill.ts）** — D4 restored with the freeze pass
+ *     (auto-freeze-restore-1228).
+ *   · **400M 深线全冻阀（D5）** — RESTORED with the freeze pass
+ *     (auto-freeze-restore-1228): `free < 400M` freezes every eligible row
+ *     on THIS tick (time axis bypassed): pure watermark, zero state, no file.
+ *     kill arming still re-checks the axis in reclaim-kill.ts.
+ *   · **§6.6.3 冻结序/醒序（D14 认稿；2026-12-16 甲案改判 = 只冻结运行中,
+ *     m-note #freeze-running-only-1216）** — 持闸者 → 运行中（足迹降序）,
+ *     停轮行整体豁免出局、深线阀 D5 全冻同漏斗、豁免恒前置于排序;
+ *     inputs arrive through the injected order context (default = the
+ *     file-backed reader in `freeze-order.ts`).
  * @module dsh-session-freeze/host/mem-floor-watcher
  */
 import { performance } from 'node:perf_hooks'
@@ -87,7 +99,7 @@ import {
   NULL_FREEZE_SIDE, type FreezeControl, type FreezeSide, type FreezeWriteResult,
 } from './freeze-side.ts'
 import {
-  buildOrderContext, EMPTY_ORDER_CONTEXT, wakeOrder,
+  buildOrderContext, EMPTY_ORDER_CONTEXT, freezeOrder, wakeOrder,
   type FreezeOrderContext, type FreezeRow,
 } from './freeze-order.ts'
 import type { PidSessionTable } from './pid-session-map.ts'
@@ -111,6 +123,8 @@ export const READ_BUDGET_MS = 1
 export const ENTER_LINE_BYTES = 800 * 1024 * 1024
 /** §6.4 旧会话唤醒线（裁定 #17）：free ≥ this → 唤醒区. 1600 MiB. */
 export const WAKE_LINE_BYTES = 1600 * 1024 * 1024
+/** §6.6.2 D5 深线全冻阀（纯水位零状态, 回执 `deep-valve`）：free < this → 当拍全冻（时间轴旁路）. 400 MiB. (restored = auto-freeze-restore-1228) */
+export const DEEP_LINE_BYTES = 400 * 1024 * 1024
 /** §6.4 时间轴（裁定 #17）：水位越线持续 ≥ this 才动作（时间轴为辅）. 30s. */
 export const DEFAULT_TIME_AXIS_MS = 30_000
 
@@ -152,10 +166,7 @@ export interface MemFloorTickInfo {
   zoneHeldMs: number
   /** Duration of the memory reads (ms, `performance.now()` — budget check). */
   readMs: number
-  /**
-   * taskRefs frozen by this tick — ALWAYS EMPTY since the auto-freeze leg
-   * retired (ask-l8b-1 甲, 批4); the field stays for the tick face's shape.
-   */
+  /** taskRefs frozen by this tick (session side via `freezeSide.freeze`; zero history rows). Restored with the auto-freeze leg = auto-freeze-restore-1228. */
   frozen: readonly string[]
   /** taskRefs woken by this tick (session side via `freezeSide.setFrozen(id, null)`). */
   woken: readonly string[]
@@ -323,28 +334,32 @@ export class MemFloorWatcher {
 
   /**
    * Pre-tick async refresh (D15 表 + 回合运行中 + 醒腿候选) then one sync tick —
-   * the tick face itself never became async (the watcher spec pins `tick()`),
-   * and a failed refresh just keeps the previous cache (fail-open; a D15
-   * miss only ever re-orders, it never blocks an action).
+   * the tick face itself never became async (the watcher spec pins `tick()`).
+   * Per-loader fail-open (auto-freeze-restore-1228): each loader keeps its own
+   * stale cache on failure — ONE sibling's rejection (e.g. a `session.query`
+   * HTTP error under memory pressure) can no longer discard another loader's
+   * fresh result (the all-or-nothing catch it replaced is how a healthy
+   * `loadRunning` reading was silently dropped while red beats recorded
+   * `skip=no-running`).
    * Public for the test face: a spec seeds the caches (native rows, pid
    * table, running) by injecting the loaders and awaiting this once — no
    * timer needed.
    */
   async refreshAndTick(): Promise<void> {
-    try {
-      const [pidTable, running, nativeRows] = await Promise.all([
-        this.loadPidTable?.(),
-        this.loadRunning?.(),
-        this.loadNativeRows?.(),
-      ])
-      this.orderCaches = {
-        pidTable: pidTable ?? this.orderCaches.pidTable,
-        running: running ?? this.orderCaches.running,
-      }
-      // 醒腿候选: a failed/absent loader keeps the previous set (fail-open).
-      this.nativeRows = nativeRows ?? this.nativeRows
-    } catch {
-      // stale cache keeps the ranker working (fail-open)
+    const [pidTable, running, nativeRows] = await Promise.allSettled([
+      this.loadPidTable?.(),
+      this.loadRunning?.(),
+      this.loadNativeRows?.(),
+    ])
+    if (pidTable.status === 'fulfilled' && pidTable.value !== undefined) {
+      this.orderCaches = { pidTable: pidTable.value, running: this.orderCaches.running }
+    }
+    if (running.status === 'fulfilled' && running.value !== undefined) {
+      this.orderCaches = { pidTable: this.orderCaches.pidTable, running: running.value }
+    }
+    // 醒腿候选: a failed/absent loader keeps the previous set (fail-open).
+    if (nativeRows.status === 'fulfilled' && nativeRows.value !== undefined) {
+      this.nativeRows = nativeRows.value
     }
     this.tick()
   }
@@ -434,17 +449,47 @@ export class MemFloorWatcher {
     if (zone === 'mid-band') {
       return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: 'mid-band' })
     }
-    // 时间轴为辅：水位越线持续 ≥30s 才动作；未满只报数、零写盘。
-    // 深线阀 D5（时间轴旁路 + 当拍全冻）随自动冻腿退役 (ask-l8b-1 甲, 批4) —
-    // kill 的武装在 reclaim-kill.ts 自检同一根时间轴，行为不变。
-    if (zoneHeldMs < this.timeAxisMs) {
+    // 深线阀 (D5 纯水位零状态): free < 400M → 当拍全冻，时间轴旁路——
+    // 阀不写任何状态（判据 = 本拍水位本身），只存在这一处比较里。
+    // (restored = auto-freeze-restore-1228; kill 的武装在 reclaim-kill.ts 自检同一根时间轴)
+    const deepValve = free < DEEP_LINE_BYTES
+    // 时间轴为辅：水位越线持续 ≥30s 才动作；未满只报数、零写盘（深线阀除外）。
+    if (!deepValve && zoneHeldMs < this.timeAxisMs) {
       return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: zone })
     }
 
     if (zone === 'below-enter') {
-      // ——— ③ 进场线之下 → 档2 kill（自动冻腿退役 = ask-l8b-1 甲, 批4）———
-      // 冻结不再由本拍触发：冻结权威 = freezeControl 三态 + 会话侧写面
-      // （human freeze 走 freeze-control 路由，本分支零写冻结）。
+      // ——— ③a 进场线之下 → 会话侧自动冻结（auto-freeze-restore-1228 恢复,
+      // 原语义 = 批4 退役前 freeze pass: freeze-side 单源写, ⛔ E7 零发射,
+      // 行序 = §6.6.3 冻结序（D14 认稿; running-only 选池 = 1216 甲案）———
+      // 豁免（已冻 / control='human' / 写入·git grace）恒前置于排序；
+      // 每拍取头 1 个（D4）；深线阀（D5）当拍全冻（唯一 documented 全冻形态）。
+      // 行源 = native 会话行（批4 换源同醒腿: `GET /api/session.query`
+      // `extensions.taskRef` 座位; FSM 记录文件随包退役, scope 半闸输入已死 =
+      // 记录在头注 §6.2 seam 的偏离）。类闸 = 二值 control 读口单源
+      // (controlOf 镜像 attention 记录, row-perm-triaxis-1221)。
+      const orderCtx: FreezeOrderContext = {
+        ...this.readOrderContextSafe(),
+        sessionControl: (sid) => this.controlOfSession(sid),
+        // 已冻跳过同走会话侧单源（读源改道，与唤醒腿同一判据面）。
+        sessionFrozen: (sid) => (sid !== undefined && sid !== '' ? this.freezeSide.frozenOf(sid) : null),
+      }
+      const ordered = freezeOrder(this.nativeRows, orderCtx)
+      const take = deepValve ? ordered : ordered.slice(0, 1)
+      const frozen: string[] = []
+      for (const row of take) {
+        if (row.sessionId === '') continue
+        const reason = `内存让路：FreeMB ${Math.round(free / MB)} < 进场线 ${Math.round(ENTER_LINE_BYTES / MB)}M（mem-floor watcher${deepValve ? '·深线阀' : ''}）`
+        // 冻结态单源 = 会话侧（一记整值；机冻不带档位参数 ⇒ 不动二值）。
+        // tick 是同步面 ⇒ 写面 fire-and-forget，失败响亮留痕、下拍再判。
+        this.writeFreezeSide(
+          `freeze taskRef=${row.taskRef} sessionId=${row.sessionId}`,
+          this.freezeSide.freeze(row.sessionId, reason, undefined, 'mem-reclaim'),
+        )
+        // ⛔ 零记录镜像写（记录面已随批4退役）—— 冻结只落会话侧单源。
+        frozen.push(row.taskRef)
+      }
+      // ——— ③b 档2 kill ———
       // 档2 kill (D7 K=3 / D12 每杀回读=下一拍水位 / #4 白名单 / #15 自账池)：
       // armed（档1 信号在 ∧ 持续满轴）与预算判定都在 reclaimKillTick 内——每拍
       // 至多 1 杀，连 3 杀未回进场线 → 停手升级（§5.4 审计留痕）。本文件零 spawn。
@@ -453,7 +498,7 @@ export class MemFloorWatcher {
       // state 在 resolve 后写回、在飞期间后续拍让位（串行化，K 预算不被并发拍打穿）；
       // 同步 fake 走快路径 = 行为逐字节同旧。
       if (this.killInFlight) {
-        return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: 'below-enter' })
+        return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: 'below-enter', frozen })
       }
       const outcome = this.killTick({
         free,
@@ -483,7 +528,7 @@ export class MemFloorWatcher {
       } else {
         this.killState = outcome.state
       }
-      return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: 'below-enter' })
+      return this.emit({ ...base, free, total, readMs, zoneHeldMs, verdict: 'below-enter', frozen })
     }
 
     // ——— ④ 唤醒线之上（持续满轴）→ 会话侧置醒（⛔ E4 零发射；只放机冻行、非人工冻结锁行）———

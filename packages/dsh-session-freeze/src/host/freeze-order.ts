@@ -8,11 +8,15 @@
  *   ② 运行中会话按足迹降序;
  *   ③ 空闲会话按足迹降序.
  *
- * **冻结序随机冻腿退役** (L8b 批4, ask-l8b-1 甲「机冻腿退役」): `freezeOrder`
- * / `isFreezeEligible` / the §6.2 permission gate are gone — the machine no
- * longer auto-freezes anything, so the 豁免前置 funnel died with them. Row
- * identity shrank to `{taskRef, sessionId}` (the FSM `TaskRecord` face died
- * with the fsm package; R7 = taskRef + session 维保留). Target selection for
+ * **冻结序恢复** (auto-freeze-restore-1228, 原批4 退役前语义): `freezeOrder`
+ * / `isFreezeEligible` are back, on the post-FSM `FreezeRow` identity (R7 =
+ * taskRef + session 维保留; the FSM `TaskRecord` face died with the fsm
+ * package). The §6.2 class half rides the 二值 `sessionControl` reader
+ * instead of a revived `freeze-permission.ts` —— no second class source
+ * (`defaultFreezeControl`/attention 镜像单源), and the scope half does NOT
+ * revive (FSM input dead; 偏离记录 = `isFreezeEligible` 头注). The machine
+ * auto-freezes again on the below-enter leg（watcher `take = deepValve ?
+ * ordered : ordered.slice(0,1)`）. Target selection for
  * a wake (session-side frozen / `by` 来源 / `human` control — 非托管只人解,
  * row-perm-triaxis-1221 二值) stays with the
  * watcher; this module only ranks the survivors.
@@ -26,7 +30,8 @@
  *
  * Zero-state hard constraints riding this module (D5/D9/D13):
  *   · D5 深线阀 is pure watermark — this module holds NO valve state at all
- *     (the valve died with the freeze leg; the zone check lives in the tick);
+ *     (the valve lives in the watcher's tick: `DEEP_LINE_BYTES` 在场即绕轴
+ *     全冻, auto-freeze-restore-1228 恢复);
  *   · D9 无状态 — no batch queue / no sequence number / no inter-batch timer
  *     anywhere: every ordering is recomputed from「当下水位 + 三数据面」on
  *     each call, inputs injected through {@link FreezeOrderContext};
@@ -41,6 +46,7 @@
  */
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { join } from 'node:path'
+import type { FreezeControl, FrozenState } from './freeze-side.ts'
 import { attributeFromCmd, type PidSessionTable } from './pid-session-map.ts'
 
 /**
@@ -52,10 +58,23 @@ export interface FreezeOrderContext {
   readonly holderSessionId: string | null
   /** session → 足迹 MB（序②③ 分子: metrics cmd 级 peakWS 归属求和）. */
   readonly footprint: ReadonlyMap<string, number>
-  /** 回合运行中 ∪ 近窗 spawn 活动的 session（醒序序② 输入;冻结序准入语义随机冻腿退役, D11 合取派生保留）. */
+  /** 回合运行中 ∪ 近窗 spawn 活动的 session（醒序序② 输入 + 冻结序 running-only 准入门, D11 合取派生）. */
   readonly running: ReadonlySet<string>
-  /** 写入·git grace 中的 session（读源照算 —— 与 spawnActive 同一遍 ledger 扫;冻结序已随机冻腿退役, 字段保留为上下文读数）. */
+  /** 写入·git grace 中的 session（豁免, 恒前置于排序; 与 spawnActive 同一遍 ledger 扫）. */
   readonly grace: ReadonlySet<string>
+  /**
+   * §6.4 二值档位读口（freeze-exit-fsm-1203 分期 3 改道 + row-perm-triaxis-1221
+   * 二值化: 会话侧投影键 `freezeControl` 单源，值域 `'auto' | 'human'`）。
+   * 生产由 watcher 注入 `freezeSide.controlOf(sid)`；注入缺席 = 该行不可自动冻
+   * （fail toward 保护 —— 读不到档位就不冻, 与 §6.2 底线同向）。
+   */
+  readonly sessionControl?: (sessionId: string | undefined) => FreezeControl | undefined
+  /**
+   * 「已冻/已锁跳过」的读源（读源改道：冻结态单源 = 会话侧 `frozen` 投影，
+   * `freeze-side.frozenOf`）——⛔ 记录镜像不作判据（镜像脱钩病灶 2026-12-15）。
+   * 注入缺席 = 不跳（fail-open 到可冻，与 `sessionControl` 缺席同款直落既有路径）。
+   */
+  readonly sessionFrozen?: (sessionId: string) => FrozenState | null
 }
 
 /**
@@ -107,12 +126,65 @@ function byOrder(ctx: FreezeOrderContext): (a: FreezeRow, b: FreezeRow) => numbe
 }
 
 /**
+ * 豁免前置筛选（§6.6.3 + §6.2 底线, auto-freeze-restore-1228 恢复）— everything
+ * that must never reach the sort, decided before any key is computed.
+ *
+ * 原语义 = 批4 退役前 `isFreezeEligible`，行源换成 post-FSM `FreezeRow`
+ * （FSM `TaskRecord` 面随 fsm 包死亡）：
+ *   · 有绑定会话 + 只冻结运行中（2026-12-16 甲案, #freeze-running-only-1216:
+ *     停轮行一律豁免——它们带待处理语义，冻上 = 无效注意力调度; 判据源 = ask
+ *     回执 id=`freeze-exempt-scope` custom「甲。灰与 zzz 也需要被处理…」）;
+ *   · 已冻/已锁跳过（会话侧单源, ⛔ 记录镜像不作判据）;
+ *   · `control='human'` 不入列（§6.2 底线: 机器不冻人在说的会话; 二值化后
+ *     human-thaw / human-freeze legacy 值归一到 `human`, row-perm-triaxis-1221;
+ *     类缺省分档在 `defaultFreezeControl` 单源 = attention 记录镜像,
+ *     ⛔ 本文件不自立第二类源）;
+ *   · 写入·git grace 豁免（§6.6.3）。
+ * 偏离记录（设计合规, 不静默）: 原 scope 半闸 `declaredScopes.has(record.scope)`
+ * 的输入（FSM `file.scopes`）随 fsm 包死亡、无后继源 —— 该半闸不复活;
+ * class 半闸保留 = 缩窄方向仍成立（详见 watcher 头注 §6.2 seam）。
+ * @param row - the candidate row (post-FSM identity).
+ * @param ctx - the injected ordering context (running/grace/session readers).
+ * @returns true only when every exemption passes.
+ */
+export function isFreezeEligible(row: FreezeRow, ctx: FreezeOrderContext): boolean {
+  const sessionId = row.sessionId
+  if (sessionId === '') return false // session-less
+  // 只冻结运行中（1216 甲案）: 一切停轮行（红/黄/绿灯待处理、灰空闲、💤）豁免。
+  if (!ctx.running.has(sessionId)) return false
+  // 已冻/已锁跳过读会话侧单源（注入缺席 = 不跳, fail-open 到下一道闸）。
+  const frozen = ctx.sessionFrozen?.(sessionId)
+  if (frozen !== undefined && frozen !== null) return false
+  // 二值档位: 'human'（含 legacy 归一与未设值分档）不入自动冻列; 读口缺席 =
+  // 不可冻（fail toward 保护）。
+  const control = ctx.sessionControl?.(sessionId)
+  if (control === undefined || control === 'human') return false
+  if (ctx.grace.has(sessionId)) return false // 写入·git 中走 grace（§6.6.3 豁免）
+  return true
+}
+
+/**
+ * 冻结序 (§6.6.3, auto-freeze-restore-1228 恢复): filter the exemptions first
+ * — running-only 甲案 + 已冻 + `human` control + grace（豁免恒前置于排序）—
+ * then sort 持闸者 → 运行中（足迹降序）。原「空闲足迹降序」档已废止：停轮行
+ * 在过滤段出局, 深线阀 D5 全冻同漏斗（watcher `take = deepValve ? ordered : …`）。
+ * @param rows - candidate rows (any state; the filter is the caller's gate too).
+ * @param ctx - injected ordering context.
+ * @returns eligible rows in freeze order (head = this tick's 「1」).
+ */
+export function freezeOrder(rows: readonly FreezeRow[], ctx: FreezeOrderContext): FreezeRow[] {
+  return rows
+    .filter((row) => isFreezeEligible(row, ctx))
+    .sort(byOrder(ctx))
+}
+
+/**
  * 醒序 — the §6.6.3 key applied to wake targets (D3 解冻每拍 1 取头).
  * Target selection (session-side frozen / `by` 来源 / `human` control — 二值,
  * row-perm-triaxis-1221) stays with
  * the caller: the wake filter is the watcher's three questions (Phase A
  * freeze-out-fsm-1216 后 `by` 来源问取代记录维 cause), this only ranks the
- * survivors. (冻结序 `freezeOrder` 随机冻腿退役 — L8b 批4, ask-l8b-1 甲.)
+ * survivors. (冻结序 `freezeOrder` 已随 auto-freeze-restore-1228 恢复.)
  * @param rows - wake-candidate rows (already filtered by the caller).
  * @param ctx - injected ordering context.
  * @returns taskRefs in wake order (head = this tick's wake).
