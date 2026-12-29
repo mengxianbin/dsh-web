@@ -785,7 +785,18 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
       }
 
       // 扫描层: raw `scan.open` unioned with the in-process turn view, plus attachment.
+      // revive-bigtx-resume-lag-1229 分段计时①：send 前置全量新鲜检查（含
+      // `readStoredEvents` 整读）耗时读数——与 `nudge-prompt-timing`、既有
+      // `v2-attempt`/`nudge-sent` 行拼出 decision→受理全链，指认慢段。
+      const scanStartedAt = Date.now()
       const scan = await scanRunning(sessionId)
+      log({
+        kind: 'log',
+        at: Date.now(),
+        event: 'nudge-scan-timing',
+        sessionId,
+        detail: { ms: Date.now() - scanStartedAt, ...(code === undefined ? {} : { cause: code }) },
+      })
       const running = scan.open && scan.attached
       const inbox = agentInbox(sessionId)
       const queued = inbox?.nextTurn
@@ -848,15 +859,43 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
         liveParent: (parentId) => (ctx.get('agents') as { get(id: string): unknown } | undefined)?.get(parentId),
         runtime: () => ctx.get('subagents'),
         prompt: async (targetId, body) => {
-          await sessions.prompt(
-            {
-              requestId: `session-revive-${randomUUID()}`,
+          // revive-bigtx-resume-lag-1229 分段计时②：`mode:'queue'` 受理耗时——
+          // resolve 时刻 = 消息被领走开轮（与 `nudge-sent` 同秒），此前的等待
+          // 即「等会话可领」段（内含宿主 resume 重建 + claim）。成功/失败都落
+          // 读数，失败行随后由 `nudge-failed` 承接（不改其语义）。
+          const promptStartedAt = Date.now()
+          try {
+            await sessions.prompt(
+              {
+                requestId: `session-revive-${randomUUID()}`,
+                sessionId: targetId,
+                mode: 'queue',
+                content: [{ type: 'text', text: body }],
+              },
+              abort.signal,
+            )
+            log({
+              kind: 'log',
+              at: Date.now(),
+              event: 'nudge-prompt-timing',
               sessionId: targetId,
-              mode: 'queue',
-              content: [{ type: 'text', text: body }],
-            },
-            abort.signal,
-          )
+              detail: { ms: Date.now() - promptStartedAt, startedAt: promptStartedAt },
+            })
+          } catch (error: unknown) {
+            log({
+              kind: 'log',
+              at: Date.now(),
+              event: 'nudge-prompt-timing',
+              sessionId: targetId,
+              detail: {
+                ms: Date.now() - promptStartedAt,
+                startedAt: promptStartedAt,
+                failed: true,
+                error: String(error).slice(0, 200),
+              },
+            })
+            throw error
+          }
         },
         deliver: (parent, childId, body) =>
           deliverChildPrompt(ctx.get('subagents'), parent, childId, body, abort.signal),
