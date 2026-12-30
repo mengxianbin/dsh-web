@@ -60,7 +60,7 @@
     "test:standards:write": "node scripts/test-standards.mjs --write-baseline",
     "market:verify": "node scripts/market-verify-assets.mjs",
     "i18n:check": "node scripts/i18n-audit.mjs --check",
-    "typecheck": "pnpm -r typecheck",
+    "typecheck": "node \"D:/tech/deepseek-harness/node_modules/tsx/dist/cli.mjs\" \"D:/tech/deepseek-harness/scripts/heavy-io-gate.ts\" \"pnpm -r typecheck\"",
     "sync-shared:check": "node scripts/sync-shared.mjs --check"
   },
   "devDependencies": {

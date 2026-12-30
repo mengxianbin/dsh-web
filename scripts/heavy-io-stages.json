@@ -3,7 +3,7 @@
   "entries": [
     {
       "id": "dsh-web-build-split",
-      "pattern": "^(?:pnpm|npm|yarn) (?:run )?build$",
+      "pattern": "^(?:pnpm|npm|yarn) (?:-r )?(?:run )?build$",
       "stages": [
         { "name": "packages", "cmd": "pnpm run build:stage-packages" },
         { "name": "aggregate", "cmd": "pnpm run build:stage-aggregate" }

@@ -56,3 +56,9 @@ test('test points at the gated stage chain (heavy-test-split-1202 接闸)', () =
   // 分批设计与测试文件零改动。
   assert.equal(scripts.test, 'pnpm run heavy:test')
 })
+
+test('typecheck wraps `pnpm -r typecheck` with the harness heavy-io gate (heavy-bareface-gate-1202 接闸)', () => {
+  // 裸面接闸①：typecheck 原为裸 `pnpm -r typecheck`（矩阵20 会判 io-blocked），
+  // 本单接成与 heavy:* 同形的跨仓闸包装；inner 保持原字节不动。
+  assert.equal(scripts.typecheck, `${GATE_PREFIX} "pnpm -r typecheck"`)
+})

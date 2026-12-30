@@ -16,12 +16,15 @@ test('the dsh-web-build-split entry exists with its two dependency waves', () =>
   assert.deepEqual(entry.stages.map(stage => stage.name), ['packages', 'aggregate'])
 })
 
-test('the pattern pins the linked-leg literal `pnpm build` and nothing broader', () => {
+test('the pattern pins the linked-leg literal `pnpm build` and the build-stamp inner form', () => {
   const pattern = new RegExp(entry.pattern)
   assert.ok(pattern.test('pnpm build'), 'literal `pnpm build` matches')
   assert.ok(!pattern.test('pnpm test'), '`pnpm test` must not match')
   assert.ok(!pattern.test('pnpm run build:stage-packages'), 'stage script keys must not match')
-  assert.ok(!pattern.test('pnpm -r build'), 'the inner recursive form must not match')
+  // 扩钉（heavy-bareface-gate-1202，回执 q-stage-pin「按推荐」2026-12-30）：build-stamp
+  // 调用形接闸后 inner `pnpm -r build` 会过闸，须命中侧车分段才与 heavy:build 路径同构
+  // （原反向钉 = dshweb-stage-split-1202 时 build-stamp 裸跑、inner 不过闸的旧前提）。
+  assert.ok(pattern.test('pnpm -r build'), 'the build-stamp inner recursive form matches (split-able)')
 })
 
 test('every stage cmd is an existing root build:* script', () => {

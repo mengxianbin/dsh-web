@@ -28,6 +28,15 @@ const MANIFEST_FILE = 'restart-stamp.json'
 const START_FILE = 'restart-stamp.start.json'
 const STAMP_ACTIVE_ENV = 'DSH_BUILD_STAMP_ACTIVE'
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+// 裸面接闸②（heavy-bareface-gate-1202 B 案·build-stamp 调用形）：镜像侧与 harness
+// 闸同源——node <tsx cli> <gate.ts> "<inner>"，与 package.json heavy:* 及 build-watchdog
+// 同一跨仓形。inner 作为单个 argv 元素过闸（等价 shell 引号形），外层固定不走 shell。
+const GATE_CLI = 'D:/tech/deepseek-harness/node_modules/tsx/dist/cli.mjs'
+const GATE_SCRIPT = 'D:/tech/deepseek-harness/scripts/heavy-io-gate.ts'
+
+function gateSpawn(command, options) {
+  return spawnSync(process.execPath, [GATE_CLI, GATE_SCRIPT, command], { ...options, shell: false })
+}
 
 function git(args) {
   return execFileSync('git', ['-C', ROOT, ...args], { maxBuffer: 256 * 1024 * 1024 })
@@ -173,11 +182,11 @@ function main(args) {
   const command = args.slice(separator + 1).join(' ')
   if (command === '') throw new Error('build-stamp: run requires a command after `--`')
   if (stampActive()) {
-    const nested = spawnSync(command, { shell: true, stdio: 'inherit', cwd: ROOT })
+    const nested = gateSpawn(command, { stdio: 'inherit', cwd: ROOT })
     return nested.status ?? 1
   }
   beginBuild()
-  const child = spawnSync(command, { shell: true, stdio: 'inherit', cwd: ROOT, env: { ...process.env, [STAMP_ACTIVE_ENV]: '1' } })
+  const child = gateSpawn(command, { stdio: 'inherit', cwd: ROOT, env: { ...process.env, [STAMP_ACTIVE_ENV]: '1' } })
   const code = child.status ?? 1
   if (code !== 0) return code
   endBuild()
