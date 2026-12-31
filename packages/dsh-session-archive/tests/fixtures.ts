@@ -193,6 +193,14 @@ export function createFakeHost(options: {
     async unarchiveSession(id: string): Promise<void> {
       state.archivedSessionIds = state.archivedSessionIds.filter((entry) => entry !== id)
     },
+    // archive-action-single-entry-1230: the host wrapper funnels through the
+    // entry seam; the fake forwards to its raw verbs like the host class.
+    async requestArchiveSession(id: string): Promise<void> {
+      await this.archiveSession(id)
+    },
+    async requestUnarchiveSession(id: string): Promise<void> {
+      await this.unarchiveSession(id)
+    },
   }
 
   const host: FakeHost = {

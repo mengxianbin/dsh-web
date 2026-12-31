@@ -1,9 +1,12 @@
 /**
  * Workspace-domain mutations for dsh-session-archive. Archive and unarchive
- * both go through public registry verbs: `archiveSession` existed at
- * 0.1.5-rc.1, and 0.1.6-alpha.1 added `unarchiveSession`, which retired the
- * earlier workaround that reached into the registry's private
- * `requireState`/`setState` domain handles to edit the archive set itself.
+ * both go through the registry's archive-action entry
+ * (`requestArchiveSession` / `requestUnarchiveSession`,
+ * archive-action-single-entry-1230): the raw `archiveSession` (0.1.5-rc.1)
+ * and `unarchiveSession` (0.1.6-alpha.1) verbs stay behind that single
+ * funnel, which retired the earlier workaround that reached into the
+ * registry's private `requireState`/`setState` domain handles to edit the
+ * archive set itself.
  * Workspace-row cleanup (physical delete only) still uses the entity
  * `mutate` path, which has no public equivalent. Every write flows through
  * the domain storage, so the workspace feed publishes follow frames and every
@@ -22,7 +25,8 @@ import { canonicalSessionId } from './session-files.ts'
 
 /** Minimal runtime shape the registry must expose for durable archive-set writes. */
 interface RegistrySeam {
-  unarchiveSession?(sessionId: string, options?: { readonly source?: string }): Promise<void>
+  requestArchiveSession?(sessionId: string, options?: { readonly stopActivity?: boolean; readonly source?: string }): Promise<void>
+  requestUnarchiveSession?(sessionId: string, options?: { readonly source?: string }): Promise<void>
   archivedSessionIds: readonly string[]
   list(): WorkspaceEntityLike[]
 }
@@ -43,25 +47,27 @@ export interface WorkspaceRecordLike {
   updatedAt: string
 }
 
-/** Whether the public unarchive verb is present on this registry instance. */
+/** Whether the archive-action entry's unarchive half is present on this registry instance. */
 export function unarchiveSeamAvailable(registry: unknown): boolean {
   const seam = registry as RegistrySeam
-  return typeof seam?.unarchiveSession === 'function'
+  return typeof seam?.requestUnarchiveSession === 'function'
 }
 
 /**
- * Remove ids from the registry-global archive set through the public
- * `workspaceRegistry.unarchiveSession` verb. Idempotent for ids that are not
- * archived (the verb resolves without writing). Callers pass the harness's
- * native id spelling, because the stored set mixes spellings.
+ * Remove ids from the registry-global archive set through the archive-action
+ * entry (`requestUnarchiveSession`, archive-action-single-entry-1230: every
+ * production initiator funnels through the entry; the raw verbs stay behind
+ * it). Idempotent for ids that are not archived (the entry resolves without
+ * writing). Callers pass the harness's native id spelling, because the
+ * stored set mixes spellings.
  */
 export async function unarchiveSessions(registry: unknown, ids: readonly string[]): Promise<void> {
   if (ids.length === 0) return
   const seam = registry as RegistrySeam
   if (!unarchiveSeamAvailable(seam)) {
-    throw new Error('workspace registry does not expose unarchiveSession')
+    throw new Error('workspace registry does not expose requestUnarchiveSession')
   }
-  for (const id of ids) await seam.unarchiveSession?.(id, { source: 'plugin' })
+  for (const id of ids) await seam.requestUnarchiveSession?.(id, { source: 'plugin' })
 }
 
 /**
@@ -111,7 +117,8 @@ async function turnFamilyAlone(ctx: Context, id: string): Promise<boolean> {
 }
 
 /**
- * Archive one session through the public verb. Idempotent for already
+ * Archive one session through the archive-action entry
+ * (`requestArchiveSession`). Idempotent for already
  * archived ids; throws when the session does not exist live or in
  * persistence. With {@link ArchiveSessionCallOptions.stopTurn} and a
  * turn-only activity answer, the archive is ordered with `stopActivity`
@@ -120,10 +127,10 @@ async function turnFamilyAlone(ctx: Context, id: string): Promise<boolean> {
  */
 export async function archiveSession(ctx: Context, id: string, options: ArchiveSessionCallOptions = {}): Promise<void> {
   const registry = ctx.workspaceRegistry as unknown as {
-    archiveSession?(sessionId: string, options?: { readonly stopActivity?: boolean; readonly source?: string }): Promise<void>
+    requestArchiveSession?(sessionId: string, options?: { readonly stopActivity?: boolean; readonly source?: string }): Promise<void>
   }
-  if (typeof registry?.archiveSession !== 'function') {
-    throw new Error('workspace registry does not expose archiveSession')
+  if (typeof registry?.requestArchiveSession !== 'function') {
+    throw new Error('workspace registry does not expose requestArchiveSession')
   }
   const stopTurn = options.stopTurn === true && (await turnFamilyAlone(ctx, id))
   if (stopTurn) {
@@ -133,10 +140,10 @@ export async function archiveSession(ctx: Context, id: string, options: ArchiveS
     // dispatch is skipped: one stop, issued after durability, provider
     // failures logged without undoing the write — identical to the native
     // stop-and-archive confirm's ordering.
-    await registry.archiveSession(id, { stopActivity: true, source: options.source ?? 'plugin' })
+    await registry.requestArchiveSession(id, { stopActivity: true, source: options.source ?? 'plugin' })
     return
   }
-  await registry.archiveSession(id, { source: options.source ?? 'plugin' })
+  await registry.requestArchiveSession(id, { source: options.source ?? 'plugin' })
   // The registry dispatches `workspace/session-stop` only for archives ordered
   // with `stopActivity`; this wrapper archives without it — the activity check
   // already refused a session with running work, so on this path the seam
