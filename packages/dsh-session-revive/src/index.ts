@@ -40,7 +40,7 @@ import { MechanismHealth, readHostReviveHalted, removeReviveHealth } from './hea
 import { mountOnce } from './mount-once.ts'
 import { afterGrace, bootTrace } from './host/boot-slack.ts'
 import { RevivalPolicy, STALL_CODE, type PolicyRecord } from './policy.ts'
-import { makeListRows, runBootSweep, scanOpenTurn, type SweepListApi } from './sweep.ts'
+import { makeListRows, runBootSweep, type SweepListApi } from './sweep.ts'
 import { readSweepScan } from './sweep-read.ts'
 import { SweepConfirmStore } from './sweep-confirm.ts'
 import { dshHome } from './dsh-home.ts'
@@ -458,16 +458,24 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
      * with the crash (its repair `turn/end` never reaches this event stream),
      * so only a turn this process opened counts as 「正在跑」. The raw-log half
      * keeps the union as-is.
+     *
+     * lean 读 (revive-bigtx-resume-lag-1229 判据②): the raw-log half rides
+     * `readSweepScan` — the no-retention multi-frame fold (甲 of
+     * boot-sweep-starve-1228, exactness-pinned against `scanOpenTurn` over the
+     * same bytes) — instead of `readStoredEvents` + `scanOpenTurn`, whose
+     * full-array retention is the measured 933.8s premise scan on a 35MB
+     * transcript (the same 894s/118MB starve shape). Same bytes, same fold,
+     * zero retained event objects.
      */
     const scanRunning = async (sessionId: string): Promise<ScanPremise> => {
       const attached = isAttached(sessionId)
       const inProcess = stall.isLiveTurnOpen(sessionId)
       let open = inProcess
       try {
-        open = scanOpenTurn(await readStoredEvents(sessionId, abort.signal)).open || inProcess
+        open = (await readSweepScan(dshHome(), sessionId, abort.signal)).open || inProcess
       } catch {
-        // Persistence unavailable: the in-process turn view still answers
-        // (event-driven since mount, seeded from the checkpoint).
+        // No transcript / unreadable log: the in-process turn view still
+        // answers (event-driven since mount, seeded from the checkpoint).
       }
       return { open, attached }
     }
@@ -605,7 +613,8 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
         if (abort.signal.aborted) return
         try {
           // oxlint-disable-next-line eslint/no-await-in-loop -- boot-time fold over a handful of restored entries: sequential reads keep the stored-log scan off the threadpool (an unbounded Promise.all here would be the load spike this gate exists to avoid).
-          const scan = scanOpenTurn(await readStoredEvents(sessionId, abort.signal))
+          // lean 读同 scanRunning (revive-bigtx-resume-lag-1229): 全量数组保留形对 35MB 户 = 实测 933.8s 病态，readSweepScan 同字节同 fold 零保留。
+          const scan = await readSweepScan(dshHome(), sessionId, abort.signal)
           if (scan.route === undefined) {
             log({
               kind: 'log',
@@ -785,8 +794,8 @@ export const apply = mountOnce('dsh-session-revive', (ctx: Context, config?: Con
       }
 
       // 扫描层: raw `scan.open` unioned with the in-process turn view, plus attachment.
-      // revive-bigtx-resume-lag-1229 分段计时①：send 前置全量新鲜检查（含
-      // `readStoredEvents` 整读）耗时读数——与 `nudge-prompt-timing`、既有
+      // revive-bigtx-resume-lag-1229 分段计时①：send 前置新鲜检查（lean 读
+      // `readSweepScan`，判据② 后由数组整读切换）耗时读数——与 `nudge-prompt-timing`、既有
       // `v2-attempt`/`nudge-sent` 行拼出 decision→受理全链，指认慢段。
       const scanStartedAt = Date.now()
       const scan = await scanRunning(sessionId)

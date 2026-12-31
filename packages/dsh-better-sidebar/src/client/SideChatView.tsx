@@ -283,7 +283,8 @@ interface ArchivedSessionsFace {
 }
 
 interface ArchiveSessionFace {
-  archiveSession?: (sessionId: string, options: { stopActivity: boolean }) => Promise<void>
+  /** `source` = 件2 归因：发起腿自报（archive-driver-single-source-1230），本插件报 better-sidebar。 */
+  archiveSession?: (sessionId: string, options: { stopActivity: boolean; source: string }) => Promise<void>
 }
 
 /** A stable "nothing is archived" snapshot: the archive set feeds
@@ -1333,7 +1334,7 @@ export function SideChatView(props: {
     try {
       const service = ctx.get('uiWorkspace') as unknown as ArchiveSessionFace | undefined
       if (service?.archiveSession === undefined) throw new Error('the workspace service is unavailable')
-      await service.archiveSession(threadId, { stopActivity: true })
+      await service.archiveSession(threadId, { stopActivity: true, source: 'better-sidebar' })
       const next = fallbackThreadId(threadId)
       ctx.get('betterSidebar')?.updateTab(tab.id, { meta: next === undefined ? {} : { threadId: next } })
     } catch (cause) {

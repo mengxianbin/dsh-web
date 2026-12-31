@@ -110,8 +110,11 @@ export interface FakeHost {
     list(): FixtureWorkspace[]
     get archivedSessionIds(): string[]
     get archivedAtById(): Record<string, number>
-    archiveSession(id: string): Promise<void>
-    unarchiveSession(id: string): Promise<void>
+    archiveSession(id: string, options?: { readonly stopActivity?: boolean; readonly source?: string }): Promise<void>
+    unarchiveSession(id: string, options?: { readonly source?: string }): Promise<void>
+    /** archive-action-single-entry-1230: the single archive-action entry. */
+    requestArchiveSession(id: string, options?: { readonly stopActivity?: boolean; readonly source?: string }): Promise<void>
+    requestUnarchiveSession(id: string, options?: { readonly source?: string }): Promise<void>
     mutatedWorkspaces: string[]
   }
   sources(): InventorySources
@@ -184,14 +187,22 @@ export function createFakeHost(options: {
     get archivedAtById(): Record<string, number> {
       return { ...archivedAtById }
     },
-    async archiveSession(id: string): Promise<void> {
+    async archiveSession(id: string, _options?: { readonly stopActivity?: boolean; readonly source?: string }): Promise<void> {
       if (!known(id)) throw new Error(`WorkspaceUnknownSessionError: ${id}`)
       if (!state.archivedSessionIds.includes(id)) state.archivedSessionIds = [...state.archivedSessionIds, id]
     },
     // The 0.1.6 cohort added this public verb; it is idempotent for an id that
     // is not archived, exactly like the host implementation.
-    async unarchiveSession(id: string): Promise<void> {
+    async unarchiveSession(id: string, _options?: { readonly source?: string }): Promise<void> {
       state.archivedSessionIds = state.archivedSessionIds.filter((entry) => entry !== id)
+    },
+    // archive-action-single-entry-1230: the host wrapper funnels through the
+    // entry seam; the fake forwards to its raw verbs like the host class.
+    async requestArchiveSession(id: string, options?: { readonly stopActivity?: boolean; readonly source?: string }): Promise<void> {
+      await this.archiveSession(id, options)
+    },
+    async requestUnarchiveSession(id: string, options?: { readonly source?: string }): Promise<void> {
+      await this.unarchiveSession(id, options)
     },
   }
 
@@ -443,10 +454,10 @@ export function fixtureSources(spec: {
    */
   bindings?: Record<string, AliveBinding | { readonly kind: 'dead'; readonly taskRef?: string; readonly workspaceId?: string } | undefined | null>
   /**
-   * taskRef → E8 board reading (L8b 批3b 换源 = 板行 [x], task-accept 落点);
-   * `null` = board unreadable; omitted = every bound taskRef reads `done`
-   * (row `[x]`), an unbound taskRef reads `missing` — the exact shape the
-   * old FSM-record default produced.
+   * taskRef → E8 board reading (L8b 批3b 换源 = 板行行终态 {x,-}, 判据源 用户
+   * 2026-12-31); `null` = board unreadable; omitted = every bound taskRef reads
+   * `done` (row terminal), an unbound taskRef reads `missing` — the exact shape
+   * the old FSM-record default produced.
    */
   e8?: Readonly<Record<string, 'done' | 'not-done' | 'missing'>> | null
   /** save-status stdout line; `null` = unreadable; omitted = {@link FIXTURE_SAVE_GREEN}. */

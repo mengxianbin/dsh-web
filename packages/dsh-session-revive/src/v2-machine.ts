@@ -1064,7 +1064,10 @@ export class ReviveV2Machine {
  * Classify one failed attempt (section three progress boolean): zero tokens
  * first (no spend at all), then progress = L1 activity AND L2 effectiveness.
  * L1 = the model produced an output block or asked for a tool; L2 = a tool
- * result landed without error, or output tokens arrived and were not a refusal.
+ * result landed without error. Text output alone is NOT progress (burncell
+ * 甲案, ruled 2026-12-31): a reply that dies with nothing landed is exactly
+ * the spend-no-progress cell, so the outputTokens/refusal halves leave the
+ * boolean and stay on the record only.
  */
 export function classifyAttempt(attempt: {
   spentTokens: number
@@ -1076,7 +1079,7 @@ export function classifyAttempt(attempt: {
 }): V2FailureForm {
   if (attempt.spentTokens <= 0) return 'zero-token'
   const l1 = attempt.sawAssistant || attempt.sawToolCall
-  const l2 = attempt.sawToolOk || (attempt.outputTokens > 0 && !attempt.refusal)
+  const l2 = attempt.sawToolOk
   return l1 && l2 ? 'spend-progress' : 'spend-no-progress'
 }
 

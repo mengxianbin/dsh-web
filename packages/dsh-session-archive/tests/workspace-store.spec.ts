@@ -20,8 +20,8 @@ import { archiveSession } from '../src/host/workspace-store.ts'
 interface TestHost {
   /** The context under test. */
   ctx: Context
-  /** The registry verb the wrapper must call first. */
-  registry: { archiveSession: ReturnType<typeof vi.fn> }
+  /** The archive-action entry the wrapper must call first (single-entry, G6). */
+  registry: { requestArchiveSession: ReturnType<typeof vi.fn> }
   /** The stop-seq dispatch recorded by this host. */
   parallel: ReturnType<typeof vi.fn>
   /** Warn lines this host recorded. */
@@ -34,7 +34,7 @@ interface TestHost {
  * @returns the context and the spies this suite asserts on.
  */
 function host(dispatch: (name: string, args: unknown) => Promise<void> = async () => {}): TestHost {
-  const registry = { archiveSession: vi.fn(async (_id: string) => {}) }
+  const registry = { requestArchiveSession: vi.fn(async (_id: string) => {}) }
   const warnings: string[] = []
   const parallel = vi.fn(dispatch)
   const ctx = {
@@ -50,8 +50,8 @@ function host(dispatch: (name: string, args: unknown) => Promise<void> = async (
  * no `parallel`, no `logger`.
  * @returns the context and the registry spy.
  */
-function bareHost(): { ctx: Context, registry: { archiveSession: ReturnType<typeof vi.fn> } } {
-  const registry = { archiveSession: vi.fn(async (_id: string) => {}) }
+function bareHost(): { ctx: Context, registry: { requestArchiveSession: ReturnType<typeof vi.fn> } } {
+  const registry = { requestArchiveSession: vi.fn(async (_id: string) => {}) }
   return { ctx: { workspaceRegistry: registry } as unknown as Context, registry }
 }
 
@@ -62,9 +62,9 @@ describe('the archive stop dispatch', () => {
     // When one session is archived,
     await archiveSession(ctx, 'session-archived')
     // Then the registry wrote first and the stop seam fired with that id.
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-archived')
+    expect(registry.requestArchiveSession).toHaveBeenCalledWith('session-archived', { source: 'plugin' })
     expect(parallel).toHaveBeenCalledWith('workspace/session-stop', { sessionId: 'session-archived' })
-    expect(parallel.mock.invocationCallOrder[0]).toBeGreaterThan(registry.archiveSession.mock.invocationCallOrder[0])
+    expect(parallel.mock.invocationCallOrder[0]).toBeGreaterThan(registry.requestArchiveSession.mock.invocationCallOrder[0])
   })
 
   it('operator whose stop dispatch rejects still keeps the archive', async () => {
@@ -74,7 +74,7 @@ describe('the archive stop dispatch', () => {
     // When one session is archived,
     await expect(archiveSession(ctx, 'session-archived')).resolves.toBeUndefined()
     // Then the archive stands and the failure was logged, not swallowed.
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-archived')
+    expect(registry.requestArchiveSession).toHaveBeenCalledWith('session-archived', { source: 'plugin' })
     expect(warnings.join('\n')).toContain('provider exploded')
   })
 
@@ -84,19 +84,19 @@ describe('the archive stop dispatch', () => {
     // When one session is archived,
     await expect(archiveSession(ctx, 'session-archived')).resolves.toBeUndefined()
     // Then the missing dispatch surface costs the reclamation, not the archive.
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-archived')
+    expect(registry.requestArchiveSession).toHaveBeenCalledWith('session-archived', { source: 'plugin' })
   })
 })
 
 /** A host whose activity waterfall answers with the given list (or throws). */
 function activityHost(answer: readonly { kind: string }[] | Error): {
   ctx: Context
-  registry: { archiveSession: ReturnType<typeof vi.fn> }
+  registry: { requestArchiveSession: ReturnType<typeof vi.fn> }
   parallel: ReturnType<typeof vi.fn>
   warnings: string[]
   waterfall: ReturnType<typeof vi.fn>
 } {
-  const registry = { archiveSession: vi.fn(async (_id: string, _options?: unknown) => {}) }
+  const registry = { requestArchiveSession: vi.fn(async (_id: string, _options?: unknown) => {}) }
   const warnings: string[] = []
   const parallel = vi.fn(async () => {})
   const waterfall = vi.fn(async () => {
@@ -122,7 +122,7 @@ describe('C′ 归档即停轮 — stopTurn with 加固A activity check (2026-11
     // `workspace/session-stop` dispatch itself after the durable write, so
     // this wrapper must not dispatch a second stop.
     expect(waterfall).toHaveBeenCalledWith('workspace/session-activity', { sessionId: 'session-turn' }, expect.any(Function))
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-turn', { stopActivity: true })
+    expect(registry.requestArchiveSession).toHaveBeenCalledWith('session-turn', { stopActivity: true, source: 'plugin' })
     expect(parallel).not.toHaveBeenCalled()
   })
 
@@ -134,7 +134,7 @@ describe('C′ 归档即停轮 — stopTurn with 加固A activity check (2026-11
     await archiveSession(ctx, 'session-mixed', { stopTurn: true })
     // Then it degrades to today's plain path: one-arg registry call plus the
     // wrapper's own manual stop dispatch.
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-mixed')
+    expect(registry.requestArchiveSession).toHaveBeenCalledWith('session-mixed', { source: 'plugin' })
     expect(parallel).toHaveBeenCalledWith('workspace/session-stop', { sessionId: 'session-mixed' })
   })
 
@@ -145,7 +145,7 @@ describe('C′ 归档即停轮 — stopTurn with 加固A activity check (2026-11
     await archiveSession(ctx, 'session-idle', { stopTurn: true })
     // Then the plain path archives — nothing was running to stop.
     expect(waterfall).toHaveBeenCalled()
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-idle')
+    expect(registry.requestArchiveSession).toHaveBeenCalledWith('session-idle', { source: 'plugin' })
     expect(parallel).toHaveBeenCalledWith('workspace/session-stop', { sessionId: 'session-idle' })
   })
 
@@ -157,7 +157,7 @@ describe('C′ 归档即停轮 — stopTurn with 加固A activity check (2026-11
     await expect(archiveSession(ctx, 'session-broken-query', { stopTurn: true })).resolves.toBeUndefined()
     // Then the plain path archives and the failure is loud, not swallowed.
     expect(waterfall).toHaveBeenCalled()
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-broken-query')
+    expect(registry.requestArchiveSession).toHaveBeenCalledWith('session-broken-query', { source: 'plugin' })
     expect(parallel).toHaveBeenCalledWith('workspace/session-stop', { sessionId: 'session-broken-query' })
     expect(warnings.join('\n')).toContain('waterfall exploded')
   })
@@ -170,7 +170,7 @@ describe('C′ 归档即停轮 — stopTurn with 加固A activity check (2026-11
     await archiveSession(ctx, 'session-plain')
     // Then the waterfall is untouched and the pre-C′ path runs verbatim.
     expect(waterfall).not.toHaveBeenCalled()
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-plain')
+    expect(registry.requestArchiveSession).toHaveBeenCalledWith('session-plain', { source: 'plugin' })
     expect(parallel).toHaveBeenCalledWith('workspace/session-stop', { sessionId: 'session-plain' })
   })
 })

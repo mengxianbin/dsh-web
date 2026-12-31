@@ -27,19 +27,23 @@ declare module '@deepseek-ai/cordis' {
      * harness ships no type surface for it into this tree (`dsh-workspace`
      * declares only `session-activity` / `session-stop`), so the wire shape is
      * declared here: `{ sessionId }`, matching the worktree-reclaimer listener.
+     * 件2 归因（archive-driver-single-source-1230）：`source` = 发起腿自报
+     * （harness `ArchiveDriverSource`），**可选**——老 harness 不发时消费方
+     * 落「身份不明」，绝不因缺标签挡归档。
      * @param payload - the archived session.
      * @mode emit
      */
-    'workspace/session-archived'(payload: { sessionId: string }): void
+    'workspace/session-archived'(payload: { sessionId: string; source?: string }): void
     /**
      * A Session is about to leave the workspace archive set. Emitted by the
      * harness registry **before** the durable write and outside its own
      * try/catch, so listeners must never throw (see
      * `ArchiveService.invalidateForExternalChange`).
+     * 件2 归因：`source` 同 `workspace/session-archived`（可选）。
      * @param payload - the session being unarchived.
      * @mode emit
      */
-    'workspace/session-unarchiving'(payload: { sessionId: string }): void
+    'workspace/session-unarchiving'(payload: { sessionId: string; source?: string }): void
   }
 }
 

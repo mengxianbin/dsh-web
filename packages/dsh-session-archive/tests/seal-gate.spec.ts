@@ -239,6 +239,7 @@ describe('POST /archive — gate path 3: force with a real reason', () => {
     expect(service.ledgerSnapshot().entries['session-red']).toEqual({
       archivedAt: expect.any(Number),
       source: 'override',
+      by: 'plugin',
       reason: '板行[x] git 收口证据，任务书授权强归',
       seal: 'UNSEALED:4t-red-e8',
       actor: 'manual',
@@ -351,7 +352,7 @@ describe("C′ 归档即停轮 at the archive gate (加固A/B, 2026-11-19 裁定
     // the turn family alone — the registry archives with stopActivity and
     // issues the stop itself, so no second dispatch fires.
     expect(waterfall).toHaveBeenCalledWith('workspace/session-activity', { sessionId: 'session-green' }, expect.any(Function))
-    expect(archiveSpy).toHaveBeenCalledWith('session-green', { stopActivity: true })
+    expect(archiveSpy).toHaveBeenCalledWith('session-green', { stopActivity: true, source: 'plugin' })
     expect(parallel).not.toHaveBeenCalled()
     expect(host.registry.archivedSessionIds).toEqual(['session-green'])
   })
@@ -373,7 +374,7 @@ describe("C′ 归档即停轮 at the archive gate (加固A/B, 2026-11-19 裁定
     expect(response.body.results).toEqual([{ id: 'session-red', status: 'ok' }])
     // Then force overrides the judgement but not 加固B: stopTurn stays false.
     expect(waterfall).not.toHaveBeenCalled()
-    expect(archiveSpy).toHaveBeenCalledWith('session-red')
+    expect(archiveSpy).toHaveBeenCalledWith('session-red', { source: 'plugin' })
     expect(parallel).toHaveBeenCalledWith('workspace/session-stop', { sessionId: 'session-red' })
   })
 
@@ -391,7 +392,7 @@ describe("C′ 归档即停轮 at the archive gate (加固A/B, 2026-11-19 裁定
     // Then the query ran, the job family refused the stop, and the plain
     // path archived exactly as before the ruling.
     expect(waterfall).toHaveBeenCalled()
-    expect(archiveSpy).toHaveBeenCalledWith('session-green')
+    expect(archiveSpy).toHaveBeenCalledWith('session-green', { source: 'plugin' })
     expect(parallel).toHaveBeenCalledWith('workspace/session-stop', { sessionId: 'session-green' })
   })
 
@@ -409,7 +410,7 @@ describe("C′ 归档即停轮 at the archive gate (加固A/B, 2026-11-19 裁定
     // Then a failed query answers false — toward today's behaviour, never
     // toward a wider stop — and the plain path archives.
     expect(waterfall).toHaveBeenCalled()
-    expect(archiveSpy).toHaveBeenCalledWith('session-green')
+    expect(archiveSpy).toHaveBeenCalledWith('session-green', { source: 'plugin' })
     expect(parallel).toHaveBeenCalledWith('workspace/session-stop', { sessionId: 'session-green' })
   })
 })

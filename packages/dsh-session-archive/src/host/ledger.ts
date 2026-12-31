@@ -70,6 +70,14 @@ export interface LedgerEntry {
    * {@link LedgerEntry.detail}, kept for the audit trail.
    */
   readings?: FourTuple
+  /**
+   * 件2 归因（archive-driver-single-source-1230）：哪条驱动腿按的按钮——
+   * harness `ArchiveDriverSource` 自报值（`native-ui` / `better-sidebar` /
+   * `remote-bridge` / `agent-tool` / `plugin` / `cascade` …）。与 {@link source}
+   * 分轴：`source` = 账目种类（manual/auto/observed/…），`by` = 发起腿身份；
+   * 缺场 = 老账或未自报（身份不明），⛔ 不臆造。
+   */
+  by?: string
 }
 
 export interface LedgerDocument {
@@ -123,7 +131,7 @@ export function deserializeLedger(raw: string): LedgerDocument {
   const entries: Record<string, LedgerEntry> = {}
   for (const [id, value] of Object.entries(doc.entries as Record<string, unknown>)) {
     if (typeof value !== 'object' || value === null) continue
-    const entry = value as { archivedAt?: unknown; source?: unknown; reason?: unknown; seal?: unknown; actor?: unknown; detail?: unknown; readings?: unknown }
+    const entry = value as { archivedAt?: unknown; source?: unknown; reason?: unknown; seal?: unknown; actor?: unknown; detail?: unknown; readings?: unknown; by?: unknown }
     if (typeof entry.archivedAt !== 'number' || !Number.isFinite(entry.archivedAt)) continue
     // Documents written before `observed`/`override` existed keep deserializing
     // unchanged; an unknown source is still dropped. `override` (added with the
@@ -145,6 +153,9 @@ export function deserializeLedger(raw: string): LedgerDocument {
       const readings = parseFourTuple(entry.readings)
       if (readings !== undefined) restored.readings = readings
     }
+    // `by` (件2 归因) survives a reload as a bounded string; foreign types are
+    // dropped without dropping the entry (same rule as `actor`).
+    if (typeof entry.by === 'string' && entry.by !== '') restored.by = entry.by.slice(0, 64)
     entries[id] = restored
   }
   return { version: 1, entries }

@@ -275,7 +275,7 @@ describe('side chat close archives the bound thread', () => {
       return { accepted: true }
     })
     sidechatClose(ctxWithArchive(archiveSession))?.(bound('child-1'), scope)
-    expect(archiveSession).toHaveBeenCalledWith('child-1', { stopActivity: true })
+    expect(archiveSession).toHaveBeenCalledWith('child-1', { stopActivity: true, source: 'better-sidebar' })
     expect(dispose).not.toHaveBeenCalled()
     settle()
     await vi.waitFor(() => {
@@ -299,7 +299,7 @@ describe('side chat close archives the bound thread', () => {
       await vi.waitFor(() => {
         expect(dispose.mock.calls.map(call => call[0])).toEqual(['child-missing', 'child-throw', 'child-reject'])
       })
-      expect(archiveSession).toHaveBeenCalledWith('child-reject', { stopActivity: true })
+      expect(archiveSession).toHaveBeenCalledWith('child-reject', { stopActivity: true, source: 'better-sidebar' })
       await new Promise(resolve => { setTimeout(resolve, 0) })
       expect(rejections).toEqual([])
     } finally {
