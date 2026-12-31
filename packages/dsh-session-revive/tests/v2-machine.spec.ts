@@ -214,6 +214,7 @@ describe('transfer table row 4: spend with progress grants one retry, then stops
     greenPath(m)
     m.onReviveDecision({ sessionId: 'S', at: clock.value, plannedAt: clock.value })
     m.onAssistant('S', { inputTokens: 100, outputTokens: 50 })
+    m.onActivity('S', 'tool-ok') // progress needs a landed tool result (burncell 甲案)
     clock.value += 1_000
     const died = m.onDeath({ sessionId: 'S', at: clock.value })
     expect(died).toHaveLength(1)
@@ -229,6 +230,7 @@ describe('transfer table row 4: spend with progress grants one retry, then stops
     expect(retry[0]).toMatchObject({ kind: 'v2-attempt', channel: 'progress-retry' })
     // The granted retry spends and fails again: stop in place, never relay.
     m.onAssistant('S', { inputTokens: 100, outputTokens: 50 })
+    m.onActivity('S', 'tool-ok')
     clock.value += 1_000
     const diedAgain = m.onDeath({ sessionId: 'S', at: clock.value })
     expect(diedAgain[0]).toMatchObject({ kind: 'v2-failure', form: 'spend-progress' })
@@ -241,6 +243,7 @@ describe('transfer table row 4: spend with progress grants one retry, then stops
     greenPath(m)
     m.onReviveDecision({ sessionId: 'S', at: clock.value, plannedAt: clock.value })
     m.onAssistant('S', { inputTokens: 100, outputTokens: 50 })
+    m.onActivity('S', 'tool-ok') // progress needs a landed tool result (burncell 甲案)
     clock.value += 1_000
     m.onDeath({ sessionId: 'S', at: clock.value }) // spend-progress -> retry granted
     // The ruled account re-decides after the death: the gate parks it on cooldown.
@@ -322,6 +325,19 @@ describe('progress boolean (two-level, section three)', () => {
     clock.value += 1_000
     const died = m.onDeath({ sessionId: 'S', at: clock.value })
     expect(died[0]).toMatchObject({ kind: 'v2-failure', form: 'spend-no-progress' })
+  })
+
+  it('text-only spend classifies no-progress (burncell 甲案: no tool result, no progress)', () => {
+    const { m, clock } = machine()
+    greenPath(m)
+    m.onReviveDecision({ sessionId: 'S', at: clock.value, plannedAt: clock.value })
+    // Spent, assistant spoke, output tokens landed — but nothing tool-shaped.
+    m.onAssistant('S', { inputTokens: 100, outputTokens: 50 })
+    clock.value += 1_000
+    const died = m.onDeath({ sessionId: 'S', at: clock.value })
+    expect(died[0]).toMatchObject({ kind: 'v2-failure', form: 'spend-no-progress', tokens: 150 })
+    // Transfer table row 3 fires: archive-relay intent, not a progress retry.
+    expect(died[1]).toMatchObject({ kind: 'v2-archive-relay' })
   })
 })
 
