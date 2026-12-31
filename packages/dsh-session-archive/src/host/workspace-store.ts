@@ -22,7 +22,7 @@ import { canonicalSessionId } from './session-files.ts'
 
 /** Minimal runtime shape the registry must expose for durable archive-set writes. */
 interface RegistrySeam {
-  unarchiveSession?(sessionId: string): Promise<void>
+  unarchiveSession?(sessionId: string, options?: { readonly source?: string }): Promise<void>
   archivedSessionIds: readonly string[]
   list(): WorkspaceEntityLike[]
 }
@@ -61,7 +61,7 @@ export async function unarchiveSessions(registry: unknown, ids: readonly string[
   if (!unarchiveSeamAvailable(seam)) {
     throw new Error('workspace registry does not expose unarchiveSession')
   }
-  for (const id of ids) await seam.unarchiveSession?.(id)
+  for (const id of ids) await seam.unarchiveSession?.(id, { source: 'plugin' })
 }
 
 /**
@@ -80,6 +80,11 @@ export interface ArchiveSessionCallOptions {
    * archive, whose own activity check refuses exactly as before.
    */
   readonly stopTurn?: boolean
+  /**
+   * 件2 归因（archive-driver-single-source-1230）：本条归档的发起腿自报，
+   * 缺省 = `plugin`（本包装就是插件侧的归档入口，插件内调用方都归这条腿）。
+   */
+  readonly source?: string
 }
 
 /**
@@ -115,7 +120,7 @@ async function turnFamilyAlone(ctx: Context, id: string): Promise<boolean> {
  */
 export async function archiveSession(ctx: Context, id: string, options: ArchiveSessionCallOptions = {}): Promise<void> {
   const registry = ctx.workspaceRegistry as unknown as {
-    archiveSession?(sessionId: string, options?: { readonly stopActivity?: boolean }): Promise<void>
+    archiveSession?(sessionId: string, options?: { readonly stopActivity?: boolean; readonly source?: string }): Promise<void>
   }
   if (typeof registry?.archiveSession !== 'function') {
     throw new Error('workspace registry does not expose archiveSession')
@@ -128,10 +133,10 @@ export async function archiveSession(ctx: Context, id: string, options: ArchiveS
     // dispatch is skipped: one stop, issued after durability, provider
     // failures logged without undoing the write — identical to the native
     // stop-and-archive confirm's ordering.
-    await registry.archiveSession(id, { stopActivity: true })
+    await registry.archiveSession(id, { stopActivity: true, source: options.source ?? 'plugin' })
     return
   }
-  await registry.archiveSession(id)
+  await registry.archiveSession(id, { source: options.source ?? 'plugin' })
   // The registry dispatches `workspace/session-stop` only for archives ordered
   // with `stopActivity`; this wrapper archives without it — the activity check
   // already refused a session with running work, so on this path the seam

@@ -62,7 +62,7 @@ describe('the archive stop dispatch', () => {
     // When one session is archived,
     await archiveSession(ctx, 'session-archived')
     // Then the registry wrote first and the stop seam fired with that id.
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-archived')
+    expect(registry.archiveSession).toHaveBeenCalledWith('session-archived', { source: 'plugin' })
     expect(parallel).toHaveBeenCalledWith('workspace/session-stop', { sessionId: 'session-archived' })
     expect(parallel.mock.invocationCallOrder[0]).toBeGreaterThan(registry.archiveSession.mock.invocationCallOrder[0])
   })
@@ -74,7 +74,7 @@ describe('the archive stop dispatch', () => {
     // When one session is archived,
     await expect(archiveSession(ctx, 'session-archived')).resolves.toBeUndefined()
     // Then the archive stands and the failure was logged, not swallowed.
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-archived')
+    expect(registry.archiveSession).toHaveBeenCalledWith('session-archived', { source: 'plugin' })
     expect(warnings.join('\n')).toContain('provider exploded')
   })
 
@@ -84,7 +84,7 @@ describe('the archive stop dispatch', () => {
     // When one session is archived,
     await expect(archiveSession(ctx, 'session-archived')).resolves.toBeUndefined()
     // Then the missing dispatch surface costs the reclamation, not the archive.
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-archived')
+    expect(registry.archiveSession).toHaveBeenCalledWith('session-archived', { source: 'plugin' })
   })
 })
 
@@ -122,7 +122,7 @@ describe('C′ 归档即停轮 — stopTurn with 加固A activity check (2026-11
     // `workspace/session-stop` dispatch itself after the durable write, so
     // this wrapper must not dispatch a second stop.
     expect(waterfall).toHaveBeenCalledWith('workspace/session-activity', { sessionId: 'session-turn' }, expect.any(Function))
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-turn', { stopActivity: true })
+    expect(registry.archiveSession).toHaveBeenCalledWith('session-turn', { stopActivity: true, source: 'plugin' })
     expect(parallel).not.toHaveBeenCalled()
   })
 
@@ -134,7 +134,7 @@ describe('C′ 归档即停轮 — stopTurn with 加固A activity check (2026-11
     await archiveSession(ctx, 'session-mixed', { stopTurn: true })
     // Then it degrades to today's plain path: one-arg registry call plus the
     // wrapper's own manual stop dispatch.
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-mixed')
+    expect(registry.archiveSession).toHaveBeenCalledWith('session-mixed', { source: 'plugin' })
     expect(parallel).toHaveBeenCalledWith('workspace/session-stop', { sessionId: 'session-mixed' })
   })
 
@@ -145,7 +145,7 @@ describe('C′ 归档即停轮 — stopTurn with 加固A activity check (2026-11
     await archiveSession(ctx, 'session-idle', { stopTurn: true })
     // Then the plain path archives — nothing was running to stop.
     expect(waterfall).toHaveBeenCalled()
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-idle')
+    expect(registry.archiveSession).toHaveBeenCalledWith('session-idle', { source: 'plugin' })
     expect(parallel).toHaveBeenCalledWith('workspace/session-stop', { sessionId: 'session-idle' })
   })
 
@@ -157,7 +157,7 @@ describe('C′ 归档即停轮 — stopTurn with 加固A activity check (2026-11
     await expect(archiveSession(ctx, 'session-broken-query', { stopTurn: true })).resolves.toBeUndefined()
     // Then the plain path archives and the failure is loud, not swallowed.
     expect(waterfall).toHaveBeenCalled()
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-broken-query')
+    expect(registry.archiveSession).toHaveBeenCalledWith('session-broken-query', { source: 'plugin' })
     expect(parallel).toHaveBeenCalledWith('workspace/session-stop', { sessionId: 'session-broken-query' })
     expect(warnings.join('\n')).toContain('waterfall exploded')
   })
@@ -170,7 +170,7 @@ describe('C′ 归档即停轮 — stopTurn with 加固A activity check (2026-11
     await archiveSession(ctx, 'session-plain')
     // Then the waterfall is untouched and the pre-C′ path runs verbatim.
     expect(waterfall).not.toHaveBeenCalled()
-    expect(registry.archiveSession).toHaveBeenCalledWith('session-plain')
+    expect(registry.archiveSession).toHaveBeenCalledWith('session-plain', { source: 'plugin' })
     expect(parallel).toHaveBeenCalledWith('workspace/session-stop', { sessionId: 'session-plain' })
   })
 })

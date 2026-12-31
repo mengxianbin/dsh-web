@@ -39,7 +39,8 @@ import type { TabDescriptor } from '../service.ts'
 
 /** Host session surface (`ctx.get('uiWorkspace')`). Archive is optional. */
 interface ArchiveSessionFace {
-  archiveSession?: (sessionId: string, options: { stopActivity: boolean }) => Promise<void>
+  /** `source` = 件2 归因：发起腿自报（archive-driver-single-source-1230），本插件报 better-sidebar。 */
+  archiveSession?: (sessionId: string, options: { stopActivity: boolean; source: string }) => Promise<void>
 }
 
 /**
@@ -59,7 +60,7 @@ function releaseSidechat(ctx: Context, threadId: string): void {
       const service = ctx.get('uiWorkspace') as unknown as ArchiveSessionFace | undefined
       // Method call: an unbound `archiveSession` would lose the service as `this`.
       if (service?.archiveSession !== undefined) {
-        await service.archiveSession(threadId, { stopActivity: true })
+        await service.archiveSession(threadId, { stopActivity: true, source: 'better-sidebar' })
       }
     } catch {
       // Archive is best-effort. Dispose still runs in finally.

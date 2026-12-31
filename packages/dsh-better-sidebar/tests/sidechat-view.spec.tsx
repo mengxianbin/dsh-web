@@ -396,7 +396,7 @@ describe('SideChatView archive', () => {
 
     // The host's own archive capability, once, with a running agent settled.
     expect(host.archiveSession).toHaveBeenCalledTimes(1)
-    expect(host.archiveSession).toHaveBeenCalledWith('t1', { stopActivity: true })
+    expect(host.archiveSession).toHaveBeenCalledWith('t1', { stopActivity: true, source: 'better-sidebar' })
     // The tab moves to the newest remaining thread (t2 outranks t1 in the catalog).
     expect(host.betterSidebar.updateTab).toHaveBeenCalledTimes(1)
     expect(host.betterSidebar.updateTab).toHaveBeenCalledWith('tab1', { meta: { threadId: 't2' } })
@@ -433,7 +433,7 @@ describe('SideChatView archive', () => {
 
     await clickArchive(archiveButton(container))
 
-    expect(host.archiveSession).toHaveBeenCalledWith('t1', { stopActivity: true })
+    expect(host.archiveSession).toHaveBeenCalledWith('t1', { stopActivity: true, source: 'better-sidebar' })
     // `{}` rather than a dangling threadId: the panel unbinds instead of
     // staying bound to the session the host just archived.
     expect(host.betterSidebar.updateTab).toHaveBeenCalledTimes(1)

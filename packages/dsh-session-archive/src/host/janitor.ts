@@ -409,6 +409,15 @@ export class ArchiveService {
   private lockHeld = false
   /** Sessions currently inside an archive/restore/delete pipeline. */
   private readonly busy = new Set<string>()
+  /**
+   * 件1（archive-driver-single-source-1230 §5.1 账绑事实）：本插件**自己发起**的
+   * 归档/解档在调 registry **之前**登记 `<op>:<canonicalId>`；事实事件
+   * （`workspace/session-archived` / `session-unarchiving`）到达时命中即让路——
+   * 由发起方用更富的 `source/seal/actor/reason` 落账，**一次状态转移 = 一行台账
+   * + 一行 journal**。未命中 = 外部驱动（原生 UI / better-sidebar / remote-bridge /
+   * agent 工具），由事件腿补账。台账与 journal 从此只从 {@link recordArchiveFact} 出。
+   */
+  private readonly selfRecording = new Set<string>()
   private cycleRunning = false
   private schedulerTimer: ReturnType<typeof setTimeout> | undefined
   /** Boot prewarm retry timer ({@link PREWARM_DELAY_MS}); cleared on stop. */
@@ -785,15 +794,20 @@ export class ArchiveService {
       // is worse than a reload), never to a throw on the user's archive path.
       const disposeArchived = this.ctx.on(
         'workspace/session-archived',
-        (payload: { sessionId?: string } | undefined) => {
+        (payload: { sessionId?: string; source?: string } | undefined) => {
           this.noteArchiveChange(payload?.sessionId, true)
+          // 件1 账绑事实：外部通道的归档在这里补账（本插件发起的由 selfRecording 让路）
+          // 件2 归因：payload.source = 发起腿自报（老 harness 不发 = 缺场）
+          this.recordExternalFact(payload?.sessionId, true, payload?.source)
           this.invalidateForExternalChange()
         },
       )
       const disposeUnarchiving = this.ctx.on(
         'workspace/session-unarchiving',
-        (payload: { sessionId?: string } | undefined) => {
+        (payload: { sessionId?: string; source?: string } | undefined) => {
           this.noteArchiveChange(payload?.sessionId, false)
+          // 件1 账绑事实：外部通道的解档在这里补账（写前台账即清，防死条目）
+          this.recordExternalFact(payload?.sessionId, false, payload?.source)
           this.invalidateForExternalChange()
         },
       )
@@ -897,6 +911,120 @@ export class ArchiveService {
     } catch (error) {
       console.warn(`[dsh-session-archive] journal append failed: ${error instanceof Error ? error.message : String(error)}`)
     }
+  }
+
+  // ------------------------------------------------------------------
+  // 件1 单一账务写者（archive-driver-single-source-1230 §5.1 账绑事实）
+  // ------------------------------------------------------------------
+
+  /**
+   * 台账条目与 journal 行的**唯一写口**（archive-driver-single-source-1230 §5.1）。
+   * 归档/解档事实——本插件发起、外部通道（原生 UI / better-sidebar / remote-bridge /
+   * agent 工具）发起——都经这里落账；**别处只许调用，⛔ 不许再直接改
+   * `this.ledger.entries`**。台账 = 状态事实的投影：`archivedAt` 取 host 时刻
+   * （`archivedAtById`），与状态同刻 → 双账 by construction 恒等。
+   *
+   * @param fact - `op:'archive'` 幂等落条目；`op:'unarchive'` 两种拼写一并清除，
+   *   被删条目快照进 journal（B′ 语义保留）。`journal:false` = 只动台账
+   *   （转录删除清账：状态未变，不造归档转移事实）
+   * @returns 应入 journal 的行；`undefined` = 本次不落 journal
+   */
+  private recordArchiveFact(fact: {
+    id: string
+    op: 'archive' | 'unarchive'
+    journalAt: number
+    archivedAt?: number
+    source?: LedgerSource
+    reason?: string
+    seal?: string
+    actor?: string
+    /** 件2 归因：发起腿身份（harness `ArchiveDriverSource` 自报值）。 */
+    by?: string
+    /** 另一种 id 拼写（目录段 vs `session-` 全形），删除时一并清除。 */
+    altId?: string
+    journal?: boolean
+  }): JournalEvent | undefined {
+    const canonical = canonicalSessionId(fact.id)
+    if (fact.op === 'archive') {
+      this.ledger.entries[canonical] = {
+        archivedAt: fact.archivedAt ?? Date.now(),
+        source: fact.source ?? 'observed',
+        ...(fact.reason !== undefined ? { reason: fact.reason } : {}),
+        ...(fact.seal !== undefined ? { seal: fact.seal } : {}),
+        ...(fact.actor !== undefined ? { actor: fact.actor } : {}),
+        ...(fact.by !== undefined ? { by: fact.by } : {}),
+      }
+      if (fact.journal === false) return undefined
+      return {
+        id: canonical,
+        op: 'archive',
+        at: fact.journalAt,
+        ...(fact.actor !== undefined ? { actor: fact.actor } : {}),
+        entry: { ...this.ledger.entries[canonical] },
+      }
+    }
+    const erased = this.ledger.entries[canonical]
+      ?? (fact.altId !== undefined ? this.ledger.entries[fact.altId] : undefined)
+    delete this.ledger.entries[canonical]
+    if (fact.altId !== undefined && fact.altId !== canonical) delete this.ledger.entries[fact.altId]
+    if (fact.id !== canonical) delete this.ledger.entries[fact.id]
+    if (fact.journal === false) return undefined
+    return {
+      id: canonical,
+      op: 'unarchive',
+      at: fact.journalAt,
+      ...(erased !== undefined ? { entry: { ...erased } } : {}),
+    }
+  }
+
+  /**
+   * 事实事件腿（件1）：`workspace/session-archived` / `session-unarchiving` 到达时
+   * 补账——**账从此绑在事实出口上**，任何通道归档都留痕（17 条双账漂移的根因洞）。
+   *
+   * 让路：本插件自己发起的转移已登记 {@link selfRecording}（发起方随后用更富的
+   * `source/seal/actor/reason` 落账），命中即消费标记返回 → 一次状态转移 = 一行台账
+   * + 一行 journal，不重不漏。
+   *
+   * `session-unarchiving` 在 durable write **之前**、harness try/catch 之外派发 →
+   * 本方法**永不抛**（失败只 warn，账面交给下次对账；与缓存失效同款 loud-but-
+   * non-blocking 形态）。
+   */
+  private recordExternalFact(nativeId: string | undefined, archived: boolean, by?: string): void {
+    if (nativeId === undefined || nativeId === '') return
+    const canonical = canonicalSessionId(nativeId)
+    try {
+      if (this.selfRecording.delete((archived ? 'archive:' : 'unarchive:') + canonical)) return
+      // 幂等护栏：同一转移的重复事件不重记（既不把发起方写好的富条目冲成
+      // `observed`，也不给 journal 造第二行）。判据 = 台账已记且时刻与 host 同刻
+      // （±60s，发起方用自己钟、host 用归档同刻，两者只差毫秒级）。
+      const existing = this.ledger.entries[canonical]
+      if (archived) {
+        if (existing !== undefined
+          && Math.abs(existing.archivedAt - this.hostArchivedAt(nativeId)) <= 60_000) return
+      } else if (existing === undefined) {
+        return // 解档事实已清过账（或本就无账）→ 不重复落 journal
+      }
+      const event = this.recordArchiveFact({
+        id: canonical,
+        op: archived ? 'archive' : 'unarchive',
+        journalAt: this.nextBatchAt(),
+        ...(archived ? { archivedAt: this.hostArchivedAt(nativeId) } : {}),
+        // 件2 归因：事件带哪条腿就记哪条腿；老 harness 不发 = 缺场（身份不明）
+        ...(archived && by !== undefined ? { by } : {}),
+      })
+      if (event === undefined) return
+      void this.flushLedger()
+      void this.journal([event])
+    } catch (error) {
+      console.warn(`[dsh-session-archive] archive fact record failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /** host 侧归档时刻（`archivedAtById`，archive-at-host-time-1114 权威）；缺场退当前钟。 */
+  private hostArchivedAt(nativeId: string): number {
+    const registry = this.serviceFace<{ archivedAtById?: Record<string, number | undefined> }>('workspaceRegistry')
+    const stamped = registry?.archivedAtById?.[nativeId]
+    return typeof stamped === 'number' && stamped > 0 ? stamped : Date.now()
   }
 
   // ------------------------------------------------------------------
@@ -2070,26 +2198,33 @@ export class ArchiveService {
           }
         }
         this.busy.add(id)
+        // 件1：先登记「本方即将落账」，事实事件到达时让路（一次转移 = 一行台账 + 一行 journal）
+        this.selfRecording.add('archive:' + canonicalSessionId(id))
         try {
           // The registry records the harness's native id spelling; rows and
           // ledger keys stay canonical. `stopTurn` reaches the wrapper's 加固A
           // activity check (turn family alone) before any stop is ordered.
           // oxlint-disable-next-line eslint/no-await-in-loop -- 逐 id 顺序归档（busy 登记 → 归档 → 台账写入按 id 串行是设计；批内不连坐由上层判据保证）
-          await archiveSession(this.ctx, state.nativeId ?? id, { stopTurn })
-          this.ledger.entries[id] = {
+          await archiveSession(this.ctx, state.nativeId ?? id, { stopTurn, source: 'plugin' })
+          const fact = this.recordArchiveFact({
+            id,
+            op: 'archive',
+            journalAt,
             archivedAt: now,
             source: entrySource,
-            ...(entryReason !== undefined ? { reason: entryReason } : {}),
-            ...(entrySeal !== undefined ? { seal: entrySeal } : {}),
-            ...(actor !== undefined ? { actor } : {}),
-          }
+            reason: entryReason,
+            seal: entrySeal,
+            actor,
+            by: 'plugin',
+          })
+          if (fact !== undefined) events.push(fact)
           results.push({ id, status: 'ok' })
           okIds.push(id)
-          events.push({ id, op: 'archive', at: journalAt, ...(actor !== undefined ? { actor } : {}), entry: { ...this.ledger.entries[id] } })
         } catch (error) {
           results.push({ id, status: 'failed', reason: 'error', detail: error instanceof Error ? error.message.slice(0, 200) : String(error) })
         } finally {
           this.busy.delete(id)
+          this.selfRecording.delete('archive:' + canonicalSessionId(id))
         }
       }
       await this.flushLedger()
@@ -2120,22 +2255,29 @@ export class ArchiveService {
         }
         toUnarchive.push(id)
       }
+      // 件1：先登记「本方即将落账」，事实事件到达时让路（一次转移 = 一行台账 + 一行 journal）
+      for (const id of toUnarchive) this.selfRecording.add('unarchive:' + canonicalSessionId(id))
       try {
         // The registry records the harness's native id spelling; rows and
         // ledger keys stay canonical.
         await unarchiveSessions(this.ctx.workspaceRegistry, toUnarchive.map((id) => states.get(id)?.nativeId ?? id))
         for (const id of toUnarchive) {
-          // B′: snapshot the whole entry before the delete erases it — the
-          // journal keeps whatever seal/source/reason/actor the ledger drops.
-          const erased = this.ledger.entries[id] ?? this.ledger.entries[states.get(id)?.nativeId ?? id]
-          delete this.ledger.entries[id]
-          const native = states.get(id)?.nativeId
-          if (native !== undefined && native !== id) delete this.ledger.entries[native]
+          // B′ 快照语义由单一写者保留：被删条目原样进 journal
+          const fact = this.recordArchiveFact({
+            id,
+            op: 'unarchive',
+            journalAt,
+            altId: states.get(id)?.nativeId,
+          })
+          if (fact !== undefined) events.push(fact)
           results.push({ id, status: 'ok' })
-          events.push({ id, op: 'unarchive', at: journalAt, ...(erased !== undefined ? { entry: { ...erased } } : {}) })
         }
+        // 成功路径兜底：事件没派发的 id（registry 判定无变化）清残留标记，防集合膨胀
+        for (const id of toUnarchive) this.selfRecording.delete('unarchive:' + canonicalSessionId(id))
       } catch (error) {
         for (const id of toUnarchive) {
+          // 事件没走到的 id：清标记，别把「本方即将落账」留给下一次误判
+          this.selfRecording.delete('unarchive:' + canonicalSessionId(id))
           results.push({ id, status: 'failed', reason: 'missing-seam', detail: error instanceof Error ? error.message.slice(0, 200) : String(error) })
         }
       }
@@ -2210,6 +2352,9 @@ export class ArchiveService {
           : { archivedAt: now, source: 'observed', seal: 'stale' }
       }
       if (JSON.stringify(existing) !== JSON.stringify(next)) {
+        // 件1 边界注记：这是 `op:'managed'` 的**元数据覆写**（seal/source 就地改），
+        // 不是归档状态转移 → 不走 recordArchiveFact（那只收 `archive`/`unarchive`
+        // 转移事实）；转移事实的唯一写口在该函数，本处属同插件内的第三类账。
         this.ledger.entries[id] = next
         changed = true
       }
@@ -2341,11 +2486,16 @@ export class ArchiveService {
     // 4. Projection cache (index entry + per-session file), both spellings.
     await this.scrubProjcache(deleted, built.nativeIds)
 
-    // 5. Archive ledger, both spellings.
+    // 5. Archive ledger, both spellings（件1：台账只从单一写者出；转录删除 = 清账，
+    //    状态未发生归档转移 → journal:false，不造转移事实）
     for (const id of deleted) {
-      delete this.ledger.entries[id]
-      const native = built.nativeIds[id]
-      if (native !== undefined && native !== id) delete this.ledger.entries[native]
+      this.recordArchiveFact({
+        id,
+        op: 'unarchive',
+        journalAt: this.nextBatchAt(),
+        altId: built.nativeIds[id],
+        journal: false,
+      })
     }
     await this.flushLedger()
 
@@ -2562,22 +2712,29 @@ export class ArchiveService {
         }
       }
       this.busy.add(id)
+      // 件1：先登记「本方即将落账」，事实事件到达时让路（一次转移 = 一行台账 + 一行 journal）
+      this.selfRecording.add('archive:' + canonicalSessionId(id))
       try {
         // oxlint-disable-next-line eslint/no-await-in-loop -- 逐 id 顺序归档（与 archive() 同款：busy → 归档 → 台账按 id 串行是设计）
-        await archiveSession(this.ctx, nativeIds[id] ?? id, { stopTurn })
-        this.ledger.entries[id] = {
+        await archiveSession(this.ctx, nativeIds[id] ?? id, { stopTurn, source: 'plugin' })
+        const fact = this.recordArchiveFact({
+          id,
+          op: 'archive',
+          journalAt,
           archivedAt: now,
           source: entrySource,
-          ...(entryReason !== undefined ? { reason: entryReason } : {}),
-          ...(entrySeal !== undefined ? { seal: entrySeal } : {}),
-        }
+          reason: entryReason,
+          seal: entrySeal,
+          by: 'plugin',
+        })
+        if (fact !== undefined) events.push(fact)
         results.push({ id, status: 'ok' })
         okIds.push(id)
-        events.push({ id, op: 'archive', at: journalAt, entry: { ...this.ledger.entries[id] } })
       } catch (error) {
         results.push({ id, status: 'failed', reason: 'error', detail: error instanceof Error ? error.message.slice(0, 200) : String(error) })
       } finally {
         this.busy.delete(id)
+        this.selfRecording.delete('archive:' + canonicalSessionId(id))
       }
     }
     await this.flushLedger()
@@ -2634,7 +2791,7 @@ export class ArchiveService {
       // Built inside the lock: live+busy at scan time; `running` rides each feed row.
       protectedIds: new Set(this.protectedReason(undefined).keys()),
       ledger: this.ledger,
-      archive: (nativeId) => archiveSession(this.ctx, nativeId),
+      archive: (nativeId) => archiveSession(this.ctx, nativeId, { source: 'plugin' }),
       // Rejecting on purpose (unlike the silent `flushLedger` helper): a flush
       // failure must leave the throttle unset so the next tick retries it.
       flushLedger: async () => {

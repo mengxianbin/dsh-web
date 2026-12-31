@@ -378,7 +378,7 @@ describe('automatic cycles', () => {
       expect(first).toMatchObject({ total: 2, ok: 2, skipped: 0, failed: 0 })
       expect(first.entries).toEqual([])
       expect(host.registry.archivedSessionIds.sort()).toEqual([bare, 'session-stale'].sort())
-      expect(service.ledgerSnapshot().entries[canonical]).toEqual({ archivedAt, source: 'auto' })
+      expect(service.ledgerSnapshot().entries[canonical]).toEqual({ archivedAt, source: 'auto', by: 'plugin' })
       expect(archivedAt).toBe(new Date('2026-10-03T04:00:00Z').getTime())
       expect(service.ledgerSnapshot().entries[bare]).toBeUndefined()
       expect(second).toMatchObject({ total: 0, ok: 0, failed: 0 })

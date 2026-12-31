@@ -53,6 +53,14 @@ export interface LedgerEntry {
    * transcript archaeology to ledger reconciliation).
    */
   actor?: string
+  /**
+   * 件2 归因（archive-driver-single-source-1230）：哪条驱动腿按的按钮——
+   * harness `ArchiveDriverSource` 自报值（`native-ui` / `better-sidebar` /
+   * `remote-bridge` / `agent-tool` / `plugin` / `cascade` …）。与 {@link source}
+   * 分轴：`source` = 账目种类（manual/auto/observed/…），`by` = 发起腿身份；
+   * 缺场 = 老账或未自报（身份不明），⛔ 不臆造。
+   */
+  by?: string
 }
 
 export interface LedgerDocument {
@@ -106,7 +114,7 @@ export function deserializeLedger(raw: string): LedgerDocument {
   const entries: Record<string, LedgerEntry> = {}
   for (const [id, value] of Object.entries(doc.entries as Record<string, unknown>)) {
     if (typeof value !== 'object' || value === null) continue
-    const entry = value as { archivedAt?: unknown; source?: unknown; reason?: unknown; seal?: unknown; actor?: unknown }
+    const entry = value as { archivedAt?: unknown; source?: unknown; reason?: unknown; seal?: unknown; actor?: unknown; by?: unknown }
     if (typeof entry.archivedAt !== 'number' || !Number.isFinite(entry.archivedAt)) continue
     // Documents written before `observed`/`override` existed keep deserializing
     // unchanged; an unknown source is still dropped. `override` (added with the
@@ -120,6 +128,9 @@ export function deserializeLedger(raw: string): LedgerDocument {
     // `actor` (added with the triclass gate) survives a reload when it is a
     // bounded string; a foreign type is dropped without dropping the entry.
     if (typeof entry.actor === 'string' && entry.actor !== '') restored.actor = entry.actor.slice(0, 200)
+    // `by` (件2 归因) survives a reload as a bounded string; foreign types are
+    // dropped without dropping the entry (same rule as `actor`).
+    if (typeof entry.by === 'string' && entry.by !== '') restored.by = entry.by.slice(0, 64)
     entries[id] = restored
   }
   return { version: 1, entries }
