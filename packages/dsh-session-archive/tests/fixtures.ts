@@ -110,8 +110,11 @@ export interface FakeHost {
     list(): FixtureWorkspace[]
     get archivedSessionIds(): string[]
     get archivedAtById(): Record<string, number>
-    archiveSession(id: string): Promise<void>
-    unarchiveSession(id: string): Promise<void>
+    archiveSession(id: string, options?: { readonly stopActivity?: boolean; readonly source?: string }): Promise<void>
+    unarchiveSession(id: string, options?: { readonly source?: string }): Promise<void>
+    /** archive-action-single-entry-1230: the single archive-action entry. */
+    requestArchiveSession(id: string, options?: { readonly stopActivity?: boolean; readonly source?: string }): Promise<void>
+    requestUnarchiveSession(id: string, options?: { readonly source?: string }): Promise<void>
     mutatedWorkspaces: string[]
   }
   sources(): InventorySources
@@ -184,22 +187,22 @@ export function createFakeHost(options: {
     get archivedAtById(): Record<string, number> {
       return { ...archivedAtById }
     },
-    async archiveSession(id: string): Promise<void> {
+    async archiveSession(id: string, _options?: { readonly stopActivity?: boolean; readonly source?: string }): Promise<void> {
       if (!known(id)) throw new Error(`WorkspaceUnknownSessionError: ${id}`)
       if (!state.archivedSessionIds.includes(id)) state.archivedSessionIds = [...state.archivedSessionIds, id]
     },
     // The 0.1.6 cohort added this public verb; it is idempotent for an id that
     // is not archived, exactly like the host implementation.
-    async unarchiveSession(id: string): Promise<void> {
+    async unarchiveSession(id: string, _options?: { readonly source?: string }): Promise<void> {
       state.archivedSessionIds = state.archivedSessionIds.filter((entry) => entry !== id)
     },
     // archive-action-single-entry-1230: the host wrapper funnels through the
     // entry seam; the fake forwards to its raw verbs like the host class.
-    async requestArchiveSession(id: string): Promise<void> {
-      await this.archiveSession(id)
+    async requestArchiveSession(id: string, options?: { readonly stopActivity?: boolean; readonly source?: string }): Promise<void> {
+      await this.archiveSession(id, options)
     },
-    async requestUnarchiveSession(id: string): Promise<void> {
-      await this.unarchiveSession(id)
+    async requestUnarchiveSession(id: string, options?: { readonly source?: string }): Promise<void> {
+      await this.unarchiveSession(id, options)
     },
   }
 
