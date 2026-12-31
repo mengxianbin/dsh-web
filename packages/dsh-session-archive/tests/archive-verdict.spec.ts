@@ -250,6 +250,62 @@ describe('computeFourTuple — the four machine readings', () => {
   })
 })
 
+describe('e8State 行终态判据 — [x]/[-] 过、非终态红、缺行红（判据源 用户 2026-12-31）', () => {
+  const DONE_REF = 'content/tech/ai/dsh/tasks.md#e8-terminal-done'
+  const CANCEL_REF = 'content/tech/ai/dsh/tasks.md#e8-terminal-cancelled'
+  const OPEN_REF = 'content/tech/ai/dsh/tasks.md#e8-terminal-open'
+  const ACTIVE_REF = 'content/tech/ai/dsh/tasks.md#e8-terminal-active'
+  const MISSING_REF = 'content/tech/ai/dsh/tasks.md#e8-terminal-missing'
+
+  /** A real on-disk board carrying one row per status cell the gate distinguishes. */
+  function e8Repo(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'verdict-e8-'))
+    mkdirSync(join(dir, 'content', 'tech', 'ai', 'dsh'), { recursive: true })
+    writeFileSync(
+      join(dir, 'content', 'tech', 'ai', 'dsh', 'tasks.md'),
+      [
+        `- [x] **完结行（taskRef 锚 = \`${DONE_REF}\`）** — 定义行`,
+        `- [-] **取消行（taskRef 锚 = \`${CANCEL_REF}\`）** — 定义行`,
+        `- [ ] **在途行（taskRef 锚 = \`${OPEN_REF}\`）** — 定义行`,
+        `- [/] **施工行（taskRef 锚 = \`${ACTIVE_REF}\`）** — 定义行`,
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    return dir
+  }
+
+  function e8Prod(dir: string): ReturnType<typeof createVerdictSources> {
+    return createVerdictSources({ origin: () => undefined, workspacePath: () => dir, workspaceOwner: () => 'ws-e8', sessionDir: () => undefined })
+  }
+
+  it('operator reads a terminal row — [x] AND [-] both done, [ ] and [/] stay not-done, absent row missing', async () => {
+    const dir = e8Repo()
+    const prod = e8Prod(dir)
+    expect(await prod.e8State(dir, DONE_REF)).toEqual({ kind: 'done' })
+    // 判据 = 行终态 {x,-}，不要求行成功完成（判据源 = 用户原话 2026-12-31）。
+    expect(await prod.e8State(dir, CANCEL_REF)).toEqual({ kind: 'done' })
+    expect(await prod.e8State(dir, OPEN_REF)).toEqual({ kind: 'not-done' })
+    expect(await prod.e8State(dir, ACTIVE_REF)).toEqual({ kind: 'not-done' })
+    expect(await prod.e8State(dir, MISSING_REF)).toEqual({ kind: 'missing' })
+  })
+
+  it('operator gates a cancelled row GREEN end-to-end (4t-pass) while an open row stays 4t-red-e8', async () => {
+    const dir = e8Repo()
+    const prod = e8Prod(dir)
+    const gate = (taskRef: string): VerdictSources => ({
+      ...fixtureSources({ bindings: { [SID]: { taskRef, workspaceId: 'ws-e8' } }, root: dir }),
+      e8State: (root, ref) => prod.e8State(root, ref),
+    })
+    const cancelled = await verdict(gate(CANCEL_REF))
+    expect(cancelled).toEqual(expect.objectContaining({ verdict: 'DONE', detail: '4t-pass' }))
+    expect(cancelled.readings.e8).toEqual(expect.objectContaining({ state: 'pass', note: 'e8-done' }))
+    const open = await verdict(gate(OPEN_REF))
+    expect(open).toEqual(expect.objectContaining({ verdict: 'UNSEALED', detail: '4t-red-e8' }))
+    expect(open.readings.e8.note).toBe('task-not-done')
+  })
+})
+
 describe('POST /seal-check + POST /archive — fail-closed, any dim unreadable', () => {
   const dims: Array<{ dim: 'contract' | 'e8' | 'pushed' | 'debt'; detail: string; spec: Parameters<typeof fixtureSources>[0] }> = [
     { dim: 'contract', detail: '4t-unreadable-contract', spec: { bindings: { [SID]: null } } },

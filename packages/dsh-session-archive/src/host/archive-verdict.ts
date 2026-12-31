@@ -52,9 +52,11 @@
  *    into the verdict here would preempt that waterfall and dead-leg it.
  * 2. 验收E8 — the task's **board row** (L8b 批3b 换源; FSM `GET
  *    /api/task-fsm/state` retired with dsh-task-fsm): `taskRef` =
- *    `<board.md>#<slug>` → the row located in that file reads `- [x]` =
- *    accepted (`e8-done`), a located row in any other state =
- *    `task-not-done`, no located row = `task-missing`. The source is the
+ *    `<board.md>#<slug>` → the row located in that file in a TERMINAL state
+ *    (`- [x]` done or `- [-]` cancelled) = accepted (`e8-done`), a located
+ *    row in any other state = `task-not-done`, no located row =
+ *    `task-missing`. 判据 = 行终态、不要求行成功完成 — 判据源 = 用户原话
+ *    2026-12-31 14:23「E8 判据调整，判据改为 行终态，不要求行成功完成」。The source is the
  *    post-L1 task-accept landing point (task-accept.mjs: E8 POST 退役、终态 =
  *    ⑤板行 [x] + 【验收闸】随注; 「E8 记录新家 = 板行」slot-link-check.py:205)
  *    (Q4 粒度; readings 不落账另立单).
@@ -169,10 +171,11 @@ export type TaskRefEvidence =
   | { readonly kind: 'none' }
 
 /**
- * The E8 board-row reading (L8b 批3b 换源): `done` = the located row reads
- * `- [x]` (accepted — task-accept's post-L1 landing point), `not-done` = a
- * row was located in any other state, `missing` = the board read clean but
- * no row is located for this taskRef. Read failure is `null` (separate).
+ * The E8 board-row reading (L8b 批3b 换源): `done` = the located row is in a
+ * TERMINAL state — `- [x]` (accepted) or `- [-]` (cancelled; 判据 = 行终态,
+ * 用户 2026-12-31) — `not-done` = a row was located in any other state
+ * (`[ ]`/`[/]`), `missing` = the board read clean but no row is located for
+ * this taskRef. Read failure is `null` (separate).
  */
 export type E8StateOutcome =
   | { readonly kind: 'done' }
@@ -736,7 +739,7 @@ export async function computeFourTuple(
     }
   }
 
-  // -- dim 2: 验收E8 — 板行 [x]（L8b 批3b 换源 = task-accept 落点）----------
+  // -- dim 2: 验收E8 — 板行行终态 {x,-}（判据源 用户 2026-12-31；L8b 批3b 换源）--
   // Board read clean but no row located → `task-missing` (fail, escapable by
   // force+reason — a row that left the board never returns, so an UNKNOWN
   // here would be a permanent lock; FSM `task-missing` was fail too).
@@ -1538,6 +1541,10 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
     // and "ambiguous rows" — both map to `missing` (fail): a row that left
     // the board never returns, and an UNKNOWN here would lock the id forever
     // (force+reason is the red's escape; FSM `task-missing` was fail too).
+    // 判据 = 行终态 {x,-}：`- [-]` 取消行与 `- [x]` 完结行同过 E8，不要求行
+    // 成功完成（`[ ]`/`[/]` 等非终态仍 not-done 红、缺行仍 missing 红，fail-
+    // closed 不动）——判据源 = 用户原话 2026-12-31 14:23「E8 判据调整，判据改
+    // 为 行终态，不要求行成功完成」。
     async e8State(root: string | undefined, taskRef: string): Promise<E8StateOutcome | null> {
       if (root === undefined) return null
       const at = taskRef.indexOf('#')
@@ -1547,7 +1554,7 @@ export function createVerdictSources(options: VerdictSourceOptions): VerdictSour
       const row = locateBoardRowInLines(lines, taskRef)
       if (row === null) return { kind: 'missing' }
       const status = /^- \[(.)\]/.exec(row.block[0] ?? '')?.[1]
-      return status === 'x' ? { kind: 'done' } : { kind: 'not-done' }
+      return status === 'x' || status === '-' ? { kind: 'done' } : { kind: 'not-done' }
     },
 
     // -- third source, leg 1: the session transcript (裁定 C) ---------------

@@ -443,10 +443,10 @@ export function fixtureSources(spec: {
    */
   bindings?: Record<string, AliveBinding | { readonly kind: 'dead'; readonly taskRef?: string; readonly workspaceId?: string } | undefined | null>
   /**
-   * taskRef → E8 board reading (L8b 批3b 换源 = 板行 [x], task-accept 落点);
-   * `null` = board unreadable; omitted = every bound taskRef reads `done`
-   * (row `[x]`), an unbound taskRef reads `missing` — the exact shape the
-   * old FSM-record default produced.
+   * taskRef → E8 board reading (L8b 批3b 换源 = 板行行终态 {x,-}, 判据源 用户
+   * 2026-12-31); `null` = board unreadable; omitted = every bound taskRef reads
+   * `done` (row terminal), an unbound taskRef reads `missing` — the exact shape
+   * the old FSM-record default produced.
    */
   e8?: Readonly<Record<string, 'done' | 'not-done' | 'missing'>> | null
   /** save-status stdout line; `null` = unreadable; omitted = {@link FIXTURE_SAVE_GREEN}. */
