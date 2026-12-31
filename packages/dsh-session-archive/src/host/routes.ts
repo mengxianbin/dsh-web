@@ -9,6 +9,7 @@
 import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { BatchRequestBody, HandoffMode } from '../core/types.ts'
+import { isSealDetail, parseFourTuple, type FourTuple } from './archive-verdict.ts'
 import { BusyError, PlanMismatchError, type ArchiveService, type SealCheckOptions } from './janitor.ts'
 import { CharsetError, readBoundedJson, writeJson } from './http.ts'
 import { isLoopbackRequest } from './loopback.ts'
@@ -361,7 +362,10 @@ export function makeArchiveRoute(service: ArchiveService): WebRoute {
  * state a non-empty reason — blank/missing is refused with 400, the same
  * judgement and wording as `POST /archive`) or a stale pass-through
  * (`mode: "note"`, pins `seal: "stale"`). It only writes the ledger — it
- * never archives anything, so it cannot bypass the gate.
+ * never archives anything, so it cannot bypass the gate. A force may carry
+ * the gate's audit half (`detail` + `readings`, archive-dialog-detail-1230):
+ * both are strictly shape-validated here and stored verbatim (直存) beside
+ * the seal marker; malformed values answer 400.
  */
 export function makeArchiveOverrideRoute(service: ArchiveService): WebRoute {
   return {
@@ -401,10 +405,33 @@ export function makeArchiveOverrideRoute(service: ArchiveService): WebRoute {
         writeJson(res, 400, { ok: false, error: 'force requires a non-empty reason' })
         return
       }
+      // archive-dialog-detail-1230: the dialog's write-back carries the gate's
+      // audit half — the fold detail and the four-tuple readings it rendered.
+      // Present means well-formed: an unknown detail or a malformed readings
+      // table fails closed (400) instead of storing a half-truth next to the
+      // seal marker. Both fields are optional (legacy dialogs send neither).
+      let detail: string | undefined
+      if (record.detail !== undefined) {
+        if (!isSealDetail(record.detail)) {
+          writeJson(res, 400, { ok: false, error: 'detail must be a known seal detail' })
+          return
+        }
+        detail = record.detail
+      }
+      let readings: FourTuple | undefined
+      if (record.readings !== undefined) {
+        readings = parseFourTuple(record.readings)
+        if (readings === undefined) {
+          writeJson(res, 400, { ok: false, error: 'readings must be a four-tuple of {state, source, note}' })
+          return
+        }
+      }
       try {
         const response = await service.archiveOverride(ids, record.mode, {
           ...(typeof record.reason === 'string' ? { reason: record.reason } : {}),
           ...(typeof record.seal === 'string' ? { seal: record.seal } : {}),
+          ...(detail !== undefined ? { detail } : {}),
+          ...(readings !== undefined ? { readings } : {}),
         })
         writeJson(res, 200, { ok: true, ...response }, { 'cache-control': 'no-store' })
       } catch (error) {

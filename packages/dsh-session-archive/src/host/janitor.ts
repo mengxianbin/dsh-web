@@ -53,7 +53,7 @@ import { actorSessionId, mayArchive, readDutyFlags, readIdentityTable, resolveAc
 import { readManaged, resolveManaged, writeManaged, type ManagedDocument, type ManagedMode } from './managed-store.ts'
 import { createSealStateSync, type SealStateOptions, type SealStateSync } from './seal-state.ts'
 import { createManagedProjection, type ManagedProjection } from './managed-projection.ts'
-import { computeFourTuple, createVerdictSources, fetchSessionQueryRows, fourTupleRefOf, handoffFingerprint, sessionQueryRowShared, unresolvedReadings, type ArchiveVerdict, type SessionQueryRow, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
+import { computeFourTuple, createVerdictSources, fetchSessionQueryRows, fourTupleRefOf, handoffFingerprint, sessionQueryRowShared, unresolvedReadings, type ArchiveVerdict, type FourTuple, type SessionQueryRow, type VerdictMemo, type VerdictSources } from './archive-verdict.ts'
 import { buildHandoffState, codesOfReadings, handoffStateOfExtensions, recordMaterializeSkip, verdictRowOfState, writeHandoffState, type HandoffState } from './handoff-state.ts'
 import { HANDOFF_DEFAULT, HANDOFF_ENFORCE_DEFAULT, assembleHandoff, lineRedCountOf, readHandoff, runHandoffReader, sessionVerdictOf, type HandoffRunner } from './handoff.ts'
 import { DirIndexCache } from './dir-index-cache.ts'
@@ -2154,7 +2154,10 @@ export class ArchiveService {
    * Native-channel ledger write-back (contract C4). `mode: "force"` ends the
    * entry in `source: "override"` with its reason (blank/missing is rejected
    * up front with the same wording as `POST /archive` — force must state why,
-   * force-reason-required-1128) and the seal judgement; `mode:
+   * force-reason-required-1128), the seal judgement, and — when the dialog
+   * carried them — the gate's audit half `detail` + `readings`
+   * (archive-dialog-detail-1230, 直存: the route validated the shape, this
+   * layer stores it verbatim beside the seal marker); `mode:
    * "note"` adds the pinned `seal: "stale"` marker of the stale pass-through
    * tier without touching an existing entry's source. Both modes are idempotent
    * write-ups: an existing `archivedAt` is never reset (a write-back must not
@@ -2178,7 +2181,7 @@ export class ArchiveService {
   async archiveOverride(
     ids: readonly string[],
     mode: 'force' | 'note',
-    options: { reason?: string; seal?: string } = {},
+    options: { reason?: string; seal?: string; detail?: string; readings?: FourTuple } = {},
   ): Promise<{ results: readonly ArchiveOverrideRow[] }> {
     const now = Date.now()
     // Front-loaded rejection (force-reason-required-1128): a force write-back
@@ -2187,6 +2190,12 @@ export class ArchiveService {
     // is mutated, instead of normalizing blank into `override:no-reason`.
     const forcedReason = mode === 'force' ? normalizeOverrideReason(options.reason) : undefined
     const providedSeal = typeof options.seal === 'string' && options.seal.trim() !== '' ? options.seal.trim() : undefined
+    // archive-dialog-detail-1230: the gate's audit half rides a force
+    // write-back verbatim (直存 — the route validated the shape on the way in,
+    // this layer never re-judges it). `note` never carries a seal judgement,
+    // so it never carries one's detail/readings either.
+    const forcedDetail = mode === 'force' && options.detail !== undefined ? options.detail : undefined
+    const forcedReadings = mode === 'force' && options.readings !== undefined ? options.readings : undefined
     // Only a seal-less force needs transcript dirs at all; nothing else in
     // this method reads the sessions tree.
     const dirs = mode === 'force' && providedSeal === undefined
@@ -2203,6 +2212,8 @@ export class ArchiveService {
           source: 'override',
           reason: forcedReason,
           seal: providedSeal ?? sealMarker(analyzeSeal(id, dirs?.get(id), { recheck: true })),
+          ...(forcedDetail !== undefined ? { detail: forcedDetail } : {}),
+          ...(forcedReadings !== undefined ? { readings: forcedReadings } : {}),
         }
       } else {
         next = existing !== undefined

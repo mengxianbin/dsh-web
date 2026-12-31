@@ -614,6 +614,63 @@ export function foldFourTuple(readings: FourTuple): { verdict: SealVerdict; deta
 }
 
 /**
+ * The fold detail a forced archive's write-back may carry
+ * (archive-dialog-detail-1230): the client's whitelist sends only the
+ * red/unreadable forms it renders — the audit half the ledger stores next to
+ * the seal marker. Byte-identical to the client's `FOUR_TUPLE_DETAIL_RE`
+ * (one pattern, both ends — 口径不变).
+ */
+export const FOUR_TUPLE_DETAIL_RE = /^4t-(?:red|unreadable)-(?:contract|e8|pushed|debt)$/
+
+/**
+ * The legacy detail strings the native write-back may still carry — the
+ * sentinel/save-tail vocabulary (and the client-synthetic `gate-timeout`)
+ * that predates the four-tuple fold, mirroring the client's
+ * `SessionSealDetail` set exactly: the server accepts precisely what the
+ * dialog can send, nothing more.
+ */
+const LEGACY_SEAL_DETAILS: ReadonlySet<string> = new Set([
+  'sentinel-pending', 'save-tail-no-sentinel', 'save-trace-no-sentinel',
+  'sentinel-stale', 'no-endorsement', 'gate-timeout',
+])
+
+/**
+ * Whether a write-back `detail` belongs to the seal vocabulary: the legacy
+ * set or the four-tuple fold's spelling (whitelist — an unknown string is
+ * rejected at the route and dropped at deserialize, never stored next to the
+ * seal marker).
+ * @param value - the untrusted `detail` from the wire or a persisted entry.
+ * @returns true for a known detail.
+ */
+export function isSealDetail(value: unknown): value is string {
+  return typeof value === 'string' && (LEGACY_SEAL_DETAILS.has(value) || FOUR_TUPLE_DETAIL_RE.test(value))
+}
+
+/**
+ * Strict wire parse for the four-tuple readings a forced archive's write-back
+ * carries (archive-dialog-detail-1230): every dimension must be present with a
+ * known state and string source/note; anything else reads `undefined` —
+ * fail-closed, so the route answers 400 and deserialize drops the field
+ * instead of ever storing a half-truth beside the seal marker.
+ * @param value - the untrusted JSON shape from the wire or a persisted entry.
+ * @returns the readings, or `undefined` when any dimension is malformed.
+ */
+export function parseFourTuple(value: unknown): FourTuple | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const raw = value as Record<string, unknown>
+  const out: Partial<Record<DimName, DimReading>> = {}
+  for (const name of DIM_ORDER) {
+    const reading = raw[name]
+    if (typeof reading !== 'object' || reading === null) return undefined
+    const { state, source, note } = reading as { state?: unknown; source?: unknown; note?: unknown }
+    if (state !== 'pass' && state !== 'fail' && state !== 'unreadable') return undefined
+    if (typeof source !== 'string' || typeof note !== 'string') return undefined
+    out[name] = { state, source: source.slice(0, 500), note: note.slice(0, 200) }
+  }
+  return { contract: out.contract as DimReading, e8: out.e8 as DimReading, pushed: out.pushed as DimReading, debt: out.debt as DimReading }
+}
+
+/**
  * Compute the four-tuple for one session.
  * @param id - canonical session id.
  * @param sources - the injectable dimension sources.

@@ -166,6 +166,78 @@ describe('POST /archive-override — mode force (contract C4)', () => {
   })
 })
 
+describe('force carries the gate audit half (archive-dialog-detail-1230)', () => {
+  // The dialog's write-back rides the fold detail + the four-tuple readings it
+  // rendered; the ledger stores both verbatim (直存) beside the seal marker so
+  // the 缺因归因 stays one grep away — and the shape is validated fail-closed
+  // on the way in, never re-judged at the write layer.
+  const readings = {
+    contract: { state: 'pass', source: 'GET /api/session.query?ids=', note: 'alive-binding' },
+    e8: { state: 'fail', source: 'board row (taskRef)', note: 'task-not-done' },
+    pushed: { state: 'unreadable', source: 'scripts/git/save-status.py (repos= cell)', note: 'no-save-line' },
+    debt: { state: 'pass', source: 'scripts/dsh/debt-scan.py --json', note: 'count-0' },
+  }
+
+  it('stores detail + the four-tuple readings beside the seal marker and across a reload (判据②)', async () => {
+    const host = overrideHost()
+    const service = await settledService(host)
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+    const response = await post(url, '/api/dsh-session-archive/archive-override', {
+      ids: ['session-red'],
+      mode: 'force',
+      reason: '板行未收口，强归补账',
+      seal: 'UNSEALED:4t-red-e8',
+      detail: '4t-red-e8',
+      readings,
+    })
+    expect(response.status).toBe(200)
+    const entry = service.ledgerSnapshot().entries['session-red']
+    expect(entry?.detail).toBe('4t-red-e8')
+    expect(entry?.readings).toEqual(readings)
+    expect(Object.keys(entry?.readings ?? {})).toEqual(['contract', 'e8', 'pushed', 'debt'])
+    // The on-disk document survives a reload with both halves byte-identical.
+    const onDisk = deserializeLedger(readFileSync(join(host.home, 'dsh-session-archive', 'archive-ledger.json'), 'utf8'))
+    expect(onDisk.entries['session-red']?.detail).toBe('4t-red-e8')
+    expect(onDisk.entries['session-red']?.readings).toEqual(readings)
+  })
+
+  it('fails closed: an unknown detail or a malformed readings table answers 400 and writes nothing', async () => {
+    const host = overrideHost()
+    const service = await settledService(host)
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+    const path = '/api/dsh-session-archive/archive-override'
+    const variants: unknown[] = [
+      { ids: ['session-red'], mode: 'force', reason: '真实理由', detail: '4t-red-mystery' },
+      { ids: ['session-red'], mode: 'force', reason: '真实理由', detail: 42 },
+      { ids: ['session-red'], mode: 'force', reason: '真实理由', detail: '4t-red-e8', readings: { contract: readings.contract, e8: readings.e8, pushed: readings.pushed } },
+      { ids: ['session-red'], mode: 'force', reason: '真实理由', detail: '4t-red-e8', readings: { ...readings, debt: { state: 'ok', source: 'x', note: 'y' } } },
+      { ids: ['session-red'], mode: 'force', reason: '真实理由', detail: '4t-red-e8', readings: 'not-an-object' },
+    ]
+    for (const body of variants) {
+      const response = await post(url, path, body)
+      expect(response.status).toBe(400)
+      expect(response.body.ok).toBe(false)
+    }
+    expect(service.ledgerSnapshot().entries['session-red']).toBeUndefined()
+  })
+
+  it('a note write-back never carries a judgement half', async () => {
+    const host = overrideHost()
+    const service = await settledService(host)
+    const { server, url } = await startServer(makeArchiveRoutes(service))
+    servers.push(server)
+    const response = await post(url, '/api/dsh-session-archive/archive-override', {
+      ids: ['session-native'], mode: 'note', detail: '4t-red-e8', readings,
+    })
+    expect(response.status).toBe(200)
+    expect(service.ledgerSnapshot().entries['session-native']).toEqual({
+      archivedAt: expect.any(Number), source: 'observed', seal: 'stale',
+    })
+  })
+})
+
 describe('POST /archive-override — mode note (contract C4, stale pass-through)', () => {
   it('writes observed + seal:"stale" when no entry exists yet', async () => {
     const host = overrideHost()

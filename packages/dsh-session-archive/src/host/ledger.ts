@@ -10,6 +10,7 @@
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { RunStats } from '../core/types.ts'
+import { isSealDetail, parseFourTuple, type FourTuple } from './archive-verdict.ts'
 
 /**
  * Where one ledger archive time came from.
@@ -53,6 +54,22 @@ export interface LedgerEntry {
    * transcript archaeology to ledger reconciliation).
    */
   actor?: string
+  /**
+   * The seal gate's detail recorded with a forced archive
+   * (archive-dialog-detail-1230): `4t-red-<dim>` / `4t-unreadable-<dim>` (or a
+   * legacy sentinel/save-tail token) — the audit half of the dialog write-back,
+   * stored verbatim next to {@link LedgerEntry.seal} for attribution. Never
+   * re-judged at the write layer (直存); a malformed value is rejected at the
+   * route and dropped on reload, never written here.
+   */
+  detail?: string
+  /**
+   * The four-tuple readings the write-back carried (archive-dialog-detail-1230,
+   * 直存): every dimension's state + structured source + machine note as the
+   * seal check computed them — the structured evidence behind
+   * {@link LedgerEntry.detail}, kept for the audit trail.
+   */
+  readings?: FourTuple
 }
 
 export interface LedgerDocument {
@@ -106,7 +123,7 @@ export function deserializeLedger(raw: string): LedgerDocument {
   const entries: Record<string, LedgerEntry> = {}
   for (const [id, value] of Object.entries(doc.entries as Record<string, unknown>)) {
     if (typeof value !== 'object' || value === null) continue
-    const entry = value as { archivedAt?: unknown; source?: unknown; reason?: unknown; seal?: unknown; actor?: unknown }
+    const entry = value as { archivedAt?: unknown; source?: unknown; reason?: unknown; seal?: unknown; actor?: unknown; detail?: unknown; readings?: unknown }
     if (typeof entry.archivedAt !== 'number' || !Number.isFinite(entry.archivedAt)) continue
     // Documents written before `observed`/`override` existed keep deserializing
     // unchanged; an unknown source is still dropped. `override` (added with the
@@ -120,6 +137,14 @@ export function deserializeLedger(raw: string): LedgerDocument {
     // `actor` (added with the triclass gate) survives a reload when it is a
     // bounded string; a foreign type is dropped without dropping the entry.
     if (typeof entry.actor === 'string' && entry.actor !== '') restored.actor = entry.actor.slice(0, 200)
+    // `detail`/`readings` (archive-dialog-detail-1230) survive a reload only
+    // when well-formed — the same fail-closed shape the route enforces on the
+    // way in; a malformed half is dropped without dropping the entry.
+    if (isSealDetail(entry.detail)) restored.detail = entry.detail
+    if (entry.readings !== undefined) {
+      const readings = parseFourTuple(entry.readings)
+      if (readings !== undefined) restored.readings = readings
+    }
     entries[id] = restored
   }
   return { version: 1, entries }
